@@ -147,6 +147,9 @@ else()
 endif()
 install(PROGRAMS "${CORE_PATH}" DESTINATION "${BUILD_BUNDLE_DIR}"
   COMPONENT Runtime)
+install(PROGRAMS "${CLASH_DIR}/fluxora-cli" DESTINATION "${BUILD_BUNDLE_DIR}"
+  COMPONENT Runtime
+  OPTIONAL)
 
 # GPL-3.0 licence text and attribution notices, installed into the bundle root
 # beside the executable. All three Linux artifacts are produced from this bundle

@@ -111,6 +111,11 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: go test -mod=readonly -tags=with_gvisor ./...
+      - name: CLI unit tests
+        working-directory: cli
+        env:
+          CGO_ENABLED: '0'
+        run: go test ./...
       - name: Controller and desktop navigation regressions
         run: >-
           flutter test

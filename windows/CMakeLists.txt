@@ -115,6 +115,10 @@ install(PROGRAMS "${CLASH_DIR}/Fluxora${CORE_VARIANT}Core.exe"
                  "${CLASH_DIR}/Fluxora${CORE_VARIANT}HelperService.exe"
   DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
+install(PROGRAMS "${CLASH_DIR}/fluxora-cli.exe"
+  DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+  COMPONENT Runtime
+  OPTIONAL)
 
 # Fluxora's own loopback exemption helper, installed beside the app executable
 # so that tools.dart can launch it from the executable's directory.

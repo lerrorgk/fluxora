@@ -103,6 +103,8 @@ class Build {
 
   static String get coreName => '${identityName}Core';
 
+  static String get cliName => 'fluxora-cli';
+
   static String get helperName => '${identityName}HelperService';
 
   static String get libName => 'libclash';
@@ -110,6 +112,8 @@ class Build {
   static String get outDir => join(current, libName);
 
   static String get _coreDir => join(current, 'core');
+
+  static String get _cliDir => join(current, 'cli');
 
   static String get _servicesDir => join(current, 'services', 'helper');
 
@@ -259,6 +263,84 @@ class Build {
     return corePaths;
   }
 
+  static String _resolveCliVersion() {
+    final envVersion =
+        Platform.environment['APP_BUILD_NAME'] ??
+        Platform.environment['APP_VERSION'];
+    if (envVersion != null && envVersion.trim().isNotEmpty) {
+      return envVersion.trim();
+    }
+    final pubspec = File(join(current, 'pubspec.yaml'));
+    if (pubspec.existsSync()) {
+      final match = RegExp(
+        r'^version:\s*([^\s+]+)',
+        multiLine: true,
+      ).firstMatch(pubspec.readAsStringSync());
+      if (match != null) {
+        return match.group(1)!.trim();
+      }
+    }
+    return 'dev';
+  }
+
+  static Future<List<String>> buildCli({
+    required Target target,
+    Arch? arch,
+    bool compatible = false,
+  }) async {
+    if (target == Target.android) {
+      return const [];
+    }
+
+    final cliVersion = _resolveCliVersion();
+    final items = buildItems.where((element) {
+      return element.target == target &&
+          (arch == null ? true : element.arch == arch);
+    }).toList();
+
+    final List<String> cliPaths = [];
+
+    for (final item in items) {
+      final outFileDir = join(outDir, item.target.name, item.archName);
+      final outPath = join(
+        outFileDir,
+        '$cliName${item.target.executableExtensionName}',
+      );
+      cliPaths.add(outPath);
+
+      final Map<String, String> env = {};
+      env['GOOS'] = item.target.os;
+      if (item.arch != null) {
+        env['GOARCH'] = item.arch!.name;
+      }
+      if (item.arch == Arch.amd64 &&
+          (item.target == Target.windows ||
+              item.target == Target.linux ||
+              item.target == Target.macos)) {
+        env['GOAMD64'] = compatible ? 'v1' : 'v3';
+      }
+      env['CGO_ENABLED'] = '0';
+
+      final execLines = [
+        'go',
+        'build',
+        '-trimpath',
+        '-ldflags=-w -s -X main.cliVersion=$cliVersion',
+        '-o',
+        outPath,
+        '.',
+      ];
+      await exec(
+        execLines,
+        name: 'build cli',
+        environment: env,
+        workingDirectory: _cliDir,
+      );
+    }
+
+    return cliPaths;
+  }
+
   static Future<String> buildHelper(Target target, String token) async {
     await exec(
       ['cargo', 'build', '--release', '--features', 'windows-service'],
@@ -355,6 +437,7 @@ class BuildCommand extends Command {
         if (target.same) 'app',
         'core',
         'core-only',
+        'cli',
         'helper',
       ].join(','),
       help: 'The $name build arch',
@@ -545,6 +628,9 @@ class BuildCommand extends Command {
       outputs.add(
         join(outFileDir, '${Build.coreName}${target.executableExtensionName}'),
       );
+      outputs.add(
+        join(outFileDir, '${Build.cliName}${target.executableExtensionName}'),
+      );
 
       if (target == Target.windows) {
         outputs.add(
@@ -570,6 +656,7 @@ class BuildCommand extends Command {
 
   DateTime _windowsSourcesLastModified() {
     final coreDir = Directory(Build._coreDir);
+    final cliDir = Directory(Build._cliDir);
     final helperDir = Directory(Build._servicesDir);
     return _latestModified([
       File(join(current, 'setup.dart')),
@@ -580,6 +667,13 @@ class BuildCommand extends Command {
           return const {'go.mod', 'go.sum', 'VERSION'}.contains(name) ||
               const {'.go', '.s', '.c', '.h', '.syso', '.crt'}
                   .contains(extension(name).toLowerCase());
+        }),
+      if (cliDir.existsSync())
+        ...cliDir.listSync(recursive: true, followLinks: false).where((entity) {
+          if (entity is! File || entity.path.endsWith('_test.go')) return false;
+          final name = basename(entity.path);
+          return const {'go.mod', 'go.sum'}.contains(name) ||
+              extension(name).toLowerCase() == '.go';
         }),
       if (helperDir.existsSync())
         ...helperDir.listSync(recursive: true, followLinks: false).where((entity) {
@@ -661,6 +755,18 @@ class BuildCommand extends Command {
       }
     }
 
+    if (actualOut == 'cli') {
+      if (target == Target.android) {
+        throw '--out cli is only supported for desktop targets';
+      }
+      await Build.buildCli(
+        target: target,
+        arch: arch,
+        compatible: compatible,
+      );
+      return;
+    }
+
     if (actualOut == 'helper') {
       if (target != Target.windows) {
         throw '--out helper is only supported for windows';
@@ -682,6 +788,14 @@ class BuildCommand extends Command {
 
     if (actualOut == 'core-only') {
       return;
+    }
+
+    if (target != Target.android) {
+      await Build.buildCli(
+        target: target,
+        arch: arch,
+        compatible: compatible,
+      );
     }
 
     if (actualOut != 'app') {
@@ -870,7 +984,7 @@ class AutoBuildCommand extends Command {
     );
     argParser.addOption(
       'out',
-      valueHelp: ['app', 'core', 'core-only', 'helper'].join(','),
+      valueHelp: ['app', 'core', 'core-only', 'cli', 'helper'].join(','),
       defaultsTo: 'core',
       help: 'Build output type',
     );

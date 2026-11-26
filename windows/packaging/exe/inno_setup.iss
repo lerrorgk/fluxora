@@ -30,6 +30,7 @@ CloseApplications=yes
 ; operations never touch.
 CloseApplicationsFilter={{EXECUTABLE_NAME}},{{CORE_EXECUTABLE_NAME}}
 SetupLogging=yes
+ChangesEnvironment=yes
 
 [Code]
 var
@@ -338,12 +339,125 @@ begin
   end;
 end;
 
+function NormalizePathEntry(const S: String): String;
+begin
+  Result := Trim(S);
+  while (Length(Result) > 3) and (Result[Length(Result)] = '\') do
+    Delete(Result, Length(Result), 1);
+end;
+
+procedure EnvPathTarget(var RootKey: Integer; var SubKey: String);
+begin
+  if IsAdminInstallMode then
+  begin
+    RootKey := HKLM;
+    SubKey := 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+  end
+  else
+  begin
+    RootKey := HKCU;
+    SubKey := 'Environment';
+  end;
+end;
+
+procedure AddAppDirToPath(const AppDir: String);
+var
+  RootKey: Integer;
+  SubKey, CurrentPath, NormalizedTarget, Remaining, Entry, NormEntry: String;
+  SepPos: Integer;
+begin
+  NormalizedTarget := NormalizePathEntry(AppDir);
+  if NormalizedTarget = '' then
+    Exit;
+
+  EnvPathTarget(RootKey, SubKey);
+  if not RegQueryStringValue(RootKey, SubKey, 'Path', CurrentPath) then
+    CurrentPath := '';
+
+  Remaining := CurrentPath;
+  while Remaining <> '' do
+  begin
+    SepPos := Pos(';', Remaining);
+    if SepPos > 0 then
+    begin
+      Entry := Copy(Remaining, 1, SepPos - 1);
+      Delete(Remaining, 1, SepPos);
+    end
+    else
+    begin
+      Entry := Remaining;
+      Remaining := '';
+    end;
+    NormEntry := NormalizePathEntry(Entry);
+    if CompareText(NormEntry, NormalizedTarget) = 0 then
+      Exit;
+  end;
+
+  if (CurrentPath <> '') and (CurrentPath[Length(CurrentPath)] <> ';') then
+    CurrentPath := CurrentPath + ';';
+  CurrentPath := CurrentPath + NormalizedTarget;
+  RegWriteExpandStringValue(RootKey, SubKey, 'Path', CurrentPath);
+end;
+
+procedure RemoveAppDirFromPath(const AppDir: String);
+var
+  RootKey: Integer;
+  SubKey, CurrentPath, NormalizedTarget, Remaining, Entry, NormEntry, NewPath: String;
+  SepPos: Integer;
+  Changed: Boolean;
+begin
+  NormalizedTarget := NormalizePathEntry(AppDir);
+  if NormalizedTarget = '' then
+    Exit;
+
+  EnvPathTarget(RootKey, SubKey);
+  if not RegQueryStringValue(RootKey, SubKey, 'Path', CurrentPath) then
+    Exit;
+
+  NewPath := '';
+  Changed := False;
+  Remaining := CurrentPath;
+  while Remaining <> '' do
+  begin
+    SepPos := Pos(';', Remaining);
+    if SepPos > 0 then
+    begin
+      Entry := Copy(Remaining, 1, SepPos - 1);
+      Delete(Remaining, 1, SepPos);
+    end
+    else
+    begin
+      Entry := Remaining;
+      Remaining := '';
+    end;
+    NormEntry := NormalizePathEntry(Entry);
+    if CompareText(NormEntry, NormalizedTarget) = 0 then
+    begin
+      Changed := True;
+    end
+    else if Trim(Entry) <> '' then
+    begin
+      if NewPath <> '' then
+        NewPath := NewPath + ';';
+      NewPath := NewPath + Entry;
+    end;
+  end;
+
+  if Changed then
+    RegWriteExpandStringValue(RootKey, SubKey, 'Path', NewPath);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
   begin
     { Let Inno Setup try CloseApplications first; force-kill any leftovers before files are copied. }
     ForceKillProcesses(False);
+  end;
+
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
+  begin
+    AddAppDirToPath(ExpandConstant('{app}'));
   end;
 
   // P10-P0-A - no ssPostInstall service registration. See the note where
@@ -364,6 +478,7 @@ begin
     // delete a deployment this build does not own, and the app re-creates it in
     // the protected directory anyway.
     UnregisterTaskScheduler;
+    RemoveAppDirFromPath(ExpandConstant('{app}'));
     
     if ShouldCleanUserData then
     begin
@@ -389,6 +504,8 @@ english.ManagedHelperDetected=This installer cannot upgrade the existing protect
 english.HelperStateUnknown=Setup stopped because it could not read the existing Fluxora helper service configuration. No files were copied.
 english.LegacyHelperDetected=An older Fluxora helper service is registered against a user-writable directory. That layout is unsafe and this installer will not overwrite it.%n%nNothing was changed. To repair it, run this from an administrator prompt, then install again:%n%n    sc stop {{HELPER_SERVICE_NAME}}%n    sc delete {{HELPER_SERVICE_NAME}}%n%nExisting service binary:
 english.RemoveUserDataPrompt=Do you want to remove all user data?%n%nThis will remove:%n• Configuration files%n• Profiles and subscriptions%n• Settings and preferences%n• Registry entries%n%nThis action cannot be undone.
+english.AdditionalTasks=Additional tasks:
+english.AddCliToPath=Add Fluxora CLI (fluxora-cli) to PATH
 {% if LOCALES %}
 {% for locale in LOCALES %}
 {% if locale.lang == 'zh' %}
@@ -397,12 +514,15 @@ chineseSimplified.ManagedHelperDetected=此安装包无法升级现有的受保�
 chineseSimplified.HelperStateUnknown=安装程序无法读取现有 Fluxora 助手服务的配置，已停止安装。尚未复制文件。
 chineseSimplified.LegacyHelperDetected=检测到旧版 Fluxora 助手服务，其程序位于用户可写目录，该布局不安全，本安装包不会覆盖它。%n%n未做任何更改。如需修复，请以管理员身份运行以下命令后重新安装：%n%n    sc stop {{HELPER_SERVICE_NAME}}%n    sc delete {{HELPER_SERVICE_NAME}}%n%n现有服务路径：
 chineseSimplified.RemoveUserDataPrompt=是否要删除所有用户数据？%n%n这将删除：%n• 配置文件%n• 代理配置与订阅%n• 设置和偏好%n• 注册表记录%n%n此操作无法撤销。
+chineseSimplified.AdditionalTasks=其他任务：
+chineseSimplified.AddCliToPath=将 Fluxora CLI (fluxora-cli) 添加到 PATH 环境变量
 {% endif %}
 {% endfor %}
 {% endif %}
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: {% if CREATE_DESKTOP_ICON != true %}unchecked{% else %}checkedonce{% endif %}
+Name: "addtopath"; Description: "{cm:AddCliToPath}"; GroupDescription: "{cm:AdditionalTasks}"; Flags: checkedonce
 [Files]
 Source: "{{SOURCE_DIR}}\\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files

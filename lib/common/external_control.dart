@@ -14,6 +14,10 @@ import 'package:flutter/foundation.dart';
 /// without exiting the app, relaunching it, or driving a platform channel.
 enum ExternalControlCommand { exit, restart, show, unknown }
 
+/// Handles a single decoded JSON-RPC request received over [ExternalControl].
+typedef ExternalControlRpcHandler =
+    Future<Map<String, Object?>> Function(Map<String, Object?> request);
+
 /// Why a control command did not get through.
 ///
 /// N5: the probe used to see one opaque `StateError` for all three cases, so
@@ -269,16 +273,24 @@ class ExternalControl {
       void reply(String line) {
         try {
           socket.write('$line\n');
-          socket.flush();
+          unawaited(socket.flush().catchError((Object _) {}));
         } catch (_) {}
       }
 
       socket
           .cast<List<int>>()
-          .transform(utf8.decoder)
+          .transform(const Utf8Decoder(allowMalformed: true))
           .transform(const LineSplitter())
           .listen(
-            (line) => _handleCommand(line, reply, requireToken: requireToken),
+            (line) {
+              unawaited(
+                _handleCommand(line, reply, requireToken: requireToken)
+                    .catchError((Object e) {
+                      commonPrint.log('ExternalControl handler error: $e');
+                    }),
+              );
+            },
+            onError: (Object _) {},
           );
     }, onError: (e) => commonPrint.log('ExternalControl server error: $e'));
   }
@@ -322,6 +334,174 @@ class ExternalControl {
 
   /// The one line the server sends back when a command actually took effect.
   static const ackOk = 'ok';
+
+  /// Prefix for structured JSON-RPC commands on the control channel.
+  static const rpcPrefix = 'rpc ';
+
+  /// Protocol version spoken by structured RPC requests/responses.
+  static const rpcProtocolVersion = 1;
+
+  /// Hard upper bound for one RPC line so malformed input cannot OOM the app.
+  static const maxRpcLineLength = 4 * 1024 * 1024;
+
+  static ExternalControlRpcHandler? _rpcHandler;
+
+  /// Registers the production RPC dispatcher (typically once on app startup).
+  static void setRpcHandler(ExternalControlRpcHandler? handler) {
+    _rpcHandler = handler;
+  }
+
+  /// Sends a structured JSON-RPC [request] to the running instance and returns
+  /// the decoded JSON response map.
+  static Future<Map<String, Object?>> sendRpc(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 30),
+  }) async {
+    if (!system.isDesktop) {
+      throw const ExternalControlException(
+        ExternalControlFailure.rejected,
+        'unsupported platform',
+      );
+    }
+
+    final payload = '$rpcPrefix${jsonEncode({'v': rpcProtocolVersion, ...request})}';
+    ExternalControlException? transient;
+
+    if (!Platform.isWindows) {
+      final socketPath = await appPath.controlSocketPath;
+      if (FileSystemEntity.typeSync(socketPath) !=
+          FileSystemEntityType.notFound) {
+        try {
+          return await _sendUnixRpc(socketPath, payload, timeout: timeout);
+        } on ExternalControlException catch (e) {
+          if (e.failure != ExternalControlFailure.unreachable) rethrow;
+          transient = e;
+        }
+      }
+    }
+
+    final portFilePath = await appPath.controlPortFilePath;
+    if (await File(portFilePath).exists()) {
+      final lines = const LineSplitter().convert(
+        await File(portFilePath).readAsString(),
+      );
+      final port = lines.isEmpty ? null : int.tryParse(lines.first.trim());
+      final token = lines.length > 1 ? lines[1].trim() : null;
+      if (port != null) {
+        try {
+          return await _sendTcpRpc(
+            port,
+            payload,
+            token: token,
+            timeout: timeout,
+          );
+        } on ExternalControlException catch (e) {
+          if (e.failure != ExternalControlFailure.unreachable) rethrow;
+          transient = e;
+        }
+      }
+    }
+
+    if (transient != null) throw transient;
+    throw const ExternalControlException(ExternalControlFailure.notRunning);
+  }
+
+  static Future<Map<String, Object?>> _sendUnixRpc(
+    String socketPath,
+    String command, {
+    required Duration timeout,
+  }) async {
+    final address = InternetAddress(socketPath, type: InternetAddressType.unix);
+    final Socket socket;
+    try {
+      socket = await Socket.connect(
+        address,
+        0,
+      ).timeout(const Duration(seconds: 1));
+    } catch (e) {
+      throw ExternalControlException(ExternalControlFailure.unreachable, '$e');
+    }
+    return _exchangeRpc(socket, command, timeout: timeout);
+  }
+
+  static Future<Map<String, Object?>> _sendTcpRpc(
+    int port,
+    String command, {
+    String? token,
+    required Duration timeout,
+  }) async {
+    final Socket socket;
+    try {
+      socket = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        port,
+      ).timeout(const Duration(seconds: 1));
+    } catch (e) {
+      throw ExternalControlException(ExternalControlFailure.unreachable, '$e');
+    }
+    final line = token == null ? command : '$token $command';
+    return _exchangeRpc(socket, line, timeout: timeout);
+  }
+
+  static Future<Map<String, Object?>> _exchangeRpc(
+    Socket socket,
+    String line, {
+    required Duration timeout,
+  }) async {
+    try {
+      socket.write('$line\n');
+      await socket.flush();
+
+      final String reply;
+      try {
+        reply = await socket
+            .cast<List<int>>()
+            .transform(utf8.decoder)
+            .transform(const LineSplitter())
+            .first
+            .timeout(timeout);
+      } catch (e) {
+        throw ExternalControlException(
+          ExternalControlFailure.rejected,
+          'no rpc response: $e',
+        );
+      }
+
+      final trimmed = reply.trim();
+      if (trimmed.startsWith('error ')) {
+        throw ExternalControlException(
+          ExternalControlFailure.rejected,
+          trimmed,
+        );
+      }
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is Map<String, Object?>) {
+          return decoded;
+        }
+        if (decoded is Map) {
+          return decoded.cast<String, Object?>();
+        }
+      } catch (e) {
+        throw ExternalControlException(
+          ExternalControlFailure.rejected,
+          'invalid rpc json response: $e',
+        );
+      }
+      throw const ExternalControlException(
+        ExternalControlFailure.rejected,
+        'rpc response was not a JSON object',
+      );
+    } on ExternalControlException {
+      rethrow;
+    } catch (e) {
+      throw ExternalControlException(ExternalControlFailure.unreachable, '$e');
+    } finally {
+      try {
+        await socket.close();
+      } catch (_) {}
+    }
+  }
 
   /// Sends [command] to the running instance.
   ///
@@ -494,11 +674,120 @@ class ExternalControl {
   @visibleForTesting
   static void Function(ExternalControlCommand command)? onCommandRoutedForTest;
 
+  /// Test-only override for structured JSON-RPC requests.
+  @visibleForTesting
+  static ExternalControlRpcHandler? onRpcForTest;
+
+  static Future<void> _handleRpc(
+    String rawPayload,
+    void Function(String line)? reply,
+  ) async {
+    void replyJson(Map<String, Object?> body) {
+      reply?.call(jsonEncode({'v': rpcProtocolVersion, ...body}));
+    }
+
+    if (rawPayload.length > maxRpcLineLength) {
+      replyJson({
+        'ok': false,
+        'error': {
+          'code': 'PAYLOAD_TOO_LARGE',
+          'message': 'RPC payload exceeds ${maxRpcLineLength ~/ (1024 * 1024)} MiB limit',
+        },
+      });
+      return;
+    }
+
+    final Object? parsed;
+    try {
+      parsed = jsonDecode(rawPayload);
+    } catch (e) {
+      replyJson({
+        'ok': false,
+        'error': {
+          'code': 'INVALID_JSON',
+          'message': 'Invalid JSON payload: $e',
+        },
+      });
+      return;
+    }
+
+    if (parsed is! Map) {
+      replyJson({
+        'ok': false,
+        'error': {
+          'code': 'INVALID_REQUEST',
+          'message': 'RPC request must be a JSON object',
+        },
+      });
+      return;
+    }
+
+    final request = Map<String, Object?>.from(parsed);
+    final id = request['id'];
+    final version = request['v'];
+    if (version != null && version != rpcProtocolVersion) {
+      replyJson({
+        'id': ?id,
+        'ok': false,
+        'error': {
+          'code': 'UNSUPPORTED_VERSION',
+          'message': 'Unsupported RPC protocol version: $version (expected $rpcProtocolVersion)',
+        },
+      });
+      return;
+    }
+
+    final handler = onRpcForTest ?? _rpcHandler;
+    if (handler == null) {
+      replyJson({
+        'id': ?id,
+        'ok': false,
+        'error': {
+          'code': 'RPC_UNAVAILABLE',
+          'message': 'Fluxora RPC handler is not initialized yet',
+        },
+      });
+      return;
+    }
+
+    try {
+      final response = await handler(request);
+      replyJson({
+        if (id != null && !response.containsKey('id')) 'id': id,
+        ...response,
+      });
+    } on Object catch (e) {
+      commonPrint.log('ExternalControl RPC error: $e');
+      replyJson({
+        'id': ?id,
+        'ok': false,
+        'error': {
+          'code': 'INTERNAL_ERROR',
+          'message': '$e',
+        },
+      });
+    }
+  }
+
   static Future<void> _handleCommand(
     String rawLine,
     void Function(String line)? reply, {
     bool requireToken = false,
   }) async {
+    if (rawLine.length > maxRpcLineLength + 128) {
+      reply?.call(
+        jsonEncode({
+          'v': rpcProtocolVersion,
+          'ok': false,
+          'error': {
+            'code': 'PAYLOAD_TOO_LARGE',
+            'message': 'Control line exceeds maximum size',
+          },
+        }),
+      );
+      return;
+    }
+
     var command = rawLine.trim();
 
     // Loopback TCP is reachable by any local process, so the port number alone
@@ -519,6 +808,11 @@ class ExternalControl {
         return;
       }
       command = command.substring(prefix.length).trim();
+    }
+
+    if (command.startsWith(rpcPrefix)) {
+      await _handleRpc(command.substring(rpcPrefix.length).trim(), reply);
+      return;
     }
 
     final routed = parseCommand(command);

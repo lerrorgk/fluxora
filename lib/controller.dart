@@ -1013,6 +1013,12 @@ class AppController {
     });
   }
 
+  /// Like [updateClashConfig], but propagates core validation/apply errors
+  /// instead of absorbing them into a UI toast.
+  Future<void> updateClashConfigStrict() {
+    return _coreLifecycleLock.synchronized(_updateClashConfig);
+  }
+
   Future<bool?> _prepareTun(bool targetTun) async {
     final res = await _requestAdmin(targetTun);
     if (res.needRestart) {

@@ -5,6 +5,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:fluxora/clash/clash.dart';
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/common/external_control.dart';
+import 'package:fluxora/services/control_rpc_service.dart';
 import 'package:fluxora/common/theme.dart';
 import 'package:fluxora/l10n/l10n.dart';
 import 'package:fluxora/manager/hotkey_manager.dart';
@@ -132,6 +133,7 @@ class ApplicationState extends ConsumerState<Application>
       globalState.appController.rebindContext(currentContext);
     }
     await globalState.appController.init();
+    ExternalControl.setRpcHandler(controlRpcService.handleRequest);
     try {
       await ExternalControl.start();
     } catch (e) {
