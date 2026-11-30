@@ -132,13 +132,13 @@ class ApplicationState extends ConsumerState<Application>
       // split across two controllers for the rest of the session.
       globalState.appController.rebindContext(currentContext);
     }
-    await globalState.appController.init();
     ExternalControl.setRpcHandler(controlRpcService.handleRequest);
     try {
       await ExternalControl.start();
     } catch (e) {
       commonPrint.log('ExternalControl start failed: $e');
     }
+    await globalState.appController.init();
     globalState.appController.initLink();
     if (system.isAndroid) {
       app.initShortcuts();

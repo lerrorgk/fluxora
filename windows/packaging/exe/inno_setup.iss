@@ -28,7 +28,7 @@ CloseApplications=yes
 ; to carry a file with the same name, and nothing in this installer needs the
 ; helper to be closed: it lives in the protected directory, which {app} copy
 ; operations never touch.
-CloseApplicationsFilter={{EXECUTABLE_NAME}},{{CORE_EXECUTABLE_NAME}}
+CloseApplicationsFilter={{EXECUTABLE_NAME}},{{CORE_EXECUTABLE_NAME}},fluxora-cli.exe
 SetupLogging=yes
 ChangesEnvironment=yes
 
@@ -341,7 +341,7 @@ end;
 
 function NormalizePathEntry(const S: String): String;
 begin
-  Result := Trim(S);
+  Result := Trim(StripQuotes(Trim(S)));
   while (Length(Result) > 3) and (Result[Length(Result)] = '\') do
     Delete(Result, Length(Result), 1);
 end;
@@ -360,91 +360,73 @@ begin
   end;
 end;
 
-procedure AddAppDirToPath(const AppDir: String);
+// Keep this separate from Inno's uninstall key; that key is gone by usPostUninstall.
+const
+  CliPathStateKey = 'Software\Fluxora\Installer\{{APP_ID}}';
+
+function FindPathEntry(const Paths, Target: String; var First, Count: Integer): Boolean;
 var
-  RootKey: Integer;
-  SubKey, CurrentPath, NormalizedTarget, Remaining, Entry, NormEntry: String;
-  SepPos: Integer;
+  Last: Integer;
 begin
-  NormalizedTarget := NormalizePathEntry(AppDir);
-  if NormalizedTarget = '' then
-    Exit;
-
-  EnvPathTarget(RootKey, SubKey);
-  if not RegQueryStringValue(RootKey, SubKey, 'Path', CurrentPath) then
-    CurrentPath := '';
-
-  Remaining := CurrentPath;
-  while Remaining <> '' do
+  Result := False;
+  First := 1;
+  while First <= Length(Paths) do
   begin
-    SepPos := Pos(';', Remaining);
-    if SepPos > 0 then
+    Last := First;
+    while (Last <= Length(Paths)) and (Paths[Last] <> ';') do
+      Inc(Last);
+    Count := Last - First;
+    if CompareText(NormalizePathEntry(Copy(Paths, First, Count)), Target) = 0 then
     begin
-      Entry := Copy(Remaining, 1, SepPos - 1);
-      Delete(Remaining, 1, SepPos);
-    end
-    else
-    begin
-      Entry := Remaining;
-      Remaining := '';
-    end;
-    NormEntry := NormalizePathEntry(Entry);
-    if CompareText(NormEntry, NormalizedTarget) = 0 then
+      Result := True;
       Exit;
+    end;
+    First := Last + 1;
   end;
+end;
+
+procedure UpdateCliPath(const AppDir: String; Enable: Boolean);
+var
+  RootKey, First, Count: Integer;
+  SubKey, CurrentPath, OwnedDir, Target: String;
+begin
+  EnvPathTarget(RootKey, SubKey);
+  Target := NormalizePathEntry(AppDir);
+  CurrentPath := '';
+  if RegValueExists(RootKey, SubKey, 'Path') then
+    if not RegQueryStringValue(RootKey, SubKey, 'Path', CurrentPath) then
+      Exit;
+
+  OwnedDir := '';
+  RegQueryStringValue(RootKey, CliPathStateKey, 'AddedPath', OwnedDir);
+  if (OwnedDir <> '') and (not Enable or (CompareText(OwnedDir, Target) <> 0)) then
+  begin
+    if FindPathEntry(CurrentPath, OwnedDir, First, Count) then
+    begin
+      if First > 1 then
+      begin
+        Dec(First);
+        Inc(Count);
+      end
+      else if Count < Length(CurrentPath) then
+        Inc(Count);
+      Delete(CurrentPath, First, Count);
+      if not RegWriteExpandStringValue(RootKey, SubKey, 'Path', CurrentPath) then
+        Exit;
+    end;
+    RegDeleteValue(RootKey, CliPathStateKey, 'AddedPath');
+    RegDeleteKeyIfEmpty(RootKey, CliPathStateKey);
+  end;
+
+  if not Enable then Exit;
+  // An existing entry without our marker belongs to the user, including on upgrade.
+  if FindPathEntry(CurrentPath, Target, First, Count) then Exit;
+  if not RegWriteStringValue(RootKey, CliPathStateKey, 'AddedPath', Target) then Exit;
 
   if (CurrentPath <> '') and (CurrentPath[Length(CurrentPath)] <> ';') then
     CurrentPath := CurrentPath + ';';
-  CurrentPath := CurrentPath + NormalizedTarget;
-  RegWriteExpandStringValue(RootKey, SubKey, 'Path', CurrentPath);
-end;
-
-procedure RemoveAppDirFromPath(const AppDir: String);
-var
-  RootKey: Integer;
-  SubKey, CurrentPath, NormalizedTarget, Remaining, Entry, NormEntry, NewPath: String;
-  SepPos: Integer;
-  Changed: Boolean;
-begin
-  NormalizedTarget := NormalizePathEntry(AppDir);
-  if NormalizedTarget = '' then
-    Exit;
-
-  EnvPathTarget(RootKey, SubKey);
-  if not RegQueryStringValue(RootKey, SubKey, 'Path', CurrentPath) then
-    Exit;
-
-  NewPath := '';
-  Changed := False;
-  Remaining := CurrentPath;
-  while Remaining <> '' do
-  begin
-    SepPos := Pos(';', Remaining);
-    if SepPos > 0 then
-    begin
-      Entry := Copy(Remaining, 1, SepPos - 1);
-      Delete(Remaining, 1, SepPos);
-    end
-    else
-    begin
-      Entry := Remaining;
-      Remaining := '';
-    end;
-    NormEntry := NormalizePathEntry(Entry);
-    if CompareText(NormEntry, NormalizedTarget) = 0 then
-    begin
-      Changed := True;
-    end
-    else if Trim(Entry) <> '' then
-    begin
-      if NewPath <> '' then
-        NewPath := NewPath + ';';
-      NewPath := NewPath + Entry;
-    end;
-  end;
-
-  if Changed then
-    RegWriteExpandStringValue(RootKey, SubKey, 'Path', NewPath);
+  if not RegWriteExpandStringValue(RootKey, SubKey, 'Path', CurrentPath + Target) then
+    RegDeleteValue(RootKey, CliPathStateKey, 'AddedPath');
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -455,10 +437,8 @@ begin
     ForceKillProcesses(False);
   end;
 
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
-  begin
-    AddAppDirToPath(ExpandConstant('{app}'));
-  end;
+  if CurStep = ssPostInstall then
+    UpdateCliPath(ExpandConstant('{app}\bin'), WizardIsTaskSelected('addtopath'));
 
   // P10-P0-A - no ssPostInstall service registration. See the note where
   // RegisterHelperService used to be.
@@ -478,7 +458,7 @@ begin
     // delete a deployment this build does not own, and the app re-creates it in
     // the protected directory anyway.
     UnregisterTaskScheduler;
-    RemoveAppDirFromPath(ExpandConstant('{app}'));
+    UpdateCliPath(ExpandConstant('{app}\bin'), False);
     
     if ShouldCleanUserData then
     begin
@@ -524,7 +504,8 @@ chineseSimplified.AddCliToPath=将 Fluxora CLI (fluxora-cli) 添加到 PATH 环�
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: {% if CREATE_DESKTOP_ICON != true %}unchecked{% else %}checkedonce{% endif %}
 Name: "addtopath"; Description: "{cm:AddCliToPath}"; GroupDescription: "{cm:AdditionalTasks}"; Flags: checkedonce
 [Files]
-Source: "{{SOURCE_DIR}}\\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{{SOURCE_DIR}}\\*"; DestDir: "{app}"; Excludes: "fluxora-cli.exe"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{{SOURCE_DIR}}\\fluxora-cli.exe"; DestDir: "{app}\\bin"; Flags: ignoreversion
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files
 
 [Icons]

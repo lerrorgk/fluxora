@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -113,11 +114,30 @@ void main() {
     });
 
     test('rejects unauthenticated TCP RPC request', () async {
-      if (!Platform.isWindows) return;
+      final previousDataDir = appPath.dataDir;
+      if (!Platform.isWindows) {
+        // A path beyond the Unix socket length limit forces the TCP fallback.
+        final dir = await Directory(
+          '${sandbox.path}/${List.filled(150, 'x').join()}',
+        ).create();
+        appPath.dataDir = Completer<Directory>()..complete(dir);
+        addTearDown(() async {
+          await ExternalControl.stop();
+          appPath.dataDir = previousDataDir;
+        });
+      }
       ExternalControl.onRpcForTest = (req) async => {'ok': true, 'data': {}};
 
       await ExternalControl.start();
       final portFile = File(await appPath.controlPortFilePath);
+      if (!Platform.isWindows) {
+        expect(portFile.statSync().mode & 0x1ff, 0x180); // 0600
+      }
+      final authorized = await ExternalControl.sendRpc({
+        'id': '1',
+        'method': 'status',
+      });
+      expect(authorized['ok'], isTrue);
       final lines = portFile.readAsLinesSync();
       portFile.writeAsStringSync('${lines.first}\nwrong-token\n');
 
@@ -129,6 +149,83 @@ void main() {
               .having((e) => e.detail, 'detail', contains('unauthorized')),
         ),
       );
+    });
+
+    test('rejects invalid JSON, invalid requests, unavailable RPC, and oversized lines cleanly', () async {
+      await ExternalControl.start();
+
+      // 1. No RPC handler registered -> RPC_UNAVAILABLE.
+      final unavailable = await ExternalControl.sendRpc({
+        'id': 'u1',
+        'method': 'status',
+      });
+      expect(unavailable['ok'], isFalse);
+      expect((unavailable['error'] as Map)['code'], 'RPC_UNAVAILABLE');
+
+      // 2. Register handler that throws -> INTERNAL_ERROR.
+      ExternalControl.onRpcForTest = (req) async {
+        if (req['method'] == 'boom') {
+          throw StateError('simulated crash');
+        }
+        return {'ok': true, 'data': {'echo': req['method']}};
+      };
+
+      final boom = await ExternalControl.sendRpc({'id': 'b1', 'method': 'boom'});
+      expect(boom['ok'], isFalse);
+      expect((boom['error'] as Map)['code'], 'INTERNAL_ERROR');
+
+      // 3. Raw oversized line (>4 MiB) -> PAYLOAD_TOO_LARGE, and server stays healthy after.
+      Future<String> sendRawLine(String rawLine) async {
+        if (Platform.isWindows) {
+          final portFile = File(await appPath.controlPortFilePath);
+          final lines = portFile.readAsLinesSync();
+          final port = int.parse(lines[0].trim());
+          final token = lines[1].trim();
+          final socket = await Socket.connect(InternetAddress.loopbackIPv4, port);
+          try {
+            socket.write('$token $rawLine\n');
+            await socket.flush();
+            final bytes = <int>[];
+            await for (final chunk in socket) {
+              bytes.addAll(chunk);
+              if (chunk.contains(10)) break;
+            }
+            return String.fromCharCodes(bytes).trim();
+          } finally {
+            await socket.close();
+          }
+        } else {
+          final sockPath = await appPath.controlSocketPath;
+          final socket = await Socket.connect(
+            InternetAddress(sockPath, type: InternetAddressType.unix),
+            0,
+          );
+          try {
+            socket.write('$rawLine\n');
+            await socket.flush();
+            final bytes = <int>[];
+            await for (final chunk in socket) {
+              bytes.addAll(chunk);
+              if (chunk.contains(10)) break;
+            }
+            return String.fromCharCodes(bytes).trim();
+          } finally {
+            await socket.close();
+          }
+        }
+      }
+
+      final badJsonReply = await sendRawLine('rpc {not-json');
+      expect(badJsonReply, contains('INVALID_JSON'));
+
+      final oversized = 'rpc {"v":1,"id":"big","method":"status","params":{"pad":"${'a' * (ExternalControl.maxRpcLineLength + 512)}"}}';
+      final tooLargeReply = await sendRawLine(oversized);
+      expect(tooLargeReply, contains('PAYLOAD_TOO_LARGE'));
+
+      // Server remains usable after rejecting an oversized line.
+      final healthy = await ExternalControl.sendRpc({'id': 'ok1', 'method': 'ping'});
+      expect(healthy['ok'], isTrue);
+      expect((healthy['data'] as Map)['echo'], 'ping');
     });
   });
 
@@ -347,6 +444,130 @@ void main() {
           isA<ControlRpcException>().having((e) => e.code, 'code', 'INVALID_VALUE'),
         ),
       );
+    });
+
+    test('validates new settings, unsafe guards, port collisions, and apply effects', () {
+      // Unsafe guards on externalController=open, secret, authentication, vpn.networkFix=true
+      for (final patch in <Map<String, Object?>>[
+        {'clash.externalController': 'open'},
+        {'clash.secret': 'new-secret'},
+        {'clash.authentication': ['u:p']},
+        {'vpn.networkFix': true},
+      ]) {
+        expect(
+          () => registry.evaluatePatch(
+            baseConfig,
+            patch,
+            allowUnsafe: false,
+            showSecrets: false,
+          ),
+          throwsA(
+            isA<ControlRpcException>().having(
+              (e) => e.code,
+              'code',
+              'UNSAFE_OPERATION_DENIED',
+            ),
+          ),
+          reason: 'Expected UNSAFE_OPERATION_DENIED for $patch',
+        );
+      }
+
+      // Inbound port collision detection
+      expect(
+        () => registry.evaluatePatch(
+          baseConfig,
+          {'clash.mixedPort': 18080, 'clash.socksPort': 18080},
+          allowUnsafe: false,
+          showSecrets: false,
+        ),
+        throwsA(
+          isA<ControlRpcException>().having((e) => e.code, 'code', 'INVALID_VALUE'),
+        ),
+      );
+
+      // TUN MTU minimum 1280 and effect == applyProfile
+      expect(
+        () => registry.evaluatePatch(
+          baseConfig,
+          {'clash.tun.mtu': 1200},
+          allowUnsafe: false,
+          showSecrets: false,
+        ),
+        throwsA(
+          isA<ControlRpcException>().having((e) => e.code, 'code', 'INVALID_VALUE'),
+        ),
+      );
+
+      for (final key in [
+        'clash.tun.mtu',
+        'clash.tun.dnsMode',
+        'clash.tun.endpointIndependentNat',
+        'clash.externalController',
+        'vpn.controllerPortFallback',
+        'app.healthCheckTimeout',
+      ]) {
+        expect(
+          registry.lookup(key)?.effect,
+          SettingApplyEffect.applyProfile,
+          reason: 'Expected applyProfile effect for $key',
+        );
+      }
+      expect(registry.lookup('clash.mixedPort')?.touchesSystemProxy, isTrue);
+
+      // New settings patch cleanly
+      final next = registry.evaluatePatch(
+        baseConfig,
+        {
+          'clash.externalUiName': 'metacubexd',
+          'clash.externalUiUrl': 'https://example.com/ui.zip',
+          'vpn.networkFix': true,
+          'vpn.trayEnhancement': true,
+          'vpn.enableTraySpeed': false,
+          'vpn.alwaysShowTitleBar': true,
+          'app.pinnedMediaPlatforms': ['Netflix', 'ChatGPT'],
+          'app.mediaUnlockRefreshOnNodeChange': true,
+          'proxies.concurrencyLimit': 64,
+          'proxies.hideTimeoutProxies': true,
+          'proxies.showHiddenItems': true,
+          'proxies.sortType': 'delay',
+          'window.isPinned': true,
+        },
+        allowUnsafe: true,
+        showSecrets: false,
+      );
+      expect(next.config.patchClashConfig.externalUiName, 'metacubexd');
+      expect(next.config.patchClashConfig.externalUiUrl, 'https://example.com/ui.zip');
+      expect(next.config.vpnProps.networkFix, isTrue);
+      expect(next.config.vpnProps.trayEnhancement, isTrue);
+      expect(next.config.vpnProps.enableTraySpeed, isFalse);
+      expect(next.config.vpnProps.alwaysShowTitleBar, isTrue);
+      expect(next.config.appSetting.pinnedMediaPlatforms, [
+        MediaPlatform.netflix,
+        MediaPlatform.openai,
+      ]);
+      expect(next.config.appSetting.mediaUnlockRefreshOnNodeChange, isTrue);
+      expect(next.config.proxiesStyle.concurrencyLimit, 64);
+      expect(next.config.proxiesStyle.hideTimeoutProxies, isTrue);
+      expect(next.config.proxiesStyle.showHiddenItems, isTrue);
+      expect(next.config.proxiesStyle.sortType, ProxiesSortType.delay);
+      expect(next.config.windowProps.isPinned, isTrue);
+
+      // Batch atomicity: invalid key rejects entire batch without mutating baseConfig
+      expect(
+        () => registry.evaluatePatch(
+          baseConfig,
+          {
+            'proxies.concurrencyLimit': 100,
+            'proxies.sortType': 'nonexistent_sort',
+          },
+          allowUnsafe: false,
+          showSecrets: false,
+        ),
+        throwsA(
+          isA<ControlRpcException>().having((e) => e.code, 'code', 'INVALID_VALUE'),
+        ),
+      );
+      expect(baseConfig.proxiesStyle.concurrencyLimit, isNot(100));
     });
   });
 }

@@ -521,14 +521,46 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Write-Error "SignTool failed for $target (exit $LASTEXITCODE)"; exit 1 }
           Write-Host "Signed: $target"
 
+      - name: Verify CLI Artifact (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $dir = "build/windows/${{ matrix.arch == 'arm64' && 'arm64' || 'x64' }}/runner/Release"
+          $cli = Join-Path $dir 'fluxora-cli.exe'
+          if (-not (Test-Path $cli)) { Write-Error "CLI binary missing from Windows bundle: $cli"; exit 1 }
+          if ('${{ matrix.arch }}' -ne 'arm64') {
+            $out = & $cli --version --json
+            if ($LASTEXITCODE -ne 0) { Write-Error "fluxora-cli.exe --version failed (exit $LASTEXITCODE)"; exit 1 }
+            $parsed = $out | ConvertFrom-Json
+            if (-not $parsed.ok -or $parsed.data.cli -ne 'fluxora-cli') {
+              Write-Error "Unexpected fluxora-cli.exe --version output: $out"
+              exit 1
+            }
+            Write-Host "Verified Windows CLI version: $($parsed.data.version)"
+          }
+          $desc = if ('${{ matrix.compatible }}' -eq 'true') { "${{ matrix.arch }}-compatible" } else { "${{ matrix.arch }}" }
+          $portable = Get-Item "dist/Fluxora-*-windows-$desc-portable.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($portable) {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($portable.FullName)
+            try {
+              $hasCli = $zip.Entries | Where-Object { $_.FullName -ieq 'fluxora-cli.exe' }
+              if (-not $hasCli) { Write-Error "Portable ZIP is missing fluxora-cli.exe: $($portable.FullName)"; exit 1 }
+            } finally {
+              $zip.Dispose()
+            }
+          }
+
       - name: Verify Windows Signatures
         if: matrix.platform == 'windows' && env.SHOULD_SIGN == 'true'
         shell: pwsh
         run: |
           $targets = @(
             'libclash/windows/FluxoraCore.exe',
+            'libclash/windows/fluxora-cli.exe',
             'libclash/windows/FluxoraHelperService.exe',
             'build/windows/${{ matrix.arch == 'arm64' && 'arm64' || 'x64' }}/runner/Release/Fluxora.exe',
+            'build/windows/${{ matrix.arch == 'arm64' && 'arm64' || 'x64' }}/runner/Release/fluxora-cli.exe',
             'build/windows/${{ matrix.arch == 'arm64' && 'arm64' || 'x64' }}/runner/Release/FluxoraLoopbackManager.exe'
           )
           if ($env:INSTALLER_PATH) { $targets += $env:INSTALLER_PATH }
@@ -572,7 +604,7 @@ jobs:
             Write-Host "No temporary signing certificate to remove."
           }
       
-      - name: Verify Core Permissions (Linux)
+      - name: Verify Core & CLI Packaging (Linux)
         if: matrix.platform == 'linux'
         shell: bash
         env:
@@ -586,13 +618,16 @@ jobs:
             core=$(dpkg-deb -c "$deb" | awk '$1 ~ /^-/ && $2 == "root/root" && $NF ~ /\/FluxoraCore$/ {print $1, $NF}')
             test -n "$core"
             read -r mode path <<< "$core"
+            control=$(mktemp -d)
+            dpkg-deb -e "$deb" "$control"
             if [[ ${mode:3:1} != s ]]; then
-              control=$(mktemp -d)
-              dpkg-deb -e "$deb" "$control"
               test -x "$control/postinst"
               grep -Fq "\"/${path#./}\"" "$control/postinst"
               grep -Eq '^[[:space:]]*chmod[[:space:]]+\+sx[[:space:]]+"\$CORE_PATH"' "$control/postinst"
             fi
+            dpkg-deb -c "$deb" | awk '$1 ~ /^-/ && $NF ~ /\/fluxora-cli$/ {found=1} END {exit !found}'
+            grep -Fq "/usr/bin/fluxora-cli" "$control/postinst"
+            rm -rf "$control"
           done
           if [[ $ARCH == amd64 ]]; then
             for rpm in dist/Fluxora-*-linux-"$PACKAGE_ARCH".rpm; do
@@ -600,8 +635,20 @@ jobs:
               test -f "$rpm"
               rpm -qp --qf '[%{FILEMODES:perms} %{FILEUSERNAME} %{FILENAMES}\n]' "$rpm" |
                 awk '$1 ~ /^-..s/ && $2 == "root" && $3 ~ /\/FluxoraCore$/ {found=1} END {exit !found}'
+              rpm -qp --qf '[%{FILENAMES}\n]' "$rpm" |
+                awk '$1 ~ /\/fluxora-cli$/ {found=1} END {exit !found}'
+              rpm -qp --qf '[%{FILENAMES}\n]' "$rpm" |
+                awk '$1 == "/usr/bin/fluxora-cli" {found=1} END {exit !found}'
             done
           fi
+
+      - name: Verify CLI Artifact (macOS)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          cli="build/macos/Build/Products/Release/Fluxora.app/Contents/MacOS/fluxora-cli"
+          test -x "$cli"
+          "$cli" --version --json | grep -Fq '"cli": "fluxora-cli"' || "$cli" --version --json --compact | grep -Fq '"cli":"fluxora-cli"'
 
       - name: Verify Android APK Signature
         if: matrix.platform == 'android'

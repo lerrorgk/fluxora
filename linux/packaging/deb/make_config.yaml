@@ -32,16 +32,33 @@ startup_wm_class: io.fluxora.app
 
 postinstall_scripts:
   - |
-    for CORE_PATH in "/usr/share/Fluxora/FluxoraCore" "/usr/share/Fluxora/FluxoraCore" "/usr/share/fluxora/FluxoraCore"; do
+    for CORE_PATH in "/usr/share/Fluxora/FluxoraCore" "/usr/share/fluxora/FluxoraCore"; do
       if [ -f "$CORE_PATH" ]; then
         chown root:root "$CORE_PATH" 2>/dev/null || true
         chmod +sx "$CORE_PATH" 2>/dev/null || true
       fi
     done
+    if [ ! -e /usr/bin/fluxora-cli ] && [ ! -L /usr/bin/fluxora-cli ]; then
+      for CLI_PATH in "/usr/share/Fluxora/fluxora-cli" "/usr/share/fluxora/fluxora-cli"; do
+        if [ -f "$CLI_PATH" ]; then
+          ln -sT "$CLI_PATH" /usr/bin/fluxora-cli
+          break
+        fi
+      done
+    fi
 postuninstall_scripts:
   - |
-    for CORE_PATH in "/usr/share/Fluxora/FluxoraCore" "/usr/share/Fluxora/FluxoraCore" "/usr/share/fluxora/FluxoraCore"; do
+    for CORE_PATH in "/usr/share/Fluxora/FluxoraCore" "/usr/share/fluxora/FluxoraCore"; do
       if [ -f "$CORE_PATH" ]; then
         chmod -s "$CORE_PATH" 2>/dev/null || true
       fi
     done
+    case "$1" in
+      remove|purge)
+        case "$(readlink /usr/bin/fluxora-cli)" in
+          /usr/share/Fluxora/fluxora-cli|/usr/share/fluxora/fluxora-cli)
+            rm -f /usr/bin/fluxora-cli
+            ;;
+        esac
+        ;;
+    esac

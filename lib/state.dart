@@ -1150,7 +1150,9 @@ class GlobalState {
       rawConfig['sniffer'] = sniffer.toJson();
     }
     final guiTunnels = realPatchConfig.tunnels;
-    if (guiTunnels.isNotEmpty) {
+    if (globalState.config.overrideTunnel) {
+      rawConfig['tunnels'] = guiTunnels.map((t) => t.toClashJson()).toList();
+    } else if (guiTunnels.isNotEmpty) {
       final existingTunnels = rawConfig['tunnels'] as List? ?? [];
       final allTunnels = [
         ...existingTunnels,

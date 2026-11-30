@@ -111,14 +111,19 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: go test -mod=readonly -tags=with_gvisor ./...
-      - name: CLI unit tests
+      - name: CLI vet & unit tests
         working-directory: cli
         env:
           CGO_ENABLED: '0'
-        run: go test ./...
-      - name: Controller and desktop navigation regressions
+        run: |
+          go vet ./...
+          go test ./...
+      - name: Controller, RPC, CLI wire and desktop navigation regressions
         run: >-
           flutter test
+          test/common/external_control_rpc_test.dart
+          test/common/cli_wire_integration_test.dart
+          test/services/control_rpc_service_test.dart
           test/controller/change_mode_and_debounce_test.dart
           test/controller/change_proxies_batch_test.dart
           test/controller/core_watchdog_test.dart
@@ -135,3 +140,20 @@ jobs:
           test/widgets/route_motion_test.dart
       - name: Connection UI on wide and narrow screens
         run: flutter test test/views/ui_refinement_test.dart --name 'connection node|rejected picker|motion state and navigation frames|actual home and settings|network result motion'
+
+  cli-go120:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.20.x'
+      - name: Verify CLI builds and passes tests on Go 1.20 (compatible build floor)
+        working-directory: cli
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go vet ./...
+          go test ./...

@@ -7,20 +7,32 @@ extension _ControlRpcExtended on ControlRpcService {
   static const int _maxInlineYamlBytes = 2 * 1024 * 1024;
   static const int _maxBackupBytes = 64 * 1024 * 1024;
 
-  static final RegExp _yamlSecretLinePattern = RegExp(
-    r'^(\s*(?:-\s*)?(?:password|uuid|private-key|secret|token|auth-str|obfs-password|preshared-key|age-secret-key|psk)\s*:\s*)(.+?)\s*$',
+
+  static final RegExp _yamlUrlPattern = RegExp(
+    r'''https?://[^\s"'`}\],]+''',
     caseSensitive: false,
   );
+
 
   static const Set<String> _sensitiveProxyKeys = {
     'password',
     'uuid',
     'private-key',
+    'private_key',
     'secret',
     'token',
+    'authorization',
+    'auth',
     'auth-str',
+    'auth_str',
     'obfs-password',
+    'obfs_password',
+    'pre-shared-key',
+    'pre_shared_key',
     'preshared-key',
+    'preshared_key',
+    'age-secret-key',
+    'age_secret_key',
     'psk',
     'username',
   };
@@ -120,6 +132,13 @@ extension _ControlRpcExtended on ControlRpcService {
         params,
         'useScriptOverride',
       );
+      if (useScript && !next.useScriptOverride && !flags.allowUnsafe) {
+        throw const ControlRpcException(
+          'UNSAFE_OPERATION_DENIED',
+          'Enabling script override on a profile requires --allow-unsafe',
+          hint: 'Re-run with --allow-unsafe to allow JavaScript override execution.',
+        );
+      }
       if (next.useScriptOverride != useScript) {
         next = next.copyWith(useScriptOverride: useScript);
         changedFields.add('useScriptOverride');
@@ -132,6 +151,13 @@ extension _ControlRpcExtended on ControlRpcService {
           ControlRpcService._optionalString(params, 'scriptId') ?? '';
       String? resolvedId;
       if (rawScript.isNotEmpty && rawScript.toLowerCase() != 'none') {
+        if (!flags.allowUnsafe) {
+          throw const ControlRpcException(
+            'UNSAFE_OPERATION_DENIED',
+            'Assigning a JavaScript override script to a profile requires --allow-unsafe',
+            hint: 'Re-run with --allow-unsafe to allow script execution.',
+          );
+        }
         final props = ref.read(scriptStateProvider);
         final script = _resolveScript(props, rawScript);
         resolvedId = script.id;
@@ -140,6 +166,40 @@ extension _ControlRpcExtended on ControlRpcService {
         next = next.copyWith(scriptId: resolvedId);
         changedFields.add('scriptId');
         needsApply = true;
+      }
+    }
+
+    if (params.containsKey('portalUrl')) {
+      final portalUrl =
+          ControlRpcService._optionalString(params, 'portalUrl') ?? '';
+      if (portalUrl.isNotEmpty) {
+        final uri = Uri.tryParse(portalUrl);
+        if (uri == null ||
+            !{'http', 'https'}.contains(uri.scheme.toLowerCase()) ||
+            uri.host.isEmpty) {
+          throw const ControlRpcException(
+            'INVALID_VALUE',
+            'portalUrl must be a valid http(s) URL',
+          );
+        }
+      }
+      if (next.portalUrl != portalUrl) {
+        next = next.copyWith(
+          portalUrl: portalUrl,
+          portalSource: portalUrl.isEmpty
+              ? ProfilePortalSource.unset
+              : ProfilePortalSource.manual,
+        );
+        changedFields.add('portalUrl');
+      }
+    }
+
+    if (params.containsKey('portalLabel')) {
+      final portalLabel =
+          ControlRpcService._optionalString(params, 'portalLabel') ?? '';
+      if (next.portalLabel != portalLabel) {
+        next = next.copyWith(portalLabel: portalLabel);
+        changedFields.add('portalLabel');
       }
     }
 
@@ -260,14 +320,12 @@ extension _ControlRpcExtended on ControlRpcService {
       };
     }
 
+    final wasInAggregate = profile.joinAggregate;
     ref.read(profilesProvider.notifier).setProfile(next);
     debouncer.cancel(FunctionTag.savePreferences);
     await controller.savePreferences();
     if (needsApply && clashCore.hasLiveProcess) {
-      final isCurrent = ref.read(currentProfileIdProvider) == next.id;
-      final inAggregate =
-          globalState.config.currentAggregateId != null || next.joinAggregate;
-      if (isCurrent || inAggregate) {
+      if (_shouldReloadForProfile(next.id, wasInAggregate: wasInAggregate)) {
         await controller.applyProfile(silence: true);
       }
     }
@@ -284,25 +342,82 @@ extension _ControlRpcExtended on ControlRpcService {
     };
   }
 
-  String _redactYamlText(String raw) {
-    final lines = raw.split('\n');
-    final out = StringBuffer();
-    for (var i = 0; i < lines.length; i++) {
-      final line = lines[i];
-      final m = _yamlSecretLinePattern.firstMatch(line);
-      if (m != null) {
-        final value = m.group(2)?.trim() ?? '';
-        if (value.isNotEmpty && value != '""' && value != "''") {
-          out.write('${m.group(1)}<redacted>');
-        } else {
-          out.write(line);
-        }
-      } else {
-        out.write(line);
-      }
-      if (i + 1 < lines.length) out.write('\n');
+  static Future<String> redactYamlTextStatic(String raw) async {
+    final YamlNode root;
+    try {
+      root = loadYamlNode(raw);
+    } on YamlException {
+      // YAML parser errors include excerpts of the unredacted input.
+      throw const ControlRpcException(
+        'INVALID_YAML',
+        'Could not parse the profile YAML for redaction.',
+      );
     }
-    return out.toString();
+
+    // Aliases refer to the same YamlNode as their anchors. Mark secret nodes
+    // first so an alias cannot expose the original value under a different key.
+    final sensitive = Set<YamlNode>.identity();
+    final visited = Set<YamlNode>.identity();
+    void markSecrets(YamlNode node, {bool secret = false}) {
+      if (!(secret ? sensitive : visited).add(node)) return;
+      if (node is YamlMap) {
+        for (final entry in node.nodes.entries) {
+          final key = entry.key as YamlNode;
+          if (key is! YamlScalar) {
+            throw const ControlRpcException(
+              'INVALID_YAML',
+              'Profile YAML mapping keys must be scalars.',
+            );
+          }
+          final lower = key.value.toString().toLowerCase();
+          markSecrets(
+            entry.value,
+            secret: secret ||
+                lower == 'authentication' ||
+                _sensitiveProxyKeys.contains(lower),
+          );
+        }
+      } else if (node is YamlList) {
+        for (final item in node.nodes) {
+          markSecrets(item, secret: secret);
+        }
+      }
+    }
+    markSecrets(root);
+
+    // Bound expansion of repeated aliases when rendering the redacted copy.
+    var remaining = raw.length + ControlRpcService._maxProfileImportBytes;
+    Object? redact(YamlNode node) {
+      final value = node.value;
+      remaining -= value is String ? value.length + 1 : 1;
+      if (remaining < 0) {
+        throw const ControlRpcException(
+          'RESPONSE_TOO_LARGE',
+          'The expanded YAML exceeds the redaction size limit.',
+        );
+      }
+      if (sensitive.contains(node)) {
+        if (node is YamlList) {
+          return [for (final item in node.nodes) redact(item)];
+        }
+        return value == null || value == '' ? value : '<redacted>';
+      }
+      if (node is YamlMap) {
+        return {
+          for (final entry in node.nodes.entries)
+            redact(entry.key as YamlNode): redact(entry.value),
+        };
+      }
+      if (node is YamlList) return [for (final item in node.nodes) redact(item)];
+      if (value is String) {
+        return value.replaceAllMapped(_yamlUrlPattern, (match) {
+          return redactUrl(match.group(0)!, showSecrets: false);
+        });
+      }
+      return value;
+    }
+
+    return encodeYamlTask(redact(root));
   }
 
   Future<Map<String, Object?>> _handleProfileYamlGet(
@@ -311,43 +426,68 @@ extension _ControlRpcExtended on ControlRpcService {
   ) async {
     _requireController();
     final effective = params['effective'] == true;
+    final preview = params['preview'] == true;
     final outFile = ControlRpcService._optionalString(params, 'outFile');
-
-    final String sourcePath;
-    String? profileId;
-    String? profileLabel;
-    if (effective) {
-      sourcePath = await appPath.configFilePath;
-    } else {
-      final profile = _resolveTargetProfile(params);
-      profileId = profile.id;
-      profileLabel = profile.label ?? profile.id;
-      sourcePath = await appPath.getProfilePath(profile.id);
-    }
-
-    final file = File(sourcePath);
-    if (!await file.exists()) {
-      throw ControlRpcException(
-        'FILE_NOT_FOUND',
-        effective
-            ? 'Effective config.yaml does not exist yet (apply a profile first)'
-            : 'Profile YAML file does not exist: $sourcePath',
+    if (outFile != null && outFile.isNotEmpty && !flags.allowUnsafe) {
+      throw const ControlRpcException(
+        'UNSAFE_OPERATION_DENIED',
+        'Writing profile YAML directly from the Fluxora process to "outFile" requires --allow-unsafe',
+        hint: 'Use "fluxora-cli profile yaml get --out <file>" (which writes client-side) or pass --allow-unsafe.',
       );
     }
 
-    final rawContent = await file.readAsString();
-    final content = flags.showSecrets ? rawContent : _redactYamlText(rawContent);
+    String? sourcePath;
+    String? profileId;
+    String? profileLabel;
+    final String rawContent;
+    if (preview) {
+      final profile = _resolveTargetProfile(params);
+      profileId = profile.id;
+      profileLabel = profile.label ?? profile.id;
+      final runtimeConfig = await globalState.patchRawConfig(
+        patchConfig: globalState.config.patchClashConfig,
+        profile: profile,
+      );
+      rawContent = await encodeYamlTask(runtimeConfig);
+    } else {
+      if (effective) {
+        sourcePath = await appPath.configFilePath;
+      } else {
+        final profile = _resolveTargetProfile(params);
+        profileId = profile.id;
+        profileLabel = profile.label ?? profile.id;
+        sourcePath = await appPath.getProfilePath(profile.id);
+      }
+
+      final file = File(sourcePath);
+      if (!await file.exists()) {
+        throw ControlRpcException(
+          'FILE_NOT_FOUND',
+          effective
+              ? 'Effective config.yaml does not exist yet (apply a profile first)'
+              : 'Profile YAML file does not exist: $sourcePath',
+        );
+      }
+      rawContent = await file.readAsString();
+    }
+
+    final content =
+        flags.showSecrets ? rawContent : await redactYamlTextStatic(rawContent);
     final bytes = utf8.encode(content).length;
 
     if (outFile != null && outFile.isNotEmpty) {
       final dest = File(outFile);
-      await dest.parent.create(recursive: true);
-      await dest.writeAsString(content, flush: true);
+      if (!flags.dryRun) {
+        await dest.parent.create(recursive: true);
+        await dest.writeAsString(content, flush: true);
+      }
       return {
+        if (flags.dryRun) 'dryRun': true,
         'effective': effective,
+        'preview': preview,
         'profileId': ?profileId,
         'profileLabel': ?profileLabel,
-        'sourcePath': sourcePath,
+        'sourcePath': ?sourcePath,
         'outFile': dest.path,
         'bytes': bytes,
         'redacted': !flags.showSecrets,
@@ -358,15 +498,16 @@ extension _ControlRpcExtended on ControlRpcService {
       throw ControlRpcException(
         'RESPONSE_TOO_LARGE',
         'YAML content is $bytes bytes, exceeding the ${_maxInlineYamlBytes ~/ (1024 * 1024)} MiB inline RPC limit',
-        hint: 'Pass --out <file> to write the YAML directly to disk.',
+        hint: 'Pass --server-out <file> --allow-unsafe to write large YAML directly to disk.',
       );
     }
 
     return {
       'effective': effective,
+      'preview': preview,
       'profileId': ?profileId,
       'profileLabel': ?profileLabel,
-      'sourcePath': sourcePath,
+      'sourcePath': ?sourcePath,
       'bytes': bytes,
       'redacted': !flags.showSecrets,
       'content': content,
@@ -433,10 +574,29 @@ extension _ControlRpcExtended on ControlRpcService {
     }
 
     if (flags.dryRun) {
-      final validationMessage = await clashCore.validateConfig(
-        utils.patchYamlConfig(content),
-        ageSecretKey: profile.ageSecretKey,
+      var candidate = content;
+      final ageKey = profile.ageSecretKey;
+      if (ageKey != null && ageKey.isNotEmpty) {
+        try {
+          final decrypted = await clashCore.decryptAgeConfig(candidate, ageKey);
+          if (decrypted.isNotEmpty) candidate = decrypted;
+        } catch (_) {}
+      }
+      candidate = utils.patchYamlConfig(candidate);
+      var validationMessage = await clashCore.validateConfig(
+        candidate,
+        ageSecretKey: ageKey,
       );
+      if (validationMessage.isNotEmpty) {
+        final patched = utils.patchValidateConfig(candidate);
+        if (patched != candidate) {
+          final retryMsg = await clashCore.validateConfig(
+            patched,
+            ageSecretKey: ageKey,
+          );
+          if (retryMsg.isEmpty) validationMessage = '';
+        }
+      }
       return {
         'dryRun': true,
         'profileId': profile.id,
@@ -451,8 +611,7 @@ extension _ControlRpcExtended on ControlRpcService {
     ref.read(profilesProvider.notifier).setProfile(updated);
     debouncer.cancel(FunctionTag.savePreferences);
     await controller.savePreferences();
-    if (ref.read(currentProfileIdProvider) == updated.id &&
-        clashCore.hasLiveProcess) {
+    if (_shouldReloadForProfile(updated.id) && clashCore.hasLiveProcess) {
       await controller.applyProfile(silence: true);
     }
 
@@ -467,6 +626,30 @@ extension _ControlRpcExtended on ControlRpcService {
   Map<String, Object?> _redactProxyMap(
     Map<String, dynamic> map, {
     required bool showSecrets,
+  }) => redactProxyMapStatic(map, showSecrets: showSecrets);
+
+  static Object? _redactProxyValueStatic(
+    Object? value, {
+    required bool showSecrets,
+  }) {
+    if (value is Map) {
+      return redactProxyMapStatic(
+        Map<String, dynamic>.from(value),
+        showSecrets: showSecrets,
+      );
+    }
+    if (value is List) {
+      return [
+        for (final item in value)
+          _redactProxyValueStatic(item, showSecrets: showSecrets),
+      ];
+    }
+    return value;
+  }
+
+  static Map<String, Object?> redactProxyMapStatic(
+    Map<String, dynamic> map, {
+    required bool showSecrets,
   }) {
     final out = <String, Object?>{};
     map.forEach((k, v) {
@@ -478,13 +661,8 @@ extension _ControlRpcExtended on ControlRpcService {
         } else {
           out[k] = v;
         }
-      } else if (v is Map) {
-        out[k] = _redactProxyMap(
-          Map<String, dynamic>.from(v),
-          showSecrets: showSecrets,
-        );
       } else {
-        out[k] = v;
+        out[k] = _redactProxyValueStatic(v, showSecrets: showSecrets);
       }
     });
     return out;
@@ -584,6 +762,15 @@ extension _ControlRpcExtended on ControlRpcService {
           'Node links file does not exist: $filePath',
         );
       }
+      final stat = await file.stat();
+      if (stat.type != FileSystemEntityType.file ||
+          stat.size <= 0 ||
+          stat.size > ControlRpcService._maxProfileImportBytes) {
+        throw const ControlRpcException(
+          'INVALID_VALUE',
+          'Node links file must be a regular file between 1 byte and 16 MiB',
+        );
+      }
       sourceText = await file.readAsString();
     } else if (rawLinks is List) {
       sourceText = rawLinks.map((e) => e.toString()).join('\n');
@@ -630,8 +817,7 @@ extension _ControlRpcExtended on ControlRpcService {
     ref.read(profilesProvider.notifier).setProfile(updated);
     debouncer.cancel(FunctionTag.savePreferences);
     await controller.savePreferences();
-    if (ref.read(currentProfileIdProvider) == updated.id &&
-        clashCore.hasLiveProcess) {
+    if (_shouldReloadForProfile(updated.id) && clashCore.hasLiveProcess) {
       await controller.applyProfile(silence: true);
     }
 
@@ -688,7 +874,7 @@ extension _ControlRpcExtended on ControlRpcService {
       ref.read(profilesProvider.notifier).setProfile(result.profile);
       debouncer.cancel(FunctionTag.savePreferences);
       await controller.savePreferences();
-      if (ref.read(currentProfileIdProvider) == result.profile.id &&
+      if (_shouldReloadForProfile(result.profile.id) &&
           clashCore.hasLiveProcess) {
         await controller.applyProfile(silence: true);
       }
@@ -788,8 +974,7 @@ extension _ControlRpcExtended on ControlRpcService {
       }
     }
 
-    if (ref.read(currentProfileIdProvider) == profile.id &&
-        clashCore.hasLiveProcess) {
+    if (_shouldReloadForProfile(profile.id) && clashCore.hasLiveProcess) {
       await controller.applyProfile(silence: true);
     }
 
@@ -872,8 +1057,7 @@ extension _ControlRpcExtended on ControlRpcService {
       (_) => preview,
       reloadCore: false,
     );
-    if (ref.read(currentProfileIdProvider) == profile.id &&
-        clashCore.hasLiveProcess) {
+    if (_shouldReloadForProfile(profile.id) && clashCore.hasLiveProcess) {
       await controller.applyProfile(silence: true);
     }
 
@@ -1444,6 +1628,14 @@ extension _ControlRpcExtended on ControlRpcService {
     final refreshed = await clashCore.getExternalProviders();
     ref.read(providersProvider.notifier).value = refreshed;
     await controller.updateGroups(preloadedProviders: refreshed);
+    final updatedRuleProvider = targets.any(
+      (t) =>
+          t.type.toLowerCase() == 'rule' &&
+          results.any((r) => r['name'] == t.name && r['ok'] == true),
+    );
+    if (updatedRuleProvider && ref.read(currentProfileProvider) != null) {
+      await controller.applyProfile(silence: true);
+    }
 
     final failed = results.where((r) => r['ok'] != true).length;
     if (!all && failed > 0) {
@@ -1517,6 +1709,14 @@ extension _ControlRpcExtended on ControlRpcService {
     final refreshed = await clashCore.getExternalProviders();
     ref.read(providersProvider.notifier).value = refreshed;
     await controller.updateGroups(preloadedProviders: refreshed);
+    final loadedProvider = refreshed
+        .where((pItem) => pItem.name == name)
+        .firstOrNull;
+    if (loadedProvider != null &&
+        loadedProvider.type.toLowerCase() == 'rule' &&
+        ref.read(currentProfileProvider) != null) {
+      await controller.applyProfile(silence: true);
+    }
 
     return {
       'name': name,
@@ -1681,7 +1881,7 @@ extension _ControlRpcExtended on ControlRpcService {
     final spec = ControlRpcService._optionalString(params, 'spec');
     final enableOverride = params.containsKey('enableOverride')
         ? ControlRpcService._requireBool(params, 'enableOverride')
-        : true;
+        : false;
 
     final TunnelEntry entry;
     if (spec != null && spec.isNotEmpty) {
@@ -1792,6 +1992,13 @@ extension _ControlRpcExtended on ControlRpcService {
     }
 
     final removed = current.length - next.length;
+    if (!all && id != null && id.isNotEmpty && removed == 0) {
+      throw ControlRpcException(
+        'TUNNEL_NOT_FOUND',
+        'Tunnel "$id" not found',
+        hint: 'Run "fluxora-cli tunnel list" to inspect configured tunnel IDs.',
+      );
+    }
     if (flags.dryRun) {
       return {
         'dryRun': true,
@@ -1982,6 +2189,15 @@ extension _ControlRpcExtended on ControlRpcService {
         (ControlRpcService._optionalInt(params, 'timeoutSec') ?? 60)
             .clamp(5, 180);
 
+    final beforeStatus = await clashCore.speedTestStatus();
+    if (beforeStatus.isRunning) {
+      throw const ControlRpcException(
+        'SPEEDTEST_BUSY',
+        'A speed test is already in progress',
+        hint: 'Poll with "fluxora-cli diag speedtest --status" until it finishes.',
+      );
+    }
+
     await clashCore.speedTest(outbound: outbound);
     if (!wait) {
       final status = await clashCore.speedTestStatus();
@@ -2076,9 +2292,7 @@ extension _ControlRpcExtended on ControlRpcService {
     String? resolvedIp = explicitIp;
 
     if (resolvedIp == null || resolvedIp.isEmpty) {
-      final version = versionRaw.toLowerCase() == 'auto'
-          ? IpVersion.unknown
-          : IpVersion.fromString(versionRaw);
+      final version = _parseIpVersionStrict(versionRaw);
       final res = await publicIpService.fetchPublicIp(
         proxyPort: proxyPort,
         targetVersion: version,
@@ -2105,6 +2319,23 @@ extension _ControlRpcExtended on ControlRpcService {
       if (info != null) 'publicIp': info.toJson(),
       if (reputation != null) 'reputation': _serializeIpReputation(reputation),
     };
+  }
+
+  static IpVersion _parseIpVersionStrict(String raw) {
+    switch (raw.trim().toLowerCase()) {
+      case '' || 'auto':
+        return IpVersion.unknown;
+      case 'v4' || 'ipv4' || '4':
+        return IpVersion.v4;
+      case 'v6' || 'ipv6' || '6':
+        return IpVersion.v6;
+      default:
+        throw ControlRpcException(
+          'INVALID_VALUE',
+          'Unknown IP version "$raw"',
+          hint: 'Use one of: auto, v4, v6.',
+        );
+    }
   }
 
   Future<Map<String, Object?>> _handleDiagUnlock(
@@ -2247,7 +2478,7 @@ extension _ControlRpcExtended on ControlRpcService {
           ? ControlRpcService._requireString(params, 'name')
           : existing.name,
       protocol: params.containsKey('protocol')
-          ? ChainProxyProtocol.fromString(
+          ? ControlRpcService.parseChainProtocolStrict(
               ControlRpcService._requireString(params, 'protocol'),
             )
           : existing.protocol,
@@ -2652,7 +2883,14 @@ extension _ControlRpcExtended on ControlRpcService {
         'Backup payload is AES-256-GCM encrypted (FLXENC01); provide --password to decrypt',
       );
     }
-    return BackupCrypto.decrypt(Uint8List.fromList(rawBytes), password);
+    try {
+      return await BackupCrypto.decrypt(Uint8List.fromList(rawBytes), password);
+    } catch (e) {
+      throw ControlRpcException(
+        'BACKUP_DECRYPT_FAILED',
+        'Failed to decrypt backup payload (wrong password or corrupted archive): $e',
+      );
+    }
   }
 
   Future<Map<String, Object?>> _handleBackupExport(
@@ -2663,6 +2901,13 @@ extension _ControlRpcExtended on ControlRpcService {
     final filePath = ControlRpcService._requireString(params, 'file');
     final password = ControlRpcService._optionalString(params, 'password');
     final encrypted = password != null && password.isNotEmpty;
+    if (!encrypted && !flags.showSecrets && !flags.allowUnsafe) {
+      throw const ControlRpcException(
+        'UNSAFE_OPERATION_DENIED',
+        'Exporting an unencrypted backup containing plaintext subscriptions and credentials requires --password, --show-secrets, or --allow-unsafe',
+        hint: 'Provide --password <secret> for an encrypted backup, or re-run with --show-secrets / --allow-unsafe.',
+      );
+    }
 
     if (flags.dryRun) {
       return {
@@ -2676,6 +2921,12 @@ extension _ControlRpcExtended on ControlRpcService {
     final payload = encrypted
         ? await BackupCrypto.encrypt(Uint8List.fromList(rawZip), password)
         : rawZip;
+    if (payload.length > _maxBackupBytes) {
+      throw const ControlRpcException(
+        'INVALID_VALUE',
+        'Backup exceeds the 64 MiB restore limit.',
+      );
+    }
 
     final dest = File(filePath);
     await dest.parent.create(recursive: true);
@@ -2865,6 +3116,13 @@ extension _ControlRpcExtended on ControlRpcService {
     if (params['test'] == true) {
       final client = DAVClient(next);
       reachable = await client.pingCompleter.future;
+      if (reachable != true) {
+        throw const ControlRpcException(
+          'WEBDAV_UNREACHABLE',
+          'WebDAV connection test failed; existing configuration was not modified',
+          hint: 'Verify --uri, --user, and --password, or omit --test to save without probing.',
+        );
+      }
     }
 
     ref.read(appDAVSettingProvider.notifier).value = next;
@@ -2915,14 +3173,23 @@ extension _ControlRpcExtended on ControlRpcService {
     }
 
     final bytes = await controller.backupData();
+    final uploadBytes = encrypted
+        ? await BackupCrypto.encrypt(Uint8List.fromList(bytes), password)
+        : Uint8List.fromList(bytes);
     final client = DAVClient(dav);
     final ok = await client.backup(
       Uint8List.fromList(bytes),
       password: encrypted ? password : null,
     );
+    if (!ok) {
+      throw const ControlRpcException(
+        'WEBDAV_BACKUP_FAILED',
+        'Failed to upload backup to WebDAV server',
+      );
+    }
     return {
-      'uploaded': ok,
-      'bytes': bytes.length,
+      'uploaded': true,
+      'bytes': uploadBytes.length,
       'encrypted': encrypted,
     };
   }
@@ -2977,6 +3244,7 @@ extension _ControlRpcExtended on ControlRpcService {
   Future<Map<String, Object?>> _handleSystemHelper() async {
     _requireController();
     if (system.isWindows) {
+      await globalState.ensureCoreSha();
       final status = await windows?.checkService();
       final helperPath = appPath.helperPath;
       final corePath = appPath.corePath;
@@ -3003,6 +3271,72 @@ extension _ControlRpcExtended on ControlRpcService {
       'corePath': corePath,
       'coreExists': await File(corePath).exists(),
       'helperApplicable': false,
+    };
+  }
+
+  Future<Map<String, Object?>> _handleSystemHelperAction(
+    Map<String, Object?> params,
+    _RpcFlags flags,
+  ) async {
+    _requireController();
+    if (!system.isWindows) {
+      throw const ControlRpcException(
+        'UNSUPPORTED_PLATFORM',
+        'Windows helper service actions are only available on Windows',
+      );
+    }
+    if (!flags.allowUnsafe) {
+      throw const ControlRpcException(
+        'UNSAFE_OPERATION_DENIED',
+        'Installing, starting, or stopping the Windows helper service requires --allow-unsafe',
+        hint: 'Re-run with --allow-unsafe to manage the Windows helper service.',
+      );
+    }
+
+    final action = ControlRpcService._requireString(
+      params,
+      'action',
+    ).toLowerCase();
+    if (action != 'install' &&
+        action != 'register' &&
+        action != 'start' &&
+        action != 'stop') {
+      throw ControlRpcException(
+        'INVALID_VALUE',
+        'Unknown helper service action "$action"',
+        hint: 'Use one of: install, register, start, stop.',
+      );
+    }
+
+    final before = await windows?.checkService();
+    if (flags.dryRun) {
+      return {
+        'dryRun': true,
+        'action': action,
+        'serviceName': appHelperService,
+        'currentStatus': before?.name ?? 'unknown',
+      };
+    }
+
+    if (action == 'stop') {
+      final outcome = await windows?.stopHelperService();
+      final after = await windows?.checkService();
+      return {
+        'action': 'stop',
+        'serviceName': appHelperService,
+        'outcome': outcome?.name ?? 'unknown',
+        'stopped': outcome == HelperStopOutcome.stopped,
+        'status': after?.name ?? 'unknown',
+      };
+    }
+
+    final ok = await windows?.registerService() ?? false;
+    final after = await windows?.checkService();
+    return {
+      'action': action,
+      'serviceName': appHelperService,
+      'registered': ok,
+      'status': after?.name ?? 'unknown',
     };
   }
 
@@ -3040,6 +3374,873 @@ extension _ControlRpcExtended on ControlRpcService {
     return {
       'launched': launched,
       'executable': exePath,
+    };
+  }
+
+  // ── Core GC & Health ─────────────────────────────────────────────────────
+
+  Future<Map<String, Object?>> _handleCoreGc(
+    Map<String, Object?> params,
+  ) async {
+    _requireController();
+    if (!clashCore.hasLiveProcess) {
+      throw const ControlRpcException(
+        'CORE_NOT_RUNNING',
+        'Mihomo core is not running',
+      );
+    }
+    final forceFreeOSMemory = params.containsKey('forceFreeOSMemory')
+        ? ControlRpcService._requireBool(params, 'forceFreeOSMemory')
+        : false;
+    await clashCore.requestGc(forceFreeOSMemory: forceFreeOSMemory);
+    return {
+      'gcRequested': true,
+      'forceFreeOSMemory': forceFreeOSMemory,
+    };
+  }
+
+  Future<Map<String, Object?>> _handleCoreHealth() async {
+    _requireController();
+    final result = await CoreHealthService.instance.check();
+    return {
+      'state': result.state.name,
+      'isRunning': result.isRunning,
+      'checkedAt': result.checkedAt.toUtc().toIso8601String(),
+      if (result.latencyMs != null) 'latencyMs': result.latencyMs,
+      if (result.error != null) 'error': result.error,
+    };
+  }
+
+  // ── Profile Reorder / Share-Link Export / Age Keys ───────────────────────
+
+  Future<Map<String, Object?>> _handleProfileReorder(
+    Map<String, Object?> params,
+    _RpcFlags flags,
+  ) async {
+    final controller = _requireController();
+    final ref = controller.ref;
+    final rawOrder = params['order'];
+    if (rawOrder is! List || rawOrder.isEmpty) {
+      throw const ControlRpcException(
+        'INVALID_PARAMS',
+        '"order" must be a non-empty list of profile IDs or labels',
+      );
+    }
+    final existing = ref.read(profilesProvider);
+    final reordered = <Profile>[];
+    final seenIds = <String>{};
+    for (final entry in rawOrder) {
+      final target = entry?.toString().trim() ?? '';
+      if (target.isEmpty) {
+        throw const ControlRpcException(
+          'INVALID_PARAMS',
+          '"order" cannot contain empty entries',
+        );
+      }
+      final match = existing
+          .where((pItem) => pItem.id == target || pItem.label == target)
+          .firstOrNull;
+      if (match == null) {
+        throw ControlRpcException(
+          'PROFILE_NOT_FOUND',
+          'Profile "$target" not found',
+        );
+      }
+      if (!seenIds.add(match.id)) {
+        throw ControlRpcException(
+          'INVALID_PARAMS',
+          'Duplicate profile "${match.label ?? match.id}" in "order"',
+        );
+      }
+      reordered.add(match);
+    }
+    for (final pItem in existing) {
+      if (seenIds.add(pItem.id)) {
+        reordered.add(pItem);
+      }
+    }
+
+    final summary = [
+      for (final pItem in reordered)
+        {'id': pItem.id, 'label': pItem.label ?? pItem.id},
+    ];
+    if (flags.dryRun) {
+      return {
+        'dryRun': true,
+        'count': reordered.length,
+        'order': summary,
+      };
+    }
+
+    controller.setProfiles(reordered);
+    debouncer.cancel(FunctionTag.savePreferences);
+    await controller.savePreferences();
+    return {
+      'reordered': true,
+      'count': reordered.length,
+      'order': summary,
+    };
+  }
+
+  Future<Map<String, Object?>> _handleProfileExport(
+    Map<String, Object?> params,
+    _RpcFlags flags,
+  ) async {
+    _requireController();
+    if (!flags.showSecrets && !flags.allowUnsafe) {
+      throw const ControlRpcException(
+        'SECRETS_REDACTED',
+        'Exporting node share links includes raw credentials and requires --show-secrets',
+        hint: 'Re-run with --show-secrets to export share links.',
+      );
+    }
+    final profile = _resolveTargetProfile(params);
+    final query =
+        ControlRpcService._optionalString(params, 'query')?.toLowerCase();
+    final typeFilter =
+        ControlRpcService._optionalString(params, 'type')?.toLowerCase();
+    final exactName = ControlRpcService._optionalString(params, 'name');
+    final outFile = ControlRpcService._optionalString(params, 'outFile');
+
+    var proxies = await ManualProxyHelper.getProfileProxies(profile);
+    if (exactName != null && exactName.isNotEmpty) {
+      proxies = proxies
+          .where((pItem) => (pItem['name']?.toString() ?? '') == exactName)
+          .toList();
+    }
+    if (query != null && query.isNotEmpty) {
+      proxies = proxies.where((pItem) {
+        final name = (pItem['name']?.toString() ?? '').toLowerCase();
+        final server = (pItem['server']?.toString() ?? '').toLowerCase();
+        return name.contains(query) || server.contains(query);
+      }).toList();
+    }
+    if (typeFilter != null && typeFilter.isNotEmpty) {
+      proxies = proxies
+          .where(
+            (pItem) =>
+                (pItem['type']?.toString() ?? '').toLowerCase() == typeFilter,
+          )
+          .toList();
+    }
+
+    final links = <String>[];
+    final skipped = <String>[];
+    for (final proxy in proxies) {
+      final link = NodeShareLink.fromProxy(proxy);
+      if (link != null && link.isNotEmpty) {
+        links.add(link);
+      } else {
+        skipped.add(proxy['name']?.toString() ?? proxy['type']?.toString() ?? 'unknown');
+      }
+    }
+    final content = links.join('\n');
+
+    if (outFile != null && outFile.isNotEmpty) {
+      if (!flags.allowUnsafe) {
+        throw const ControlRpcException(
+          'UNSAFE_OPERATION_DENIED',
+          'Writing exported share links directly from the Fluxora process requires --allow-unsafe',
+          hint: 'Pass --allow-unsafe or let fluxora-cli write --out locally.',
+        );
+      }
+      final file = File(outFile);
+      await file.parent.create(recursive: true);
+      await file.writeAsString(content);
+      return {
+        'profileId': profile.id,
+        'profileLabel': profile.label ?? profile.id,
+        'exportedCount': links.length,
+        'skippedCount': skipped.length,
+        'outFile': file.path,
+        'bytes': utf8.encode(content).length,
+      };
+    }
+
+    return {
+      'profileId': profile.id,
+      'profileLabel': profile.label ?? profile.id,
+      'exportedCount': links.length,
+      'skippedCount': skipped.length,
+      if (skipped.isNotEmpty) 'skipped': skipped,
+      'links': links,
+      'content': content,
+    };
+  }
+
+  Future<Map<String, Object?>> _handleProfileAge(
+    Map<String, Object?> params,
+    _RpcFlags flags,
+  ) async {
+    _requireController();
+    final action = ControlRpcService._requireString(
+      params,
+      'action',
+    ).toLowerCase();
+    if (action == 'keygen') {
+      final keyPair = await clashCore.generateAgeKeyPair();
+      final secretKey = keyPair['secret-key'] ?? keyPair['secretKey'] ?? '';
+      final publicKey = keyPair['public-key'] ?? keyPair['publicKey'] ?? '';
+      if (secretKey.isEmpty || publicKey.isEmpty) {
+        throw const ControlRpcException(
+          'AGE_KEYGEN_FAILED',
+          'Core failed to generate an Age key pair',
+        );
+      }
+      return {
+        'action': 'keygen',
+        'publicKey': publicKey,
+        'secretKey': secretKey,
+      };
+    }
+    if (action == 'pubkey') {
+      final secretKey = ControlRpcService._requireString(params, 'secretKey');
+      final res = await clashCore.convertAgeSecretKeyToPublicKey(secretKey);
+      if (res.isError || (res.data ?? '').isEmpty) {
+        throw ControlRpcException(
+          'INVALID_VALUE',
+          res.message.isNotEmpty
+              ? res.message
+              : 'Failed to derive Age public key from secret key',
+        );
+      }
+      return {
+        'action': 'pubkey',
+        'publicKey': res.data!,
+      };
+    }
+    throw ControlRpcException(
+      'INVALID_VALUE',
+      'Unknown profile.age action "$action"',
+      hint: 'Use one of: keygen, pubkey.',
+    );
+  }
+
+  // ── Aggregate Merge Report ───────────────────────────────────────────────
+
+  Future<Map<String, Object?>> _handleAggregateReport() async {
+    _requireController();
+    final report = globalState.lastAggregateMergeReport;
+    if (report == null) {
+      return {
+        'hasReport': false,
+        'isEmpty': true,
+        'groupRenames': const <Object>[],
+        'droppedRules': const <String>[],
+        'droppedGroupProxies': const <String>[],
+        'skippedProviders': const <String>[],
+      };
+    }
+    return {
+      'hasReport': true,
+      'isEmpty': report.isEmpty,
+      'groupRenames': [
+        for (final r in report.groupRenames)
+          {'alias': r.alias, 'from': r.from, 'to': r.to},
+      ],
+      'droppedRules': report.droppedRules,
+      'droppedGroupProxies': report.droppedGroupProxies,
+      'skippedProviders': report.skippedProviders,
+    };
+  }
+
+  // ── Fixed Route Retry ────────────────────────────────────────────────────
+
+  Future<Map<String, Object?>> _handleFixedRetry(
+    Map<String, Object?> params,
+    _RpcFlags flags,
+  ) async {
+    _requireController();
+    await fixedProxyRoutes.load();
+    final port = ControlRpcService._requireInt(params, 'port');
+    final route = fixedProxyRoutes.routes
+        .where((r) => r.port == port)
+        .firstOrNull;
+    if (route == null) {
+      throw ControlRpcException(
+        'FIXED_ROUTE_NOT_FOUND',
+        'No fixed route configured on port $port',
+      );
+    }
+    if (!route.enabled) {
+      throw ControlRpcException(
+        'INVALID_OPERATION',
+        'Fixed route on port $port is disabled; enable it before retrying',
+      );
+    }
+    if (flags.dryRun) {
+      return {
+        'dryRun': true,
+        'port': port,
+        'route': ControlRpcService._serializeFixedRoute(route),
+      };
+    }
+    await fixedProxyRoutes.retry(port);
+    final updated = fixedProxyRoutes.routes
+        .where((r) => r.port == port)
+        .firstOrNull;
+    return {
+      'retried': true,
+      'port': port,
+      'route': ControlRpcService._serializeFixedRoute(updated ?? route),
+    };
+  }
+
+  // ── Chain Landing Import / Prune / Residential Check / Support Package ───
+
+  Future<Map<String, Object?>> _handleChainLandingImport(
+    Map<String, Object?> params,
+    _RpcFlags flags,
+  ) async {
+    _requireController();
+    await chainProxyManager.init();
+    final filePath = ControlRpcService._optionalString(params, 'file');
+    final inlineText = params['text']?.toString();
+    final dialerProxy = ControlRpcService._optionalString(
+      params,
+      'dialerProxy',
+    );
+    final hasFile = filePath != null && filePath.isNotEmpty;
+    final hasText = inlineText != null && inlineText.trim().isNotEmpty;
+    if (hasFile == hasText) {
+      throw const ControlRpcException(
+        'INVALID_PARAMS',
+        'Specify exactly one of "file" or "text"',
+      );
+    }
+
+    final String rawInput;
+    if (hasFile) {
+      final file = File(filePath);
+      if (!await file.exists()) {
+        throw ControlRpcException(
+          'FILE_NOT_FOUND',
+          'Landing proxy import file does not exist: $filePath',
+        );
+      }
+      final stat = await file.stat();
+      if (stat.type != FileSystemEntityType.file ||
+          stat.size > ControlRpcService._maxScriptImportBytes) {
+        throw const ControlRpcException(
+          'INVALID_VALUE',
+          'Import file must be a regular file under 2 MiB',
+        );
+      }
+      rawInput = await file.readAsString();
+    } else {
+      if (utf8.encode(inlineText!).length >
+          ControlRpcService._maxScriptImportBytes) {
+        throw const ControlRpcException(
+          'INVALID_VALUE',
+          'Import text exceeds 2 MiB limit',
+        );
+      }
+      rawInput = inlineText;
+    }
+
+    final parsed = LandingProxyParser.parseText(
+      rawInput,
+      dialerProxy: dialerProxy,
+    );
+    if (parsed.isEmpty) {
+      throw const ControlRpcException(
+        'INVALID_VALUE',
+        'No valid landing proxy entries could be parsed from input',
+      );
+    }
+
+    if (flags.dryRun) {
+      return {
+        'dryRun': true,
+        'parsedCount': parsed.length,
+        'landings': [
+          for (final lp in parsed)
+            ControlRpcService._serializeLandingProxy(
+              lp,
+              showSecrets: flags.showSecrets,
+            ),
+        ],
+      };
+    }
+
+    final added = await chainProxyManager.addLandingProxies(parsed);
+    return {
+      'parsedCount': parsed.length,
+      'added': added,
+      'skippedDuplicates': parsed.length - added,
+      'totalLandings': chainProxyManager.config.landingProxies.length,
+    };
+  }
+
+  Future<Map<String, Object?>> _handleChainLandingPrune(
+    _RpcFlags flags,
+  ) async {
+    _requireController();
+    await chainProxyManager.init();
+    final invalidIds = chainProxyManager.healthReports.entries
+        .where((e) => e.value.status == HealthStatus.error)
+        .map((e) => e.key)
+        .toSet();
+    final toRemove = chainProxyManager.config.landingProxies
+        .where((lp) => invalidIds.contains(lp.id))
+        .toList();
+
+    if (flags.dryRun) {
+      return {
+        'dryRun': true,
+        'wouldRemove': toRemove.length,
+        'targets': [
+          for (final lp in toRemove) {'id': lp.id, 'name': lp.name},
+        ],
+      };
+    }
+
+    final removed = await chainProxyManager.clearInvalidProxies();
+    return {
+      'removed': removed,
+      'remaining': chainProxyManager.config.landingProxies.length,
+    };
+  }
+
+  Future<Map<String, Object?>> _handleChainLandingCheckResidential(
+    Map<String, Object?> params,
+  ) async {
+    _requireController();
+    await chainProxyManager.init();
+    final landing = _resolveLanding(
+      ControlRpcService._requireString(params, 'target'),
+    );
+    final expectedIp = ControlRpcService._optionalString(params, 'expectedIp');
+    final timeoutMs =
+        (ControlRpcService._optionalInt(params, 'timeoutMs') ?? 10000).clamp(
+          1000,
+          60000,
+        );
+    final service = ResidentialIpCheckService(
+      timeout: Duration(milliseconds: timeoutMs),
+    );
+    final result = await service.check(
+      landing,
+      expectedIp: (expectedIp == null || expectedIp.isEmpty)
+          ? null
+          : expectedIp,
+    );
+    return {
+      'id': landing.id,
+      'name': landing.name,
+      'verdict': result.verdict.name,
+      'isUsable': result.isUsable,
+      'message': result.message,
+      'looksHosted': result.looksHosted,
+      if (result.exitIp != null) 'exitIp': result.exitIp,
+      if (result.country != null) 'country': result.country,
+      if (result.isp != null) 'isp': result.isp,
+      if (result.latencyMs != null) 'latencyMs': result.latencyMs,
+    };
+  }
+
+  Future<Map<String, Object?>> _handleChainSupportPackage(
+    Map<String, Object?> params,
+  ) async {
+    _requireController();
+    await chainProxyManager.init();
+    List<ChainSupportSection>? sections;
+    final rawSections = params['sections'];
+    if (rawSections is List && rawSections.isNotEmpty) {
+      sections = <ChainSupportSection>[];
+      for (final item in rawSections) {
+        final name = item?.toString().trim() ?? '';
+        final parsed = ChainSupportSection.values
+            .where((s) => s.name.toLowerCase() == name.toLowerCase())
+            .firstOrNull;
+        if (parsed == null) {
+          throw ControlRpcException(
+            'INVALID_VALUE',
+            'Unknown support package section "$name"',
+            hint:
+                'Valid sections: ${ChainSupportSection.values.map((s) => s.name).join(', ')}.',
+          );
+        }
+        if (!sections.contains(parsed)) {
+          sections.add(parsed);
+        }
+      }
+    }
+
+    final service = ChainSupportPackageService();
+    final pkg = await service.createPackage(
+      chainProxyManager,
+      sections: sections,
+    );
+    final zipFile = await service.exportPackage(pkg);
+    final size = await zipFile.length();
+    return {
+      'id': pkg.id,
+      'createdAt': pkg.createdAt.toUtc().toIso8601String(),
+      'path': zipFile.path,
+      'bytes': size,
+      'sections': [for (final s in pkg.includedSections) s.name],
+    };
+  }
+
+  // ── Script Get / Sync / Options ──────────────────────────────────────────
+
+  Future<Map<String, Object?>> _handleScriptGet(
+    Map<String, Object?> params,
+  ) async {
+    final controller = _requireController();
+    final props = controller.ref.read(scriptStateProvider);
+    final target = ControlRpcService._optionalString(params, 'target');
+    final Script script;
+    if (target == null || target.isEmpty) {
+      final current = props.currentScript;
+      if (current == null) {
+        throw const ControlRpcException(
+          'SCRIPT_NOT_FOUND',
+          'No active script selected; specify "target" by ID or label',
+        );
+      }
+      script = current;
+    } else {
+      script = _resolveScript(props, target);
+    }
+    final content = await script.readContent();
+    final bytes = utf8.encode(content).length;
+    if (bytes > ControlRpcService._maxScriptImportBytes) {
+      throw const ControlRpcException(
+        'PAYLOAD_TOO_LARGE',
+        'Script content exceeds 2 MiB inline RPC limit',
+      );
+    }
+    return {
+      'id': script.id,
+      'label': script.label,
+      'isCurrent': script.id == props.realId,
+      'compatible': script.compatible,
+      'digest': script.digest,
+      'bytes': bytes,
+      'content': content,
+    };
+  }
+
+  Future<Map<String, Object?>> _handleScriptSync(
+    Map<String, Object?> params,
+    _RpcFlags flags,
+  ) async {
+    if (!flags.allowUnsafe) {
+      throw const ControlRpcException(
+        'UNSAFE_OPERATION_DENIED',
+        'Syncing or importing remote JavaScript override scripts requires --allow-unsafe',
+        hint: 'Re-run with --allow-unsafe if you intentionally trust this remote script.',
+      );
+    }
+    final controller = _requireController();
+    final ref = controller.ref;
+    final target = ControlRpcService._optionalString(params, 'target');
+    final url = ControlRpcService._optionalString(params, 'url');
+    final labelParam = ControlRpcService._optionalString(params, 'label');
+    final use = params['use'] == true;
+
+    final props = ref.read(scriptStateProvider);
+    if ((target == null || target.isEmpty) && (url == null || url.isEmpty)) {
+      throw const ControlRpcException(
+        'INVALID_PARAMS',
+        'Specify either "target" (existing remote script) or "url" (download new/updated script)',
+      );
+    }
+
+    if (target != null && target.isNotEmpty && (url == null || url.isEmpty)) {
+      final existing = _resolveScript(props, target);
+      final scriptUrl = existing.url ?? '';
+      if (scriptUrl.isEmpty) {
+        throw ControlRpcException(
+          'INVALID_OPERATION',
+          'Script "${existing.label}" has no remote URL configured',
+        );
+      }
+      if (flags.dryRun) {
+        return {
+          'dryRun': true,
+          'mode': 'sync',
+          'id': existing.id,
+          'label': existing.label,
+          'url': redactUrl(scriptUrl, showSecrets: flags.showSecrets),
+        };
+      }
+      final res = await request.getTextResponseForUrl(scriptUrl);
+      if (!JavaScriptRuntimeManager.looksLikeScript(res.data)) {
+        throw const ControlRpcException(
+          'INVALID_SCRIPT',
+          'Downloaded content does not look like JavaScript (received HTML/empty body)',
+        );
+      }
+      final bytes = utf8.encode(res.data).length;
+      if (bytes > ControlRpcService._maxScriptImportBytes) {
+        throw const ControlRpcException(
+          'INVALID_VALUE',
+          'Downloaded script exceeds 2 MiB limit',
+        );
+      }
+      final oldContent = await existing.readContent();
+      if (oldContent.isNotEmpty && oldContent != res.data) {
+        JavaScriptRuntimeManager.invalidateCachedOptions(oldContent);
+      }
+      final updated = await existing.writeContent(res.data);
+      await _withoutNeedSetupListener(() async {
+        ref.read(scriptStateProvider.notifier).setScript(updated);
+        if (use && ref.read(scriptStateProvider).currentId != updated.id) {
+          ref.read(scriptStateProvider.notifier).setId(updated.id);
+        }
+      });
+      await controller.savePreferences();
+      if ((use || ref.read(scriptStateProvider).currentId == updated.id) &&
+          clashCore.hasLiveProcess &&
+          ref.read(currentProfileProvider) != null) {
+        await controller.applyProfile(silence: true);
+      }
+      return {
+        'synced': true,
+        'id': updated.id,
+        'label': updated.label,
+        'digest': updated.digest,
+        'bytes': bytes,
+        'isCurrent': ref.read(scriptStateProvider).currentId == updated.id,
+      };
+    }
+
+    final parsedUrl = Uri.tryParse(url!);
+    if (parsedUrl == null ||
+        (parsedUrl.scheme != 'http' && parsedUrl.scheme != 'https') ||
+        parsedUrl.host.isEmpty) {
+      throw ControlRpcException(
+        'INVALID_VALUE',
+        'Invalid remote script URL "$url"',
+      );
+    }
+
+    final existing = (target != null && target.isNotEmpty)
+        ? _resolveScript(props, target)
+        : (labelParam != null && labelParam.isNotEmpty
+              ? props.scripts.where((s) => s.label == labelParam).firstOrNull
+              : null);
+    final resolvedLabel = (labelParam != null && labelParam.isNotEmpty)
+        ? labelParam
+        : existing?.label ??
+              ref
+                  .read(scriptStateProvider.notifier)
+                  .getAvailableLabel(
+                    parsedUrl.pathSegments.isNotEmpty &&
+                            parsedUrl.pathSegments.last.trim().isNotEmpty
+                        ? parsedUrl.pathSegments.last.trim()
+                        : 'remote-script.js',
+                  );
+
+    if (flags.dryRun) {
+      return {
+        'dryRun': true,
+        'mode': existing == null ? 'import' : 'update',
+        'label': resolvedLabel,
+        'url': redactUrl(url, showSecrets: flags.showSecrets),
+        'use': use,
+      };
+    }
+
+    final res = await request.getTextResponseForUrl(url);
+    if (!JavaScriptRuntimeManager.looksLikeScript(res.data)) {
+      throw const ControlRpcException(
+        'INVALID_SCRIPT',
+        'Downloaded content does not look like JavaScript (received HTML/empty body)',
+      );
+    }
+    final bytes = utf8.encode(res.data).length;
+    if (bytes > ControlRpcService._maxScriptImportBytes) {
+      throw const ControlRpcException(
+        'INVALID_VALUE',
+        'Downloaded script exceeds 2 MiB limit',
+      );
+    }
+    if (existing != null) {
+      final oldContent = await existing.readContent();
+      if (oldContent.isNotEmpty && oldContent != res.data) {
+        JavaScriptRuntimeManager.invalidateCachedOptions(oldContent);
+      }
+    }
+    final base = (existing ?? Script.create(label: resolvedLabel, url: url))
+        .copyWith(label: resolvedLabel, url: url);
+    final stored = await base.writeContent(res.data);
+    await _withoutNeedSetupListener(() async {
+      ref.read(scriptStateProvider.notifier).setScript(stored);
+      if (use && ref.read(scriptStateProvider).currentId != stored.id) {
+        ref.read(scriptStateProvider.notifier).setId(stored.id);
+      }
+    });
+    await controller.savePreferences();
+    if ((use || ref.read(scriptStateProvider).currentId == stored.id) &&
+        clashCore.hasLiveProcess &&
+        ref.read(currentProfileProvider) != null) {
+      await controller.applyProfile(silence: true);
+    }
+    return {
+      'synced': true,
+      'id': stored.id,
+      'label': stored.label,
+      'digest': stored.digest,
+      'bytes': bytes,
+      'isCurrent': ref.read(scriptStateProvider).currentId == stored.id,
+    };
+  }
+
+  Future<Map<String, Object?>> _handleScriptOptions(
+    Map<String, Object?> params,
+    _RpcFlags flags,
+  ) async {
+    final controller = _requireController();
+    final ref = controller.ref;
+    final props = ref.read(scriptStateProvider);
+    final target = ControlRpcService._optionalString(params, 'target');
+    final Script script;
+    if (target == null || target.isEmpty) {
+      final current = props.currentScript;
+      if (current == null) {
+        throw const ControlRpcException(
+          'SCRIPT_NOT_FOUND',
+          'No active script selected; specify "target" by ID or label',
+        );
+      }
+      script = current;
+    } else {
+      script = _resolveScript(props, target);
+    }
+
+    final hasSet = params.containsKey('set') && params['set'] != null;
+    final clear = params['clear'] == true;
+    final replace = params['replace'] == true;
+
+    final content = await script.readContent();
+    final extracted = content.isEmpty
+        ? const <String, dynamic>{}
+        : await JavaScriptRuntimeManager.extractScriptOptions(content);
+
+    if (!hasSet && !clear) {
+      return {
+        'id': script.id,
+        'label': script.label,
+        'extracted': extracted,
+        'customOptions': script.customOptions ?? const <String, bool>{},
+      };
+    }
+
+    if (!flags.allowUnsafe) {
+      throw const ControlRpcException(
+        'UNSAFE_OPERATION_DENIED',
+        'Modifying script custom options requires --allow-unsafe',
+      );
+    }
+
+    final nextOptions = (clear || replace)
+        ? <String, bool>{}
+        : Map<String, bool>.from(script.customOptions ?? const {});
+    if (hasSet) {
+      final rawSet = params['set'];
+      if (rawSet is! Map) {
+        throw const ControlRpcException(
+          'INVALID_PARAMS',
+          '"set" must be a JSON object mapping option keys to booleans',
+        );
+      }
+      for (final entry in rawSet.entries) {
+        final key = entry.key.toString().trim();
+        if (key.isEmpty) continue;
+        final val = entry.value;
+        if (val is bool) {
+          nextOptions[key] = val;
+        } else if (val is String) {
+          final lower = val.trim().toLowerCase();
+          if (lower == 'true' || lower == '1' || lower == 'on') {
+            nextOptions[key] = true;
+          } else if (lower == 'false' || lower == '0' || lower == 'off') {
+            nextOptions[key] = false;
+          } else {
+            throw ControlRpcException(
+              'INVALID_VALUE',
+              'Script option "$key" expects a boolean, got "$val"',
+            );
+          }
+        } else {
+          throw ControlRpcException(
+            'INVALID_VALUE',
+            'Script option "$key" expects a boolean',
+          );
+        }
+      }
+    }
+
+    if (flags.dryRun) {
+      return {
+        'dryRun': true,
+        'id': script.id,
+        'label': script.label,
+        'customOptions': nextOptions,
+      };
+    }
+
+    final updated = script.copyWith(
+      customOptions: nextOptions.isEmpty ? null : nextOptions,
+    );
+    await _withoutNeedSetupListener(() async {
+      ref.read(scriptStateProvider.notifier).setScript(updated);
+    });
+    await controller.savePreferences();
+    if (props.currentId == updated.id &&
+        clashCore.hasLiveProcess &&
+        ref.read(currentProfileProvider) != null) {
+      await controller.applyProfile(silence: true);
+    }
+    return {
+      'id': updated.id,
+      'label': updated.label,
+      'extracted': extracted,
+      'customOptions': updated.customOptions ?? const <String, bool>{},
+    };
+  }
+
+  // ── App Local IP & Update Check ──────────────────────────────────────────
+
+  Future<Map<String, Object?>> _handleAppLocalIp(
+    Map<String, Object?> params,
+  ) async {
+    final controller = _requireController();
+    final refresh = params.containsKey('refresh')
+        ? ControlRpcService._requireBool(params, 'refresh')
+        : true;
+    if (refresh) {
+      await controller.updateLocalIp();
+    }
+    final ip = globalState.appState.localIp ?? '';
+    return {
+      'localIp': ip,
+      'refreshed': refresh,
+    };
+  }
+
+  Future<Map<String, Object?>> _handleAppCheckUpdate(
+    Map<String, Object?> params,
+  ) async {
+    _requireController();
+    final includePrerelease = params.containsKey('prerelease')
+        ? ControlRpcService._requireBool(params, 'prerelease')
+        : false;
+    final currentVersion = globalState.packageInfo.version;
+    final update = await request.checkForUpdate(
+      includePrerelease: includePrerelease,
+    );
+    return {
+      'currentVersion': currentVersion,
+      'includePrerelease': includePrerelease,
+      'hasUpdate': update != null,
+      if (update != null) 'latestTag': update['tag_name'],
+      if (update != null) 'releaseUrl': update['html_url'],
+      if (update != null) 'releaseNotes': update['body'],
     };
   }
 }

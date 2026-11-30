@@ -322,8 +322,10 @@ class ScriptState extends _$ScriptState with AutoDisposeNotifierMixin {
   Future<void> del(String label) async {
     final list = List<Script>.from(state.scripts);
     final index = list.indexWhere((item) => item.label == label);
+    String? removedId;
     if (index != -1) {
       final removed = list.removeAt(index);
+      removedId = removed.id;
       // P1 ② — the side file outlives the list entry unless removed here.
       try {
         await removed.deleteContent();
@@ -331,7 +333,11 @@ class ScriptState extends _$ScriptState with AutoDisposeNotifierMixin {
         commonPrint.log('Failed to delete script file: $e');
       }
     }
-    final nextId = label == state.currentId ? null : state.currentId;
+    final nextId =
+        (removedId != null && removedId == state.currentId) ||
+            label == state.currentId
+        ? null
+        : state.currentId;
     state = state.copyWith(scripts: list, currentId: nextId);
   }
 

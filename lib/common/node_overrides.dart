@@ -110,6 +110,15 @@ class NodeOverrideStore {
   Future<void> clear(String profileId, String nodeName) =>
       setOverride(profileId, nodeName, const {});
 
+  Future<void> clearProfile(String profileId) async {
+    await ensureLoaded();
+    final removedData = _data.remove(profileId) != null;
+    final removedRenames = _renames.remove(profileId) != null;
+    if (removedData || removedRenames) {
+      await _save();
+    }
+  }
+
   String? renameFor(String profileId, String nodeName) =>
       _renames[profileId]?[nodeName];
 
@@ -136,17 +145,19 @@ class NodeOverrideStore {
   /// 没有任何连接参数的代理，内核直接报错。
   void apply(String profileId, Map<String, dynamic> configMap) {
     final nodes = _data[profileId];
-    if (nodes == null || nodes.isEmpty) return;
-    final proxies = configMap['proxies'];
-    if (proxies is! List) return;
-    for (final item in proxies) {
-      if (item is! Map) continue;
-      final name = item['name']?.toString();
-      if (name == null) continue;
-      final fields = nodes[name];
-      if (fields == null || fields.isEmpty) continue;
-      for (final e in fields.entries) {
-        item[e.key] = e.value;
+    if (nodes != null && nodes.isNotEmpty) {
+      final proxies = configMap['proxies'];
+      if (proxies is List) {
+        for (final item in proxies) {
+          if (item is! Map) continue;
+          final name = item['name']?.toString();
+          if (name == null) continue;
+          final fields = nodes[name];
+          if (fields == null || fields.isEmpty) continue;
+          for (final e in fields.entries) {
+            item[e.key] = e.value;
+          }
+        }
       }
     }
     _applyRenames(profileId, configMap);

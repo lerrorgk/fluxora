@@ -16,6 +16,8 @@ func planProfileEdit(args []string) (*commandPlan, error) {
 			"target":              true,
 			"label":               true,
 			"url":                 true,
+			"portal-url":          true,
+			"portal-label":        true,
 			"auto-update":         true,
 			"auto-update-minutes": true,
 			"script":              true,
@@ -24,6 +26,7 @@ func planProfileEdit(args []string) (*commandPlan, error) {
 			"aggregate-alias":     true,
 			"group-switch":        true,
 			"age-key":             true,
+			"age-key-file":        true,
 		},
 		map[string]bool{
 			"replace-group-switches": true,
@@ -39,13 +42,29 @@ func planProfileEdit(args []string) (*commandPlan, error) {
 	for flagName, jsonKey := range map[string]string{
 		"label":           "label",
 		"url":             "url",
+		"portal-url":      "portalUrl",
+		"portal-label":    "portalLabel",
 		"script":          "scriptId",
 		"aggregate-alias": "aggregateAlias",
-		"age-key":         "ageSecretKey",
 	} {
 		if p.hasFlag(flagName) {
 			params[jsonKey] = p.stringVal(flagName)
 		}
+	}
+	if p.hasFlag("age-key") && p.hasFlag("age-key-file") {
+		return nil, usageErr("specify at most one of --age-key or --age-key-file")
+	}
+	if p.hasFlag("age-key-file") {
+		key, ok, err := readSecretInput("", p.stringVal("age-key-file"), false, "age-key")
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			params["ageSecretKey"] = key
+		}
+	} else if p.hasFlag("age-key") {
+		// Allow empty --age-key="" to clear an existing key.
+		params["ageSecretKey"] = p.stringVal("age-key")
 	}
 	for flagName, jsonKey := range map[string]string{
 		"auto-update":         "autoUpdate",
@@ -89,19 +108,100 @@ func planProfileEdit(args []string) (*commandPlan, error) {
 	}, nil
 }
 
+func planProfileExport(args []string) (*commandPlan, error) {
+	p, err := parseSubArgs(
+		args,
+		map[string]bool{
+			"profile": true,
+			"target":  true,
+			"name":    true,
+			"query":   true,
+			"type":    true,
+			"out":     true,
+		},
+		nil,
+	)
+	if err != nil {
+		return nil, err
+	}
+	params := map[string]interface{}{}
+	if t := firstNonEmpty(p.stringVal("target"), p.stringVal("profile"), firstPositional(p.Positional)); t != "" {
+		params["target"] = t
+	}
+	if v := p.stringVal("name"); v != "" {
+		params["name"] = v
+	}
+	if v := p.stringVal("query"); v != "" {
+		params["query"] = v
+	}
+	if v := p.stringVal("type"); v != "" {
+		params["type"] = v
+	}
+	plan := &commandPlan{Method: "profile.export", Params: params}
+	if out := p.stringVal("out"); out != "" {
+		plan.OutFile = out
+	}
+	return plan, nil
+}
+
+func planProfileAge(args []string) (*commandPlan, error) {
+	if len(args) == 0 {
+		return nil, usageErr("usage: fluxora-cli profile age <keygen | pubkey>")
+	}
+	switch strings.ToLower(args[0]) {
+	case "keygen", "generate":
+		if _, err := parsePositionalOnly(args[1:]); err != nil {
+			return nil, err
+		}
+		return &commandPlan{
+			Method: "profile.age",
+			Params: map[string]interface{}{"action": "keygen"},
+		}, nil
+	case "pubkey", "public":
+		p, err := parseSubArgs(
+			args[1:],
+			map[string]bool{"secret-key": true, "secret-key-file": true},
+			map[string]bool{"secret-key-stdin": true},
+		)
+		if err != nil {
+			return nil, err
+		}
+		inline := firstNonEmpty(p.stringVal("secret-key"), firstPositional(p.Positional))
+		secret, ok, err := readSecretInput(inline, p.stringVal("secret-key-file"), p.Bools["secret-key-stdin"], "secret-key")
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, usageErr("usage: fluxora-cli profile age pubkey (<secret-key> | --secret-key-file F | --secret-key-stdin)")
+		}
+		return &commandPlan{
+			Method: "profile.age",
+			Params: map[string]interface{}{"action": "pubkey", "secretKey": secret},
+		}, nil
+	default:
+		return nil, usageErr("unknown profile age subcommand %q (expected keygen, pubkey)", args[0])
+	}
+}
+
 func planProfileYaml(args []string) (*commandPlan, error) {
-	if len(args) == 0 || strings.ToLower(args[0]) == "get" {
+	if len(args) == 0 || strings.ToLower(args[0]) == "get" || strings.HasPrefix(args[0], "-") {
 		sub := args
 		if len(sub) > 0 && strings.ToLower(sub[0]) == "get" {
 			sub = sub[1:]
 		}
 		p, err := parseSubArgs(
 			sub,
-			map[string]bool{"profile": true, "target": true, "out": true},
-			map[string]bool{"effective": true},
+			map[string]bool{"profile": true, "target": true, "out": true, "server-out": true},
+			map[string]bool{"effective": true, "preview": true},
 		)
 		if err != nil {
 			return nil, err
+		}
+		if p.Bools["effective"] && p.Bools["preview"] {
+			return nil, usageErr("cannot specify both --effective and --preview")
+		}
+		if p.hasFlag("out") && p.hasFlag("server-out") {
+			return nil, usageErr("cannot specify both --out and --server-out")
 		}
 		params := map[string]interface{}{}
 		if t := firstNonEmpty(p.stringVal("target"), p.stringVal("profile"), firstPositional(p.Positional)); t != "" {
@@ -110,10 +210,21 @@ func planProfileYaml(args []string) (*commandPlan, error) {
 		if p.Bools["effective"] {
 			params["effective"] = true
 		}
-		if o := p.stringVal("out"); o != "" {
-			params["outFile"] = o
+		if p.Bools["preview"] {
+			params["preview"] = true
 		}
-		return &commandPlan{Method: "profile.yaml.get", Params: params}, nil
+		plan := &commandPlan{Method: "profile.yaml.get", Params: params}
+		if so := p.stringVal("server-out"); so != "" {
+			abs, err := resolveAbsPath(so)
+			if err != nil {
+				return nil, err
+			}
+			params["outFile"] = abs
+		} else if o := p.stringVal("out"); o != "" {
+			// Write locally from the CLI process using the caller's cwd without needing --allow-unsafe.
+			plan.OutFile = o
+		}
+		return plan, nil
 	}
 	if strings.ToLower(args[0]) == "set" {
 		p, err := parseSubArgs(
@@ -129,7 +240,11 @@ func planProfileYaml(args []string) (*commandPlan, error) {
 			params["target"] = t
 		}
 		if f := p.stringVal("file"); f != "" {
-			params["file"] = f
+			abs, err := resolveAbsPath(f)
+			if err != nil {
+				return nil, err
+			}
+			params["file"] = abs
 		}
 		if c := p.stringVal("content"); c != "" {
 			params["content"] = c
@@ -147,7 +262,7 @@ func planProfileYaml(args []string) (*commandPlan, error) {
 }
 
 func planProfileNodes(args []string) (*commandPlan, error) {
-	if len(args) == 0 || strings.ToLower(args[0]) == "list" {
+	if len(args) == 0 || strings.ToLower(args[0]) == "list" || strings.HasPrefix(args[0], "-") {
 		sub := args
 		if len(sub) > 0 && strings.ToLower(sub[0]) == "list" {
 			sub = sub[1:]
@@ -196,7 +311,11 @@ func planProfileNodes(args []string) (*commandPlan, error) {
 			params["target"] = t
 		}
 		if f := p.stringVal("file"); f != "" {
-			params["file"] = f
+			abs, err := resolveAbsPath(f)
+			if err != nil {
+				return nil, err
+			}
+			params["file"] = abs
 		} else {
 			links := append([]string{}, p.allStrings("link")...)
 			links = append(links, p.Positional...)
@@ -272,6 +391,9 @@ func planProfileNodes(args []string) (*commandPlan, error) {
 			if err := json.Unmarshal([]byte(rawFields), &fields); err != nil {
 				return nil, usageErr("invalid --fields JSON: %v", err)
 			}
+			if fields == nil {
+				return nil, usageErr("--fields expects a JSON object")
+			}
 		}
 		for _, kv := range p.allStrings("set") {
 			idx := strings.IndexByte(kv, '=')
@@ -294,7 +416,7 @@ func planProfileNodes(args []string) (*commandPlan, error) {
 }
 
 func planProfileChain(args []string) (*commandPlan, error) {
-	if len(args) == 0 || strings.ToLower(args[0]) == "get" {
+	if len(args) == 0 || strings.ToLower(args[0]) == "get" || strings.HasPrefix(args[0], "-") {
 		sub := args
 		if len(sub) > 0 && strings.ToLower(sub[0]) == "get" {
 			sub = sub[1:]
@@ -358,6 +480,11 @@ func planProfileChain(args []string) (*commandPlan, error) {
 
 func planAggregate(args []string) (*commandPlan, error) {
 	if len(args) == 0 || strings.ToLower(args[0]) == "status" || strings.ToLower(args[0]) == "list" {
+		if len(args) > 1 {
+			if _, err := parsePositionalOnly(args[1:]); err != nil {
+				return nil, err
+			}
+		}
 		return &commandPlan{Method: "aggregate.status"}, nil
 	}
 	aggValueFlags := map[string]bool{
@@ -375,6 +502,11 @@ func planAggregate(args []string) (*commandPlan, error) {
 		"apply-node-overrides": true,
 	}
 	switch strings.ToLower(args[0]) {
+	case "report":
+		if _, err := parsePositionalOnly(args[1:]); err != nil {
+			return nil, err
+		}
+		return &commandPlan{Method: "aggregate.report"}, nil
 	case "create", "add":
 		p, err := parseSubArgs(args[1:], aggValueFlags, map[string]bool{"use": true})
 		if err != nil {
@@ -429,25 +561,33 @@ func planAggregate(args []string) (*commandPlan, error) {
 			DefaultTimeout: 45 * time.Second,
 		}, nil
 	case "use", "select":
-		if len(args) < 2 {
+		pos, err := parsePositionalOnly(args[1:])
+		if err != nil {
+			return nil, err
+		}
+		if len(pos) < 1 {
 			return nil, usageErr("usage: fluxora-cli aggregate use <id|name|none>")
 		}
 		return &commandPlan{
 			Method:         "aggregate.use",
-			Params:         map[string]interface{}{"target": args[1]},
+			Params:         map[string]interface{}{"target": pos[0]},
 			DefaultTimeout: 45 * time.Second,
 		}, nil
 	case "delete", "remove", "rm":
-		if len(args) < 2 {
+		pos, err := parsePositionalOnly(args[1:])
+		if err != nil {
+			return nil, err
+		}
+		if len(pos) < 1 {
 			return nil, usageErr("usage: fluxora-cli aggregate delete <id|name>")
 		}
 		return &commandPlan{
 			Method:         "aggregate.delete",
-			Params:         map[string]interface{}{"target": args[1]},
+			Params:         map[string]interface{}{"target": pos[0]},
 			DefaultTimeout: 45 * time.Second,
 		}, nil
 	default:
-		return nil, usageErr("unknown aggregate subcommand %q (expected status, create, update, use, delete)", args[0])
+		return nil, usageErr("unknown aggregate subcommand %q (expected status, report, create, update, use, delete)", args[0])
 	}
 }
 
@@ -478,7 +618,7 @@ func applyAggregateOptions(p *parsedSubArgs, params map[string]interface{}) erro
 // ── External Providers & Geo Databases ──────────────────────────────────────
 
 func planProvider(args []string) (*commandPlan, error) {
-	if len(args) == 0 || strings.ToLower(args[0]) == "list" {
+	if len(args) == 0 || strings.ToLower(args[0]) == "list" || strings.HasPrefix(args[0], "-") {
 		sub := args
 		if len(sub) > 0 && strings.ToLower(sub[0]) == "list" {
 			sub = sub[1:]
@@ -524,9 +664,13 @@ func planProvider(args []string) (*commandPlan, error) {
 		if name == "" || file == "" {
 			return nil, usageErr("usage: fluxora-cli provider sideload <name> --file <path> --allow-unsafe")
 		}
+		abs, err := resolveAbsPath(file)
+		if err != nil {
+			return nil, err
+		}
 		return &commandPlan{
 			Method:         "provider.sideload",
-			Params:         map[string]interface{}{"name": name, "file": file},
+			Params:         map[string]interface{}{"name": name, "file": abs},
 			DefaultTimeout: 60 * time.Second,
 		}, nil
 	default:
@@ -536,12 +680,21 @@ func planProvider(args []string) (*commandPlan, error) {
 
 func planGeo(args []string) (*commandPlan, error) {
 	if len(args) == 0 || strings.ToLower(args[0]) == "list" {
+		if len(args) > 1 {
+			if _, err := parsePositionalOnly(args[1:]); err != nil {
+				return nil, err
+			}
+		}
 		return &commandPlan{Method: "geo.list"}, nil
 	}
 	if strings.ToLower(args[0]) == "update" || strings.ToLower(args[0]) == "sync" {
+		pos, err := parsePositionalOnly(args[1:])
+		if err != nil {
+			return nil, err
+		}
 		target := "all"
-		if len(args) > 1 {
-			target = args[1]
+		if len(pos) > 0 {
+			target = pos[0]
 		}
 		return &commandPlan{
 			Method:         "geo.update",
@@ -556,6 +709,11 @@ func planGeo(args []string) (*commandPlan, error) {
 
 func planTunnel(args []string) (*commandPlan, error) {
 	if len(args) == 0 || strings.ToLower(args[0]) == "list" {
+		if len(args) > 1 {
+			if _, err := parsePositionalOnly(args[1:]); err != nil {
+				return nil, err
+			}
+		}
 		return &commandPlan{Method: "tunnel.list"}, nil
 	}
 	switch strings.ToLower(args[0]) {
@@ -563,13 +721,13 @@ func planTunnel(args []string) (*commandPlan, error) {
 		p, err := parseSubArgs(
 			args[1:],
 			map[string]bool{"network": true, "address": true, "target": true, "proxy": true, "spec": true},
-			map[string]bool{"no-override": true},
+			map[string]bool{"override": true, "no-override": true},
 		)
 		if err != nil {
 			return nil, err
 		}
 		params := map[string]interface{}{
-			"enableOverride": !p.Bools["no-override"],
+			"enableOverride": p.Bools["override"] && !p.Bools["no-override"],
 		}
 		spec := firstNonEmpty(p.stringVal("spec"), firstPositional(p.Positional))
 		if spec != "" {
@@ -581,7 +739,7 @@ func planTunnel(args []string) (*commandPlan, error) {
 			addr := p.stringVal("address")
 			tgt := p.stringVal("target")
 			if addr == "" || tgt == "" {
-				return nil, usageErr("usage: fluxora-cli tunnel add (<spec> | --address <a:p> --target <t:p> [--network tcp/udp] [--proxy P])")
+				return nil, usageErr("usage: fluxora-cli tunnel add (<spec> | --address <a:p> --target <t:p> [--network tcp/udp] [--proxy P]) [--override]")
 			}
 			params["address"] = addr
 			params["target"] = tgt
@@ -627,13 +785,20 @@ func planTunnel(args []string) (*commandPlan, error) {
 
 func planRequests(args []string) (*commandPlan, error) {
 	if len(args) > 0 && strings.ToLower(args[0]) == "clear" {
+		if _, err := parsePositionalOnly(args[1:]); err != nil {
+			return nil, err
+		}
 		return &commandPlan{Method: "requests.clear"}, nil
 	}
 	sub := args
 	if len(sub) > 0 && strings.ToLower(sub[0]) == "list" {
 		sub = sub[1:]
 	}
-	p, err := parseSubArgs(sub, map[string]bool{"limit": true, "host": true, "process": true, "rule": true}, nil)
+	p, err := parseSubArgs(
+		sub,
+		map[string]bool{"limit": true, "host": true, "process": true, "rule": true, "interval": true},
+		map[string]bool{"follow": true, "f": true},
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -652,17 +817,44 @@ func planRequests(args []string) (*commandPlan, error) {
 	if v := p.stringVal("rule"); v != "" {
 		params["rule"] = v
 	}
-	return &commandPlan{Method: "requests.list", Params: params}, nil
+	plan := &commandPlan{Method: "requests.list", Params: params}
+	if p.Bools["follow"] || p.Bools["f"] {
+		iv, err := parseFollowInterval(p.stringVal("interval"))
+		if err != nil {
+			return nil, err
+		}
+		plan.Follow = &followSpec{Mode: "requests", Interval: iv}
+	}
+	return plan, nil
 }
 
 func planTraffic(args []string) (*commandPlan, error) {
-	if len(args) == 0 || strings.ToLower(args[0]) == "get" || strings.ToLower(args[0]) == "status" {
-		return &commandPlan{Method: "traffic.get"}, nil
-	}
-	if strings.ToLower(args[0]) == "reset" || strings.ToLower(args[0]) == "clear" {
+	if len(args) > 0 && (strings.ToLower(args[0]) == "reset" || strings.ToLower(args[0]) == "clear") {
+		if _, err := parsePositionalOnly(args[1:]); err != nil {
+			return nil, err
+		}
 		return &commandPlan{Method: "traffic.reset"}, nil
 	}
-	return nil, usageErr("usage: fluxora-cli traffic [get | reset]")
+	sub := args
+	if len(sub) > 0 && (strings.ToLower(sub[0]) == "get" || strings.ToLower(sub[0]) == "status") {
+		sub = sub[1:]
+	}
+	p, err := parseSubArgs(sub, map[string]bool{"interval": true}, map[string]bool{"watch": true, "w": true})
+	if err != nil {
+		return nil, err
+	}
+	if len(p.Positional) > 0 {
+		return nil, usageErr("usage: fluxora-cli traffic [get [--watch] [--interval 1s] | reset]")
+	}
+	plan := &commandPlan{Method: "traffic.get"}
+	if p.Bools["watch"] || p.Bools["w"] {
+		iv, err := parseFollowInterval(p.stringVal("interval"))
+		if err != nil {
+			return nil, err
+		}
+		plan.Follow = &followSpec{Mode: "traffic", Interval: iv}
+	}
+	return plan, nil
 }
 
 func planDiag(args []string) (*commandPlan, error) {
@@ -776,31 +968,68 @@ func planDiag(args []string) (*commandPlan, error) {
 
 // ── Chain Tier 2 Subcommands ────────────────────────────────────────────────
 
+func planChainLandingImport(args []string) (*commandPlan, error) {
+	p, err := parseSubArgs(
+		args,
+		map[string]bool{"file": true, "text": true, "dialer": true},
+		nil,
+	)
+	if err != nil {
+		return nil, err
+	}
+	params := map[string]interface{}{}
+	if f := p.stringVal("file"); f != "" {
+		abs, err := resolveAbsPath(f)
+		if err != nil {
+			return nil, err
+		}
+		params["file"] = abs
+	} else {
+		text := p.stringVal("text")
+		if text == "" && len(p.Positional) > 0 {
+			text = strings.Join(p.Positional, "\n")
+		}
+		if strings.TrimSpace(text) == "" {
+			return nil, usageErr("usage: fluxora-cli chain landing import (--file <path> | --text <lines> | <lines>) [--dialer D]")
+		}
+		params["text"] = text
+	}
+	if d := p.stringVal("dialer"); d != "" {
+		params["dialerProxy"] = d
+	}
+	return &commandPlan{
+		Method:         "chain.landing.import",
+		Params:         params,
+		DefaultTimeout: 45 * time.Second,
+	}, nil
+}
+
 func planChainLandingEdit(args []string) (*commandPlan, error) {
 	p, err := parseSubArgs(
 		args,
 		map[string]bool{
-			"name":     true,
-			"protocol": true,
-			"server":   true,
-			"port":     true,
-			"username": true,
-			"password": true,
-			"cipher":   true,
-			"tls":      true,
-			"sni":      true,
-			"udp":      true,
-			"dialer":   true,
-			"enable":   true,
+			"name":          true,
+			"protocol":      true,
+			"server":        true,
+			"port":          true,
+			"username":      true,
+			"password":      true,
+			"password-file": true,
+			"cipher":        true,
+			"tls":           true,
+			"sni":           true,
+			"udp":           true,
+			"dialer":        true,
+			"enable":        true,
 		},
-		nil,
+		map[string]bool{"password-stdin": true},
 	)
 	if err != nil {
 		return nil, err
 	}
 	target := firstPositional(p.Positional)
 	if target == "" {
-		return nil, usageErr("usage: fluxora-cli chain landing edit <id|name> [--name N] [--server S] [--port P] [--username U] [--password P] ...")
+		return nil, usageErr("usage: fluxora-cli chain landing edit <id|name> [--name N] [--server S] [--port P] [--username U] [--password P | --password-file F | --password-stdin] ...")
 	}
 	params := map[string]interface{}{"target": target}
 	for flagName, jsonKey := range map[string]string{
@@ -808,7 +1037,6 @@ func planChainLandingEdit(args []string) (*commandPlan, error) {
 		"protocol": "protocol",
 		"server":   "server",
 		"username": "username",
-		"password": "password",
 		"cipher":   "cipher",
 		"sni":      "sni",
 		"dialer":   "dialerProxy",
@@ -816,6 +1044,20 @@ func planChainLandingEdit(args []string) (*commandPlan, error) {
 		if p.hasFlag(flagName) {
 			params[jsonKey] = p.stringVal(flagName)
 		}
+	}
+	if p.hasFlag("password") && (p.hasFlag("password-file") || p.Bools["password-stdin"]) {
+		return nil, usageErr("specify at most one of --password, --password-file, or --password-stdin")
+	}
+	if p.hasFlag("password-file") || p.Bools["password-stdin"] {
+		pw, ok, err := readSecretInput("", p.stringVal("password-file"), p.Bools["password-stdin"], "password")
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			params["password"] = pw
+		}
+	} else if p.hasFlag("password") {
+		params["password"] = p.stringVal("password")
 	}
 	if n, ok, err := p.intVal("port"); err != nil {
 		return nil, usageErr("%v", err)
@@ -861,8 +1103,42 @@ func planChainLandingHealth(args []string) (*commandPlan, error) {
 	}, nil
 }
 
+func planChainLandingCheckResidential(args []string) (*commandPlan, error) {
+	p, err := parseSubArgs(
+		args,
+		map[string]bool{"target": true, "expected-ip": true, "timeout-ms": true},
+		nil,
+	)
+	if err != nil {
+		return nil, err
+	}
+	target := firstNonEmpty(p.stringVal("target"), firstPositional(p.Positional))
+	if target == "" {
+		return nil, usageErr("usage: fluxora-cli chain landing check-residential <id|name> [--expected-ip IP] [--timeout-ms N]")
+	}
+	params := map[string]interface{}{"target": target}
+	if ip := p.stringVal("expected-ip"); ip != "" {
+		params["expectedIp"] = ip
+	}
+	if ms, ok, err := p.intVal("timeout-ms"); err != nil {
+		return nil, usageErr("%v", err)
+	} else if ok {
+		params["timeoutMs"] = ms
+	}
+	return &commandPlan{
+		Method:         "chain.landing.checkResidential",
+		Params:         params,
+		DefaultTimeout: 45 * time.Second,
+	}, nil
+}
+
 func planChainFallback(args []string) (*commandPlan, error) {
 	if len(args) == 0 || strings.ToLower(args[0]) == "list" {
+		if len(args) > 1 {
+			if _, err := parsePositionalOnly(args[1:]); err != nil {
+				return nil, err
+			}
+		}
 		return &commandPlan{Method: "chain.fallback.list"}, nil
 	}
 	switch strings.ToLower(args[0]) {
@@ -938,9 +1214,30 @@ func planChainFallback(args []string) (*commandPlan, error) {
 
 func planChainDiagnostic(args []string) (*commandPlan, error) {
 	if len(args) == 0 || strings.ToLower(args[0]) == "export" {
+		if len(args) > 1 {
+			if _, err := parsePositionalOnly(args[1:]); err != nil {
+				return nil, err
+			}
+		}
 		return &commandPlan{Method: "chain.diagnostic.export"}, nil
 	}
 	return nil, usageErr("usage: fluxora-cli chain diagnostic export")
+}
+
+func planChainSupportPackage(args []string) (*commandPlan, error) {
+	p, err := parseSubArgs(args, map[string]bool{"section": true}, nil)
+	if err != nil {
+		return nil, err
+	}
+	params := map[string]interface{}{}
+	if secs := p.allStrings("section"); len(secs) > 0 {
+		params["sections"] = secs
+	}
+	return &commandPlan{
+		Method:         "chain.supportPackage",
+		Params:         params,
+		DefaultTimeout: 60 * time.Second,
+	}, nil
 }
 
 // ── WARP Tier 2 Subcommands ─────────────────────────────────────────────────
@@ -1018,16 +1315,26 @@ func planBackup(args []string) (*commandPlan, error) {
 	}
 	switch strings.ToLower(args[0]) {
 	case "export", "create":
-		p, err := parseSubArgs(args[1:], map[string]bool{"file": true, "password": true}, nil)
+		p, err := parseSubArgs(
+			args[1:],
+			map[string]bool{"file": true, "password": true, "password-file": true},
+			map[string]bool{"password-stdin": true},
+		)
 		if err != nil {
 			return nil, err
 		}
 		file := firstNonEmpty(p.stringVal("file"), firstPositional(p.Positional))
 		if file == "" {
-			return nil, usageErr("usage: fluxora-cli backup export <file> [--password <secret>]")
+			return nil, usageErr("usage: fluxora-cli backup export <file> [--password P | --password-file F | --password-stdin]")
 		}
-		params := map[string]interface{}{"file": file}
-		if pw := p.stringVal("password"); pw != "" {
+		abs, err := resolveAbsPath(file)
+		if err != nil {
+			return nil, err
+		}
+		params := map[string]interface{}{"file": abs}
+		if pw, ok, err := readSecretInput(p.stringVal("password"), p.stringVal("password-file"), p.Bools["password-stdin"], "password"); err != nil {
+			return nil, err
+		} else if ok {
 			params["password"] = pw
 		}
 		return &commandPlan{
@@ -1036,19 +1343,29 @@ func planBackup(args []string) (*commandPlan, error) {
 			DefaultTimeout: 60 * time.Second,
 		}, nil
 	case "restore", "import":
-		p, err := parseSubArgs(args[1:], map[string]bool{"file": true, "option": true, "password": true}, nil)
+		p, err := parseSubArgs(
+			args[1:],
+			map[string]bool{"file": true, "option": true, "password": true, "password-file": true},
+			map[string]bool{"password-stdin": true},
+		)
 		if err != nil {
 			return nil, err
 		}
 		file := firstNonEmpty(p.stringVal("file"), firstPositional(p.Positional))
 		if file == "" {
-			return nil, usageErr("usage: fluxora-cli backup restore <file> [--option all|onlyProfiles] [--password <secret>] --allow-unsafe")
+			return nil, usageErr("usage: fluxora-cli backup restore <file> [--option all|onlyProfiles] [--password P | --password-file F | --password-stdin] --allow-unsafe")
 		}
-		params := map[string]interface{}{"file": file}
+		abs, err := resolveAbsPath(file)
+		if err != nil {
+			return nil, err
+		}
+		params := map[string]interface{}{"file": abs}
 		if opt := p.stringVal("option"); opt != "" {
 			params["option"] = opt
 		}
-		if pw := p.stringVal("password"); pw != "" {
+		if pw, ok, err := readSecretInput(p.stringVal("password"), p.stringVal("password-file"), p.Bools["password-stdin"], "password"); err != nil {
+			return nil, err
+		} else if ok {
 			params["password"] = pw
 		}
 		return &commandPlan{
@@ -1062,7 +1379,7 @@ func planBackup(args []string) (*commandPlan, error) {
 }
 
 func planWebDav(args []string) (*commandPlan, error) {
-	if len(args) == 0 || strings.ToLower(args[0]) == "status" {
+	if len(args) == 0 || strings.ToLower(args[0]) == "status" || strings.HasPrefix(args[0], "-") {
 		sub := args
 		if len(sub) > 0 && strings.ToLower(sub[0]) == "status" {
 			sub = sub[1:]
@@ -1081,8 +1398,8 @@ func planWebDav(args []string) (*commandPlan, error) {
 	case "set", "config":
 		p, err := parseSubArgs(
 			args[1:],
-			map[string]bool{"uri": true, "user": true, "password": true, "file-name": true},
-			map[string]bool{"clear": true, "test": true},
+			map[string]bool{"uri": true, "user": true, "password": true, "password-file": true, "file-name": true},
+			map[string]bool{"clear": true, "test": true, "password-stdin": true},
 		)
 		if err != nil {
 			return nil, err
@@ -1094,30 +1411,43 @@ func planWebDav(args []string) (*commandPlan, error) {
 			for flagName, jsonKey := range map[string]string{
 				"uri":       "uri",
 				"user":      "user",
-				"password":  "password",
 				"file-name": "fileName",
 			} {
 				if p.hasFlag(flagName) {
 					params[jsonKey] = p.stringVal(flagName)
 				}
 			}
+			if pw, ok, err := readSecretInput(p.stringVal("password"), p.stringVal("password-file"), p.Bools["password-stdin"], "password"); err != nil {
+				return nil, err
+			} else if ok {
+				params["password"] = pw
+			}
 			if p.Bools["test"] {
 				params["test"] = true
 			}
 			if len(params) == 0 {
-				return nil, usageErr("usage: fluxora-cli webdav set (--clear | --uri U --user U --password P [--file-name N] [--test]) --allow-unsafe")
+				return nil, usageErr("usage: fluxora-cli webdav set (--clear | --uri U --user U (--password P | --password-file F | --password-stdin) [--file-name N] [--test]) --allow-unsafe")
 			}
 		}
 		return &commandPlan{Method: "webdav.set", Params: params}, nil
 	case "list", "ls":
+		if _, err := parsePositionalOnly(args[1:]); err != nil {
+			return nil, err
+		}
 		return &commandPlan{Method: "webdav.list", DefaultTimeout: 45 * time.Second}, nil
 	case "backup", "push":
-		p, err := parseSubArgs(args[1:], map[string]bool{"password": true}, nil)
+		p, err := parseSubArgs(
+			args[1:],
+			map[string]bool{"password": true, "password-file": true},
+			map[string]bool{"password-stdin": true},
+		)
 		if err != nil {
 			return nil, err
 		}
 		params := map[string]interface{}{}
-		if pw := p.stringVal("password"); pw != "" {
+		if pw, ok, err := readSecretInput(p.stringVal("password"), p.stringVal("password-file"), p.Bools["password-stdin"], "password"); err != nil {
+			return nil, err
+		} else if ok {
 			params["password"] = pw
 		}
 		return &commandPlan{
@@ -1126,7 +1456,11 @@ func planWebDav(args []string) (*commandPlan, error) {
 			DefaultTimeout: 90 * time.Second,
 		}, nil
 	case "restore", "pull":
-		p, err := parseSubArgs(args[1:], map[string]bool{"name": true, "option": true, "password": true}, nil)
+		p, err := parseSubArgs(
+			args[1:],
+			map[string]bool{"name": true, "option": true, "password": true, "password-file": true},
+			map[string]bool{"password-stdin": true},
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -1137,7 +1471,9 @@ func planWebDav(args []string) (*commandPlan, error) {
 		if opt := p.stringVal("option"); opt != "" {
 			params["option"] = opt
 		}
-		if pw := p.stringVal("password"); pw != "" {
+		if pw, ok, err := readSecretInput(p.stringVal("password"), p.stringVal("password-file"), p.Bools["password-stdin"], "password"); err != nil {
+			return nil, err
+		} else if ok {
 			params["password"] = pw
 		}
 		return &commandPlan{
@@ -1153,13 +1489,37 @@ func planWebDav(args []string) (*commandPlan, error) {
 // ── System Tools ────────────────────────────────────────────────────────────
 
 func planSystem(args []string) (*commandPlan, error) {
-	if len(args) == 0 || strings.ToLower(args[0]) == "helper" {
+	if len(args) == 0 {
 		return &commandPlan{Method: "system.helper"}, nil
 	}
-	if strings.ToLower(args[0]) == "loopback" {
+	switch strings.ToLower(args[0]) {
+	case "helper":
+		pos, err := parsePositionalOnly(args[1:])
+		if err != nil {
+			return nil, err
+		}
+		if len(pos) == 0 || strings.ToLower(pos[0]) == "status" {
+			return &commandPlan{Method: "system.helper"}, nil
+		}
+		action := strings.ToLower(pos[0])
+		switch action {
+		case "install", "register", "start", "stop":
+			return &commandPlan{
+				Method:         "system.helper.action",
+				Params:         map[string]interface{}{"action": action},
+				DefaultTimeout: 45 * time.Second,
+			}, nil
+		default:
+			return nil, usageErr("unknown system helper action %q (expected status, install, register, start, stop)", pos[0])
+		}
+	case "loopback":
+		if _, err := parsePositionalOnly(args[1:]); err != nil {
+			return nil, err
+		}
 		return &commandPlan{Method: "system.loopback"}, nil
+	default:
+		return nil, usageErr("usage: fluxora-cli system <helper [status|install|register|start|stop] | loopback --allow-unsafe>")
 	}
-	return nil, usageErr("usage: fluxora-cli system <helper | loopback --allow-unsafe>")
 }
 
 func firstNonEmpty(vals ...string) string {

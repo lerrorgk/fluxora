@@ -11,7 +11,7 @@ This describes the current `.github/workflows/build.yaml` implementation, not re
 
 ## Windows
 
-GitHub Actions restores a temporary PFX from repository secrets and uses Windows SDK SignTool with SHA-256 and a timestamp server. Core, Helper, the app, Loopback Manager and installer are signed. Missing configuration or a signing command failure stops the build; temporary PFX cleanup runs in an always() step.
+GitHub Actions restores a temporary PFX from repository secrets and uses Windows SDK SignTool with SHA-256 and a timestamp server. Core, CLI (`fluxora-cli.exe`), Helper, the app, Loopback Manager and installer are signed. Missing configuration or a signing command failure stops the build; temporary PFX cleanup runs in an always() step.
 
 The workflow describes the certificate as **self-signed**. Verification requires embedded signer information, not a chain trusted by Windows. This does not promise SmartScreen reputation, a public CA certificate or warning-free installation. There is currently no SignPath submission step.
 

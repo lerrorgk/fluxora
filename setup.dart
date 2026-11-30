@@ -454,7 +454,7 @@ class BuildCommand extends Command {
     );
     argParser.addFlag(
       'compatible',
-      help: 'Build with GOAMD64=v2 for broader compatibility on amd64',
+      help: 'Build with GOAMD64=v1 for broader compatibility on amd64',
     );
     argParser.addFlag('dev', help: 'Build debug/dev variant');
     argParser.addFlag(
@@ -610,7 +610,7 @@ class BuildCommand extends Command {
     return null;
   }
 
-  List<String> _expectedOutputs(Arch? arch) {
+  List<String> _expectedOutputs(Arch? arch, String actualOut) {
     final items = Build.buildItems.where((element) {
       return element.target == target &&
           (arch == null ? true : element.arch == arch);
@@ -625,9 +625,31 @@ class BuildCommand extends Command {
         continue;
       }
 
+      if (actualOut == 'cli') {
+        outputs.add(
+          join(outFileDir, '${Build.cliName}${target.executableExtensionName}'),
+        );
+        continue;
+      }
+
+      if (actualOut == 'helper') {
+        if (target == Target.windows) {
+          outputs.add(
+            join(
+              outFileDir,
+              '${Build.helperName}${target.executableExtensionName}',
+            ),
+          );
+        }
+        continue;
+      }
+
       outputs.add(
         join(outFileDir, '${Build.coreName}${target.executableExtensionName}'),
       );
+      if (actualOut == 'core-only') {
+        continue;
+      }
       outputs.add(
         join(outFileDir, '${Build.cliName}${target.executableExtensionName}'),
       );
@@ -660,6 +682,7 @@ class BuildCommand extends Command {
     final helperDir = Directory(Build._servicesDir);
     return _latestModified([
       File(join(current, 'setup.dart')),
+      File(join(current, 'pubspec.yaml')),
       if (coreDir.existsSync())
         ...coreDir.listSync(recursive: true, followLinks: false).where((entity) {
           if (entity is! File || entity.path.endsWith('_test.go')) return false;
@@ -683,8 +706,8 @@ class BuildCommand extends Command {
     ]);
   }
 
-  bool _outputsAreFresh(Arch? arch) {
-    final outputs = _expectedOutputs(arch);
+  bool _outputsAreFresh(Arch? arch, String actualOut) {
+    final outputs = _expectedOutputs(arch, actualOut);
     if (outputs.isEmpty || !outputs.every((path) => File(path).existsSync())) {
       return false;
     }
@@ -749,7 +772,7 @@ class BuildCommand extends Command {
     }
 
     if (ensure && actualOut != 'app') {
-      if (_outputsAreFresh(arch)) {
+      if (_outputsAreFresh(arch, actualOut)) {
         print('${target.name} output already exists');
         return;
       }
@@ -937,7 +960,7 @@ class BuildCommand extends Command {
             ? ' --build-target-platform ${defaultTargets.join(",")} --description universal'
             : ',split-per-abi --build-target-platform ${defaultTargets.join(",")}';
 
-        _buildDistributor(
+        await _buildDistributor(
           target: target,
           targets: 'apk',
           args: buildArgs,
@@ -958,7 +981,7 @@ class BuildCommand extends Command {
           Build.getExecutable('pod install --repo-update'),
           workingDirectory: 'macos',
         );
-        _buildDistributor(
+        await _buildDistributor(
           target: target,
           targets: 'dmg',
           args: ' --description $desc',
@@ -999,7 +1022,7 @@ class AutoBuildCommand extends Command {
     );
     argParser.addFlag(
       'compatible',
-      help: 'Build with GOAMD64=v2 for broader compatibility on amd64',
+      help: 'Build with GOAMD64=v1 for broader compatibility on amd64',
     );
     argParser.addFlag('dev', help: 'Build debug/dev variant');
     argParser.addFlag(

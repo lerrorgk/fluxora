@@ -14,6 +14,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 class ClashManager extends ConsumerStatefulWidget {
   final Widget child;
 
+  /// Guard set by [ControlRpcService] while committing provider changes that it
+  /// explicitly applies synchronously, preventing [needSetupProvider] from
+  /// queueing a redundant second concurrent core reload.
+  static bool suppressNeedSetupListener = false;
+
   const ClashManager({super.key, required this.child});
 
   @override
@@ -33,6 +38,7 @@ class _ClashContainerState extends ConsumerState<ClashManager>
     clashMessage.addListener(this);
     ref.listenManual(needSetupProvider, (prev, next) {
       if (prev != next) {
+        if (ClashManager.suppressNeedSetupListener) return;
         unawaited(
           globalState.appController
               .handleChangeProfile(

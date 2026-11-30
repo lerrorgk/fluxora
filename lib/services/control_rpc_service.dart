@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:collection/collection.dart';
+import 'package:flutter/foundation.dart';
 import 'package:fluxora/clash/clash.dart';
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/common/dav_client.dart';
@@ -12,24 +12,31 @@ import 'package:fluxora/common/node_overrides.dart';
 import 'package:fluxora/controller.dart';
 import 'package:fluxora/enum/enum.dart';
 import 'package:fluxora/manager/chain_proxy_manager.dart';
+import 'package:fluxora/manager/clash_manager.dart';
 import 'package:fluxora/manager/fixed_proxy_routes.dart';
 import 'package:fluxora/manager/profile_chain_manager.dart';
 import 'package:fluxora/manager/warp_clean_ip_scanner.dart';
 import 'package:fluxora/manager/warp_manager.dart';
+import 'package:fluxora/models/chain_support_package.dart';
 import 'package:fluxora/models/fixed_proxy_route.dart';
 import 'package:fluxora/models/models.dart';
+import 'package:fluxora/models/node_share_link.dart';
 import 'package:fluxora/models/warp_config.dart';
 import 'package:fluxora/providers/providers.dart';
 import 'package:fluxora/services/chain_probe_service.dart';
+import 'package:fluxora/services/chain_support_package_service.dart';
 import 'package:fluxora/services/control_setting_registry.dart';
+import 'package:fluxora/services/core_health_service.dart';
 import 'package:fluxora/services/fixed_route_probe.dart';
 import 'package:fluxora/services/ip_reputation_service.dart';
 import 'package:fluxora/services/public_ip_service.dart';
+import 'package:fluxora/services/residential_ip_check_service.dart';
 import 'package:fluxora/services/system_proxy_readback.dart';
 import 'package:fluxora/services/tun_readback.dart';
 import 'package:fluxora/state.dart';
 import 'package:path/path.dart' as p;
 import 'package:synchronized/synchronized.dart';
+import 'package:yaml/yaml.dart';
 
 part 'control_rpc_extended.dart';
 
@@ -138,6 +145,34 @@ class ControlRpcService {
     'error': e.toErrorJson(),
   };
 
+  static const String _forceLoopbackSettingKey = 'clash.forceLoopbackController';
+
+  Future<T> _withoutNeedSetupListener<T>(Future<T> Function() action) async {
+    ClashManager.suppressNeedSetupListener = true;
+    try {
+      return await action();
+    } finally {
+      ClashManager.suppressNeedSetupListener = false;
+    }
+  }
+
+  bool _shouldReloadForProfile(
+    String profileId, {
+    bool wasInAggregate = false,
+  }) {
+    final config = globalState.config;
+    if (config.currentProfileId == profileId) return true;
+    if (fixedProxyRoutes.usesSource(profileId)) return true;
+    if (wasInAggregate) return true;
+    final profile = config.profiles.getProfile(profileId);
+    if (profile != null && profile.joinAggregate) return true;
+    final activeAgg = config.currentAggregate;
+    if (activeAgg != null && activeAgg.memberIds.contains(profileId)) {
+      return true;
+    }
+    return false;
+  }
+
   AppController _requireController() {
     if (!globalState.hasAppController) {
       throw const ControlRpcException(
@@ -154,6 +189,31 @@ class ControlRpcService {
     Map<String, Object?> params,
     _RpcFlags flags,
   ) {
+    if (flags.dryRun) {
+      switch (method) {
+        case 'core.gc':
+        case 'dns.flush':
+        case 'fakeip.flush':
+        case 'requests.clear':
+        case 'traffic.reset':
+        case 'logs.clear':
+        case 'app.show':
+        case 'app.restart':
+        case 'app.exit':
+        case 'chain.diagnostic.export':
+        case 'chain.supportPackage':
+        case 'chain.probe':
+        case 'chain.landing.health':
+        case 'chain.landing.checkResidential':
+        case 'fixed.probe':
+        case 'warp.probe':
+          return Future.value({'dryRun': true, 'action': method});
+        case 'script.get':
+          if ((_optionalString(params, 'outFile') ?? '').isNotEmpty) {
+            return Future.value({'dryRun': true, 'action': method});
+          }
+      }
+    }
     switch (method) {
       // Introspection & status
       case 'schema':
@@ -168,6 +228,10 @@ class ControlRpcService {
         return _mutationLock.synchronized(() => _handleCoreStop(flags));
       case 'core.restart':
         return _mutationLock.synchronized(() => _handleCoreRestart(flags));
+      case 'core.gc':
+        return _handleCoreGc(params);
+      case 'core.health':
+        return _handleCoreHealth();
 
       // Mode / System proxy / TUN
       case 'mode.get':
@@ -193,7 +257,7 @@ class ControlRpcService {
       case 'connections.list':
         return _handleConnectionsList(params);
       case 'connections.close':
-        return _handleConnectionsClose(params);
+        return _handleConnectionsClose(params, flags);
 
       // Proxies
       case 'proxy.groups':
@@ -201,7 +265,9 @@ class ControlRpcService {
       case 'proxy.list':
         return _handleProxyList(params);
       case 'proxy.select':
-        return _mutationLock.synchronized(() => _handleProxySelect(params));
+        return _mutationLock.synchronized(
+          () => _handleProxySelect(params, flags),
+        );
       case 'proxy.delay':
         return _handleProxyDelay(params);
 
@@ -240,6 +306,14 @@ class ControlRpcService {
         return _mutationLock.synchronized(
           () => _handleProfileEdit(params, flags),
         );
+      case 'profile.reorder':
+        return _mutationLock.synchronized(
+          () => _handleProfileReorder(params, flags),
+        );
+      case 'profile.export':
+        return _handleProfileExport(params, flags);
+      case 'profile.age':
+        return _handleProfileAge(params, flags);
       case 'profile.yaml.get':
         return _handleProfileYamlGet(params, flags);
       case 'profile.yaml.set':
@@ -270,6 +344,8 @@ class ControlRpcService {
       // Multi-subscription aggregate
       case 'aggregate.status':
         return _handleAggregateStatus();
+      case 'aggregate.report':
+        return _handleAggregateReport();
       case 'aggregate.create':
         return _mutationLock.synchronized(
           () => _handleAggregateCreate(params, flags),
@@ -370,6 +446,10 @@ class ControlRpcService {
         return _mutationLock.synchronized(
           () => _handleFixedRemove(params, flags),
         );
+      case 'fixed.retry':
+        return _mutationLock.synchronized(
+          () => _handleFixedRetry(params, flags),
+        );
       case 'fixed.probe':
         return _handleFixedProbe(params);
 
@@ -384,9 +464,17 @@ class ControlRpcService {
         return _mutationLock.synchronized(
           () => _handleChainLandingAdd(params, flags),
         );
+      case 'chain.landing.import':
+        return _mutationLock.synchronized(
+          () => _handleChainLandingImport(params, flags),
+        );
       case 'chain.landing.remove':
         return _mutationLock.synchronized(
           () => _handleChainLandingRemove(params, flags),
+        );
+      case 'chain.landing.prune':
+        return _mutationLock.synchronized(
+          () => _handleChainLandingPrune(flags),
         );
       case 'chain.landing.setEnabled':
         return _mutationLock.synchronized(
@@ -398,6 +486,8 @@ class ControlRpcService {
         );
       case 'chain.landing.health':
         return _handleChainLandingHealth(params);
+      case 'chain.landing.checkResidential':
+        return _handleChainLandingCheckResidential(params);
       case 'chain.fallback.list':
         return _handleChainFallbackList();
       case 'chain.fallback.add':
@@ -418,6 +508,8 @@ class ControlRpcService {
         );
       case 'chain.diagnostic.export':
         return _handleChainDiagnosticExport();
+      case 'chain.supportPackage':
+        return _handleChainSupportPackage(params);
       case 'chain.probe':
         return _handleChainProbe();
 
@@ -433,7 +525,9 @@ class ControlRpcService {
           () => _handleWarpRegister(params, flags),
         );
       case 'warp.scan':
-        return _handleWarpScan(params, flags);
+        return params['applyBest'] == true
+            ? _mutationLock.synchronized(() => _handleWarpScan(params, flags))
+            : _handleWarpScan(params, flags);
       case 'warp.noise':
         return _mutationLock.synchronized(
           () => _handleWarpNoise(params, flags),
@@ -472,12 +566,18 @@ class ControlRpcService {
       // System / Windows tools
       case 'system.helper':
         return _handleSystemHelper();
+      case 'system.helper.action':
+        return _mutationLock.synchronized(
+          () => _handleSystemHelperAction(params, flags),
+        );
       case 'system.loopback':
         return _handleSystemLoopback(flags);
 
       // Scripts
       case 'script.list':
         return _handleScriptList(flags);
+      case 'script.get':
+        return _handleScriptGet(params);
       case 'script.use':
         return _mutationLock.synchronized(
           () => _handleScriptUse(params, flags),
@@ -485,6 +585,14 @@ class ControlRpcService {
       case 'script.set':
         return _mutationLock.synchronized(
           () => _handleScriptSet(params, flags),
+        );
+      case 'script.sync':
+        return _mutationLock.synchronized(
+          () => _handleScriptSync(params, flags),
+        );
+      case 'script.options':
+        return _mutationLock.synchronized(
+          () => _handleScriptOptions(params, flags),
         );
       case 'script.delete':
         return _mutationLock.synchronized(
@@ -497,13 +605,17 @@ class ControlRpcService {
       case 'logs.clear':
         return _handleLogsClear();
 
-      // App lifecycle
+      // App lifecycle & diagnostics
       case 'app.show':
         return _handleAppShow();
       case 'app.restart':
         return _handleAppRestart();
       case 'app.exit':
         return _handleAppExit();
+      case 'app.localIp':
+        return _handleAppLocalIp(params);
+      case 'app.checkUpdate':
+        return _handleAppCheckUpdate(params);
 
       default:
         throw ControlRpcException(
@@ -516,8 +628,24 @@ class ControlRpcService {
 
   // ── Introspection & Status ───────────────────────────────────────────────
 
+  Future<bool> _readForceLoopbackController() async {
+    final prefs = await preferences.sharedPreferencesCompleter.future;
+    return prefs?.getBool('force_loopback_controller') ?? true;
+  }
+
+  Map<String, Object?> _forceLoopbackSchemaJson(bool value) => {
+    'key': _forceLoopbackSettingKey,
+    'type': 'bool',
+    'description': 'Keep loopback Mihomo controller open even when clash.externalController=close (disabling requires --allow-unsafe)',
+    'effect': SettingApplyEffect.applyProfile.name,
+    'secret': false,
+    'unsafe': true,
+    'value': value,
+  };
+
   Future<Map<String, Object?>> _handleSchema(_RpcFlags flags) async {
     final config = globalState.hasConfig ? globalState.config : null;
+    final forceLoopback = await _readForceLoopbackController();
     return {
       'protocolVersion': ExternalControl.rpcProtocolVersion,
       'appVersion': globalState.hasAppController
@@ -527,7 +655,7 @@ class ControlRpcService {
       'flags': {
         'dryRun': 'Validate and preview changes without applying them',
         'showSecrets': 'Reveal redacted secrets, credentials, keys, and URL queries',
-        'allowUnsafe': 'Explicitly allow high-risk operations (allowLan=true, externalController=open, secrets/auth writes, JS script writes, ntp.writeToSystem=true)',
+        'allowUnsafe': 'Explicitly allow high-risk operations (allowLan=true, externalController=open, secrets/auth writes, JS scripts, raw YAML, backup restore, WebDAV set, Windows service/network-fix)',
       },
       'methods': const [
         'schema',
@@ -535,6 +663,8 @@ class ControlRpcService {
         'core.start',
         'core.stop',
         'core.restart',
+        'core.gc',
+        'core.health',
         'mode.get',
         'mode.set',
         'sysproxy.get',
@@ -559,6 +689,9 @@ class ControlRpcService {
         'profile.add',
         'profile.delete',
         'profile.edit',
+        'profile.reorder',
+        'profile.export',
+        'profile.age',
         'profile.yaml.get',
         'profile.yaml.set',
         'profile.nodes.list',
@@ -568,6 +701,7 @@ class ControlRpcService {
         'profile.chain.get',
         'profile.chain.set',
         'aggregate.status',
+        'aggregate.report',
         'aggregate.create',
         'aggregate.update',
         'aggregate.use',
@@ -598,21 +732,26 @@ class ControlRpcService {
         'fixed.enable',
         'fixed.disable',
         'fixed.remove',
+        'fixed.retry',
         'fixed.probe',
         'chain.status',
         'chain.set',
         'chain.landing.list',
         'chain.landing.add',
+        'chain.landing.import',
         'chain.landing.edit',
         'chain.landing.remove',
+        'chain.landing.prune',
         'chain.landing.setEnabled',
         'chain.landing.health',
+        'chain.landing.checkResidential',
         'chain.fallback.list',
         'chain.fallback.add',
         'chain.fallback.remove',
         'chain.fallback.setEnabled',
         'chain.fallback.setRole',
         'chain.diagnostic.export',
+        'chain.supportPackage',
         'chain.probe',
         'warp.status',
         'warp.set',
@@ -629,21 +768,30 @@ class ControlRpcService {
         'webdav.backup',
         'webdav.restore',
         'system.helper',
+        'system.helper.action',
         'system.loopback',
         'script.list',
+        'script.get',
         'script.use',
         'script.set',
+        'script.sync',
+        'script.options',
         'script.delete',
         'logs.list',
         'logs.clear',
         'app.show',
         'app.restart',
         'app.exit',
+        'app.localIp',
+        'app.checkUpdate',
       ],
-      'settings': ControlSettingRegistry.instance.describeAll(
-        config,
-        showSecrets: flags.showSecrets,
-      ),
+      'settings': [
+        ...ControlSettingRegistry.instance.describeAll(
+          config,
+          showSecrets: flags.showSecrets,
+        ),
+        _forceLoopbackSchemaJson(forceLoopback),
+      ],
     };
   }
 
@@ -677,6 +825,7 @@ class ControlRpcService {
     final running = globalState.isStart;
 
     return {
+      'initialized': ref.read(initProvider),
       'running': running,
       'coreProcessAlive': clashCore.hasLiveProcess,
       'startTime': startTime?.toUtc().toIso8601String(),
@@ -879,6 +1028,19 @@ class ControlRpcService {
     debouncer.cancel(FunctionTag.updateClashConfig);
     if (clashCore.hasLiveProcess) {
       await controller.updateClashConfigStrict();
+      if (enabled && !controller.ref.read(realTunEnableProvider)) {
+        // Admin authorization failed or was cancelled; roll back desired state
+        // so config stays consistent with the running core.
+        controller.ref
+            .read(patchClashConfigProvider.notifier)
+            .updateState((s) => s.copyWith.tun(enable: before));
+        await controller.savePreferences();
+        throw const ControlRpcException(
+          'TUN_PERMISSION_DENIED',
+          'Failed to enable TUN (administrator elevation or helper authorization denied)',
+          hint: 'Install/start the Windows helper service or authorize core elevation, then retry.',
+        );
+      }
     }
     await controller.savePreferences();
     if (system.isDesktop && clashCore.hasLiveProcess) {
@@ -951,21 +1113,35 @@ class ControlRpcService {
 
   Future<Map<String, Object?>> _handleConnectionsClose(
     Map<String, Object?> params,
+    _RpcFlags flags,
   ) async {
-    _requireController();
     final all = params['all'] == true;
     final id = _optionalString(params, 'id');
-    if (all) {
-      await clashCore.closeConnections();
-      return {'closedAll': true};
-    }
-    if (id == null || id.isEmpty) {
+    if (!all && (id == null || id.isEmpty)) {
       throw const ControlRpcException(
         'INVALID_PARAMS',
         'Provide either "id" or "all": true',
       );
     }
-    clashCore.closeConnection(id);
+    if (flags.dryRun) {
+      return {'dryRun': true, 'all': all, if (!all) 'id': id};
+    }
+    _requireController();
+    if (all) {
+      if (!await clashCore.clashInterface.closeConnections()) {
+        throw const ControlRpcException(
+          'CONNECTION_CLOSE_FAILED',
+          'Failed to close active connections',
+        );
+      }
+      return {'closedAll': true};
+    }
+    if (!await clashCore.clashInterface.closeConnection(id!)) {
+      throw ControlRpcException(
+        'CONNECTION_NOT_FOUND',
+        'No active connection with ID "$id"',
+      );
+    }
     return {'closedId': id};
   }
 
@@ -1046,10 +1222,35 @@ class ControlRpcService {
 
   Future<Map<String, Object?>> _handleProxySelect(
     Map<String, Object?> params,
+    _RpcFlags flags,
   ) async {
     final controller = _requireController();
     final groupName = _requireString(params, 'group');
     final proxyName = _requireString(params, 'proxy');
+    if (flags.dryRun) {
+      final groups = controller.ref.read(groupsProvider);
+      final group = groups.getGroup(groupName);
+      if (group == null) {
+        throw ControlRpcException(
+          'GROUP_NOT_FOUND',
+          'Proxy group "$groupName" not found',
+        );
+      }
+      final exists = group.all.any((pItem) => pItem.name == proxyName);
+      if (!exists) {
+        throw ControlRpcException(
+          'NODE_NOT_FOUND',
+          'Proxy "$proxyName" not found in group "$groupName"',
+        );
+      }
+      final selectedMap = controller.ref.read(selectedMapProvider);
+      return {
+        'dryRun': true,
+        'group': groupName,
+        'before': group.getCurrentSelectedName(selectedMap[group.name] ?? ''),
+        'proxy': proxyName,
+      };
+    }
     await controller.changeProxy(groupName: groupName, proxyName: proxyName);
     await controller.savePreferences();
     final selection = await clashCore.readProxySelection(groupName);
@@ -1168,11 +1369,15 @@ class ControlRpcService {
 
   Future<Map<String, Object?>> _handleSettingList(_RpcFlags flags) async {
     _requireController();
+    final forceLoopback = await _readForceLoopbackController();
     return {
-      'settings': ControlSettingRegistry.instance.describeAll(
-        globalState.config,
-        showSecrets: flags.showSecrets,
-      ),
+      'settings': [
+        ...ControlSettingRegistry.instance.describeAll(
+          globalState.config,
+          showSecrets: flags.showSecrets,
+        ),
+        _forceLoopbackSchemaJson(forceLoopback),
+      ],
     };
   }
 
@@ -1183,10 +1388,14 @@ class ControlRpcService {
     _requireController();
     final registry = ControlSettingRegistry.instance;
     final config = globalState.config;
+    final forceLoopback = await _readForceLoopbackController();
 
     final singleKey = _optionalString(params, 'key');
     final keysParam = params['keys'];
     if (singleKey != null && singleKey.isNotEmpty) {
+      if (singleKey == _forceLoopbackSettingKey) {
+        return _forceLoopbackSchemaJson(forceLoopback);
+      }
       final def = registry.lookup(singleKey);
       if (def == null) {
         throw ControlRpcException(
@@ -1204,6 +1413,10 @@ class ControlRpcService {
     if (requestedKeys != null && requestedKeys.isNotEmpty) {
       final map = <String, Object?>{};
       for (final key in requestedKeys) {
+        if (key == _forceLoopbackSettingKey) {
+          map[key] = forceLoopback;
+          continue;
+        }
         final def = registry.lookup(key);
         if (def == null) {
           throw ControlRpcException(
@@ -1220,6 +1433,7 @@ class ControlRpcService {
       'values': {
         for (final def in registry.definitions)
           def.key: def.readForOutput(config, showSecrets: flags.showSecrets),
+        _forceLoopbackSettingKey: forceLoopback,
       },
     };
   }
@@ -1237,121 +1451,227 @@ class ControlRpcService {
       );
     }
     final updates = Map<String, Object?>.from(rawValues);
-    final result = ControlSettingRegistry.instance.evaluatePatch(
-      globalState.config,
-      updates,
-      allowUnsafe: flags.allowUnsafe,
-      showSecrets: flags.showSecrets,
-    );
+    if (updates.isEmpty) {
+      throw const ControlRpcException(
+        'INVALID_PARAMS',
+        'No setting updates were provided',
+        hint: 'Pass one or more key=value pairs or a non-empty JSON object.',
+      );
+    }
 
-    if (flags.dryRun || !result.hasChanges) {
+    // Handle SharedPreferences-backed clash.forceLoopbackController cleanly alongside Config keys.
+    SettingChange? forceLoopbackChange;
+    bool? nextForceLoopback;
+    if (updates.containsKey(_forceLoopbackSettingKey)) {
+      final rawFl = updates.remove(_forceLoopbackSettingKey);
+      final parsedFl = _requireBool({_forceLoopbackSettingKey: rawFl}, _forceLoopbackSettingKey);
+      if (!parsedFl && !flags.allowUnsafe) {
+        throw const ControlRpcException(
+          'UNSAFE_OPERATION_DENIED',
+          'Disabling "clash.forceLoopbackController" requires the explicit --allow-unsafe flag',
+          hint: 'Re-run with --allow-unsafe if you intentionally want this change.',
+        );
+      }
+      final prevFl = await _readForceLoopbackController();
+      nextForceLoopback = parsedFl;
+      forceLoopbackChange = SettingChange(
+        key: _forceLoopbackSettingKey,
+        before: prevFl,
+        after: parsedFl,
+        changed: prevFl != parsedFl,
+        effect: SettingApplyEffect.applyProfile,
+      );
+    }
+
+    final SettingPatchResult? result = updates.isEmpty
+        ? null
+        : ControlSettingRegistry.instance.evaluatePatch(
+            globalState.config,
+            updates,
+            allowUnsafe: flags.allowUnsafe,
+            showSecrets: flags.showSecrets,
+          );
+
+    final allChanges = <SettingChange>[
+      if (result != null) ...result.changes,
+      ?forceLoopbackChange,
+    ];
+    final hasChanges =
+        (result?.hasChanges ?? false) || (forceLoopbackChange?.changed ?? false);
+    var effectiveEffect = result?.effect ?? SettingApplyEffect.saveOnly;
+    if (forceLoopbackChange?.changed == true) {
+      effectiveEffect = effectiveEffect.merge(SettingApplyEffect.applyProfile);
+    }
+
+    if (flags.dryRun || !hasChanges) {
       return {
         'dryRun': flags.dryRun,
         'applied': false,
-        'hasChanges': result.hasChanges,
-        'effect': result.effect.name,
-        'changes': result.changes.map((c) => c.toJson()).toList(),
+        'hasChanges': hasChanges,
+        'effect': effectiveEffect.name,
+        'changes': allChanges.map((c) => c.toJson()).toList(),
       };
     }
 
     final ref = controller.ref;
-    final next = result.config;
-    final modeChanged = result.changes.any(
-      (c) => c.key == 'clash.mode' && c.changed,
+    final next = result?.config ?? globalState.config;
+    final slices = result?.slices ?? const <ConfigSlice>{};
+    final changes = result?.changes ?? const <SettingChange>[];
+    final modeChanged = changes.any((c) => c.key == 'clash.mode' && c.changed);
+    final autoLaunchChanged = changes.any(
+      (c) => c.key == 'app.autoLaunch' && c.changed,
     );
-    final highPriorityChanged = result.changes.any(
+    final highPriorityChanged = changes.any(
       (c) => c.key == 'app.enableHighPriority' && c.changed,
     );
-    final storeFixChanged = result.changes.any(
+    final storeFixChanged = changes.any(
       (c) => c.key == 'vpn.storeFix' && c.changed,
     );
-    final explicitHostsChanged = result.changes.any(
+    final networkFixChanged = changes.any(
+      (c) => c.key == 'vpn.networkFix' && c.changed,
+    );
+    final explicitHostsChanged = changes.any(
       (c) => c.key == 'clash.hosts' && c.changed,
     );
+    final externalControllerOpened = changes.any(
+      (c) =>
+          c.key == 'clash.externalController' &&
+          c.changed &&
+          c.after == ExternalControllerStatus.open.name,
+    );
+    final explicitSecretChanged = changes.any(
+      (c) => c.key == 'clash.secret' && c.changed,
+    );
+    final windowPinChanged = changes.any(
+      (c) => c.key == 'window.isPinned' && c.changed,
+    );
 
-    // Commit only touched slices to Riverpod providers so UI listeners stay in sync.
-    if (result.slices.contains(ConfigSlice.patchClashConfig)) {
-      ref
-          .read(patchClashConfigProvider.notifier)
-          .updateState((_) => next.patchClashConfig);
+    final generatedSecret =
+        externalControllerOpened &&
+        !explicitSecretChanged &&
+        (next.patchClashConfig.secret ?? '').isEmpty;
+    var effectivePatchClash = next.patchClashConfig;
+    if (generatedSecret) {
+      effectivePatchClash = effectivePatchClash.copyWith(
+        secret: utils.generateSecret(),
+      );
     }
-    if (result.slices.contains(ConfigSlice.networkProps)) {
-      ref
-          .read(networkSettingProvider.notifier)
-          .updateState((_) => next.networkProps);
+    if (storeFixChanged && !explicitHostsChanged) {
+      final hosts = Map<String, String>.from(effectivePatchClash.hosts);
+      if (next.vpnProps.storeFix) {
+        hosts['services.googleapis.cn'] = 'services.googleapis.com';
+      } else {
+        hosts.remove('services.googleapis.cn');
+      }
+      effectivePatchClash = effectivePatchClash.copyWith(hosts: hosts);
     }
-    if (result.slices.contains(ConfigSlice.vpnProps)) {
-      ref.read(vpnSettingProvider.notifier).updateState((_) => next.vpnProps);
-    }
-    if (result.slices.contains(ConfigSlice.appSetting)) {
-      ref
-          .read(appSettingProvider.notifier)
-          .updateState((_) => next.appSetting);
-    }
-    if (result.slices.contains(ConfigSlice.overrideDns)) {
-      ref.read(overrideDnsProvider.notifier).value = next.overrideDns;
-    }
-    if (result.slices.contains(ConfigSlice.overrideNtp)) {
-      ref.read(overrideNtpProvider.notifier).value = next.overrideNtp;
-    }
-    if (result.slices.contains(ConfigSlice.overrideSniffer)) {
-      ref.read(overrideSnifferProvider.notifier).value = next.overrideSniffer;
-    }
-    if (result.slices.contains(ConfigSlice.overrideTunnel)) {
-      ref.read(overrideTunnelProvider.notifier).value = next.overrideTunnel;
-    }
-    if (result.slices.contains(ConfigSlice.overrideExperimental)) {
-      ref.read(overrideExperimentalProvider.notifier).value =
-          next.overrideExperimental;
-    }
-    if (result.slices.contains(ConfigSlice.overrideTestUrl)) {
-      ref.read(overrideTestUrlProvider.notifier).value = next.overrideTestUrl;
-    }
-    if (result.slices.contains(ConfigSlice.nodeExcludeFilter)) {
-      ref
-          .read(nodeExcludeFilterProvider.notifier)
-          .updateState((_) => next.nodeExcludeFilter);
-    }
-    if (result.slices.contains(ConfigSlice.healthCheckTimeout)) {
-      ref
-          .read(healthCheckTimeoutProvider.notifier)
-          .updateState((_) => next.healthCheckTimeout);
+
+    final touchesSystemProxy = result?.touchesSystemProxy ?? false;
+    final prevSystemProxy = ref.read(networkSettingProvider).systemProxy;
+
+    await _withoutNeedSetupListener(() async {
+      // Commit only touched slices to Riverpod providers so UI listeners stay in sync.
+      if (slices.contains(ConfigSlice.patchClashConfig) ||
+          generatedSecret ||
+          (storeFixChanged && !explicitHostsChanged)) {
+        ref
+            .read(patchClashConfigProvider.notifier)
+            .updateState((_) => effectivePatchClash);
+      }
+      if (slices.contains(ConfigSlice.networkProps)) {
+        // Keep systemProxy untouched until after core applies new ports so
+        // `controller.setSystemProxy()` observes the true delta and binds the
+        // updated `effectiveMixedPort`.
+        final stagedNetwork = touchesSystemProxy
+            ? next.networkProps.copyWith(systemProxy: prevSystemProxy)
+            : next.networkProps;
+        ref
+            .read(networkSettingProvider.notifier)
+            .updateState((_) => stagedNetwork);
+      }
+      if (slices.contains(ConfigSlice.vpnProps)) {
+        ref.read(vpnSettingProvider.notifier).updateState((_) => next.vpnProps);
+      }
+      if (slices.contains(ConfigSlice.appSetting)) {
+        ref
+            .read(appSettingProvider.notifier)
+            .updateState((_) => next.appSetting);
+      }
+      if (slices.contains(ConfigSlice.proxiesStyle)) {
+        ref
+            .read(proxiesStyleSettingProvider.notifier)
+            .updateState((_) => next.proxiesStyle);
+      }
+      if (slices.contains(ConfigSlice.windowProps)) {
+        ref
+            .read(windowSettingProvider.notifier)
+            .updateState((_) => next.windowProps);
+      }
+      if (slices.contains(ConfigSlice.overrideDns)) {
+        ref.read(overrideDnsProvider.notifier).value = next.overrideDns;
+      }
+      if (slices.contains(ConfigSlice.overrideNtp)) {
+        ref.read(overrideNtpProvider.notifier).value = next.overrideNtp;
+      }
+      if (slices.contains(ConfigSlice.overrideSniffer)) {
+        ref.read(overrideSnifferProvider.notifier).value = next.overrideSniffer;
+      }
+      if (slices.contains(ConfigSlice.overrideTunnel)) {
+        ref.read(overrideTunnelProvider.notifier).value = next.overrideTunnel;
+      }
+      if (slices.contains(ConfigSlice.overrideExperimental)) {
+        ref.read(overrideExperimentalProvider.notifier).value =
+            next.overrideExperimental;
+      }
+      if (slices.contains(ConfigSlice.overrideTestUrl)) {
+        ref.read(overrideTestUrlProvider.notifier).value = next.overrideTestUrl;
+      }
+      if (slices.contains(ConfigSlice.nodeExcludeFilter)) {
+        ref
+            .read(nodeExcludeFilterProvider.notifier)
+            .updateState((_) => next.nodeExcludeFilter);
+      }
+      if (slices.contains(ConfigSlice.healthCheckTimeout)) {
+        ref
+            .read(healthCheckTimeoutProvider.notifier)
+            .updateState((_) => next.healthCheckTimeout);
+      }
+    });
+
+    if (forceLoopbackChange?.changed == true && nextForceLoopback != null) {
+      final prefs = await preferences.sharedPreferencesCompleter.future;
+      await prefs?.setBool('force_loopback_controller', nextForceLoopback);
     }
 
     // Cancel pending debouncers since we apply and persist synchronously below.
     debouncer.cancel(FunctionTag.updateClashConfig);
     debouncer.cancel(FunctionTag.savePreferences);
 
-    if (modeChanged && chainProxyManager.config.enable) {
-      await controller.changeMode(next.patchClashConfig.mode);
+    if (modeChanged) {
+      await controller.changeMode(effectivePatchClash.mode);
     }
 
-    if (result.touchesSystemProxy) {
-      await controller.setSystemProxy(next.networkProps.systemProxy);
+    if (autoLaunchChanged) {
+      debouncer.cancel(FunctionTag.autoLaunch);
+      await autoLaunch?.updateStatus(next.appSetting.autoLaunch);
     }
 
-    if (storeFixChanged && !explicitHostsChanged) {
-      final hosts = Map<String, String>.from(
-        ref.read(patchClashConfigProvider).hosts,
-      );
-      if (next.vpnProps.storeFix) {
-        hosts['services.googleapis.cn'] = 'services.googleapis.com';
-      } else {
-        hosts.remove('services.googleapis.cn');
-      }
-      ref
-          .read(patchClashConfigProvider.notifier)
-          .updateState((s) => s.copyWith(hosts: hosts));
+    if (windowPinChanged) {
+      await window?.setAlwaysOnTop(next.windowProps.isPinned);
     }
 
     if (highPriorityChanged && system.isWindows) {
       await controller.setProcessPriority(next.appSetting.enableHighPriority);
     }
 
+    if (networkFixChanged && system.isWindows) {
+      _applyWindowsNetworkFix(next.vpnProps.networkFix);
+    }
+
     await controller.savePreferences();
 
     if (clashCore.hasLiveProcess) {
-      switch (result.effect) {
+      switch (effectiveEffect) {
         case SettingApplyEffect.applyProfile:
           if (ref.read(currentProfileProvider) != null) {
             await controller.applyProfile(silence: true);
@@ -1363,13 +1683,67 @@ class ControlRpcService {
       }
     }
 
+    // Apply OS system proxy AFTER core config/ports have settled.
+    if (touchesSystemProxy) {
+      await controller.setSystemProxy(next.networkProps.systemProxy);
+      await controller.savePreferences();
+    }
+
     return {
       'dryRun': false,
       'applied': true,
       'hasChanges': true,
-      'effect': result.effect.name,
-      'changes': result.changes.map((c) => c.toJson()).toList(),
+      'effect': effectiveEffect.name,
+      if (generatedSecret) 'generatedExternalControllerSecret': true,
+      'changes': allChanges.map((c) => c.toJson()).toList(),
     };
+  }
+
+  void _applyWindowsNetworkFix(bool enable) {
+    const regPath =
+        r'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet';
+    final commands = enable
+        ? [
+            'reg add "$regPath" /v ActiveDnsProbeContent /t REG_SZ /d "131.107.255.255" /f',
+            'reg add "$regPath" /v ActiveDnsProbeContentV6 /t REG_SZ /d "fd3e:4f5a:5b81::1" /f',
+            'reg add "$regPath" /v ActiveDnsProbeHost /t REG_SZ /d "dns.msftncsi.com" /f',
+            'reg add "$regPath" /v ActiveDnsProbeHostV6 /t REG_SZ /d "dns.msftncsi.com" /f',
+            'reg add "$regPath" /v ActiveWebProbeContent /t REG_SZ /d "" /f',
+            'reg add "$regPath" /v ActiveWebProbeContentV6 /t REG_SZ /d "" /f',
+            'reg add "$regPath" /v ActiveWebProbeHost /t REG_SZ /d "dns.alidns.com" /f',
+            'reg add "$regPath" /v ActiveWebProbeHostV6 /t REG_SZ /d "dns.alidns.com" /f',
+            'reg add "$regPath" /v ActiveWebProbePath /t REG_SZ /d "dns-query" /f',
+            'reg add "$regPath" /v ActiveWebProbePathV6 /t REG_SZ /d "dns-query" /f',
+            'reg add "$regPath" /v CaptivePortalTimer /t REG_DWORD /d 0x00000000 /f',
+            'reg add "$regPath" /v CaptivePortalTimerBackOffIncrementsInSeconds /t REG_DWORD /d 0x00000001 /f',
+            'reg add "$regPath" /v CaptivePortalTimerMaxInSeconds /t REG_DWORD /d 0x0000001e /f',
+            'reg add "$regPath" /v EnableActiveProbing /t REG_DWORD /d 0x00000001 /f',
+            'reg add "$regPath" /v PassivePollPeriod /t REG_DWORD /d 0x0000000f /f',
+            'reg add "$regPath" /v StaleThreshold /t REG_DWORD /d 0x0000001e /f',
+            'reg add "$regPath" /v WebTimeout /t REG_DWORD /d 0x00000023 /f',
+          ]
+        : [
+            'reg add "$regPath" /v ActiveDnsProbeContent /t REG_SZ /d "131.107.255.255" /f',
+            'reg add "$regPath" /v ActiveDnsProbeContentV6 /t REG_SZ /d "fd3e:4f5a:5b81::1" /f',
+            'reg add "$regPath" /v ActiveDnsProbeHost /t REG_SZ /d "dns.msftncsi.com" /f',
+            'reg add "$regPath" /v ActiveDnsProbeHostV6 /t REG_SZ /d "dns.msftncsi.com" /f',
+            'reg add "$regPath" /v ActiveWebProbeContent /t REG_SZ /d "Microsoft NCSI" /f',
+            'reg add "$regPath" /v ActiveWebProbeContentV6 /t REG_SZ /d "Microsoft NCSI" /f',
+            'reg add "$regPath" /v ActiveWebProbeHost /t REG_SZ /d "www.msftncsi.com" /f',
+            'reg add "$regPath" /v ActiveWebProbeHostV6 /t REG_SZ /d "ipv6.msftncsi.com" /f',
+            'reg add "$regPath" /v ActiveWebProbePath /t REG_SZ /d "ncsi.txt" /f',
+            'reg add "$regPath" /v ActiveWebProbePathV6 /t REG_SZ /d "ncsi.txt" /f',
+            'reg add "$regPath" /v CaptivePortalTimer /t REG_DWORD /d 0x00000000 /f',
+            'reg add "$regPath" /v CaptivePortalTimerBackOffIncrementsInSeconds /t REG_DWORD /d 0x00000001 /f',
+            'reg add "$regPath" /v CaptivePortalTimerMaxInSeconds /t REG_DWORD /d 0x0000001e /f',
+            'reg add "$regPath" /v EnableActiveProbing /t REG_DWORD /d 0x00000001 /f',
+            'reg add "$regPath" /v PassivePollPeriod /t REG_DWORD /d 0x0000000f /f',
+            'reg add "$regPath" /v StaleThreshold /t REG_DWORD /d 0x0000001e /f',
+            'reg add "$regPath" /v WebTimeout /t REG_DWORD /d 0x00000023 /f',
+          ];
+    for (final cmd in commands) {
+      windows?.runas(cmd, '', showWindow: false);
+    }
   }
 
   // ── Profiles ─────────────────────────────────────────────────────────────
@@ -1456,7 +1830,9 @@ class ControlRpcService {
       };
     }
 
-    controller.ref.read(currentProfileIdProvider.notifier).value = profile.id;
+    await _withoutNeedSetupListener(() async {
+      controller.ref.read(currentProfileIdProvider.notifier).value = profile.id;
+    });
     await controller.handleChangeProfile(previousProfileId: prevId);
     if (controller.ref.read(currentProfileIdProvider) != profile.id) {
       throw ControlRpcException(
@@ -1525,11 +1901,15 @@ class ControlRpcService {
     }
 
     final results = <Map<String, Object?>>[];
+    var needsApply = false;
     for (final pr in targets) {
       try {
-        await controller.updateProfile(pr);
+        await controller.updateProfile(pr, applyAfterUpdate: false);
         final refreshed =
             controller.ref.read(profilesProvider).getProfile(pr.id) ?? pr;
+        if (_shouldReloadForProfile(refreshed.id)) {
+          needsApply = true;
+        }
         results.add({
           'id': refreshed.id,
           'label': refreshed.label ?? refreshed.id,
@@ -1546,6 +1926,9 @@ class ControlRpcService {
       }
     }
     await controller.savePreferences();
+    if (needsApply && clashCore.hasLiveProcess) {
+      await controller.applyProfile(silence: true);
+    }
 
     final failed = results.where((r) => r['ok'] != true).length;
     if (!all && failed > 0) {
@@ -1643,12 +2026,16 @@ class ControlRpcService {
     }
 
     final prevId = controller.ref.read(currentProfileIdProvider);
-    await controller.addProfile(created);
-    if (switchTo && controller.ref.read(currentProfileIdProvider) != created.id) {
-      controller.ref.read(currentProfileIdProvider.notifier).value = created.id;
+    await _withoutNeedSetupListener(() async {
+      await controller.addProfile(created);
+      if (switchTo &&
+          controller.ref.read(currentProfileIdProvider) != created.id) {
+        controller.ref.read(currentProfileIdProvider.notifier).value =
+            created.id;
+      }
+    });
+    if (switchTo || prevId == null) {
       await controller.handleChangeProfile(previousProfileId: prevId);
-    } else if (prevId == null) {
-      await controller.handleChangeProfile(previousProfileId: null);
     }
     await controller.savePreferences();
 
@@ -1677,8 +2064,45 @@ class ControlRpcService {
         'label': profile.label ?? profile.id,
       };
     }
-    await controller.deleteProfile(profile.id);
+    final wasCurrent = controller.ref.read(currentProfileIdProvider) == profile.id;
+    final wasNeeded = _shouldReloadForProfile(profile.id);
+    await _withoutNeedSetupListener(() async {
+      await controller.deleteProfile(profile.id);
+    });
+    // Clean up per-profile side artifacts & stale aggregate member references.
+    try {
+      final manualFile = File(await appPath.getManualProxiesPath(profile.id));
+      if (await manualFile.exists()) await manualFile.delete();
+    } catch (_) {}
+    try {
+      await NodeOverrideStore.instance.ensureLoaded();
+      await NodeOverrideStore.instance.clearProfile(profile.id);
+    } catch (_) {}
+    try {
+      await profileChainManager.init();
+      await profileChainManager.removeChain(profile.id);
+    } catch (_) {}
+    final updatedAggs = globalState.config.aggregates
+        .map(
+          (a) => a.memberIds.contains(profile.id)
+              ? a.copyWith(
+                  memberIds: a.memberIds.where((id) => id != profile.id).toList(),
+                )
+              : a,
+        )
+        .toList();
+    globalState.config = globalState.config.copyWith(aggregates: updatedAggs);
     await controller.savePreferences();
+    final nextCurrentId = controller.ref.read(currentProfileIdProvider);
+    if (wasCurrent) {
+      if (nextCurrentId != null) {
+        await controller.handleChangeProfile(previousProfileId: profile.id);
+      } else if (clashCore.hasLiveProcess) {
+        await controller.updateStatus(false);
+      }
+    } else if (wasNeeded && clashCore.hasLiveProcess) {
+      await controller.applyProfile(silence: true);
+    }
     return {
       'deletedId': profile.id,
       'deletedLabel': profile.label ?? profile.id,
@@ -1687,6 +2111,92 @@ class ControlRpcService {
   }
 
   // ── Override Rules ───────────────────────────────────────────────────────
+
+  ({
+    String scope,
+    String id,
+    String label,
+    OverrideData data,
+    Profile? profile,
+    AggregateProfile? aggregate,
+  })
+  _resolveRuleTarget(Map<String, Object?> params) {
+    final aggTarget = _optionalString(params, 'aggregate');
+    if (aggTarget != null && aggTarget.isNotEmpty) {
+      if (aggTarget.toLowerCase() == 'global' ||
+          aggTarget.toLowerCase() == 'default') {
+        return (
+          scope: 'aggregate-global',
+          id: 'global',
+          label: 'aggregate:global',
+          data: globalState.config.aggregateOverrideData,
+          profile: null,
+          aggregate: null,
+        );
+      }
+      final agg = _resolveAggregate(aggTarget);
+      return (
+        scope: 'aggregate',
+        id: agg.id,
+        label: agg.name,
+        data: agg.overrideData ?? const OverrideData(),
+        profile: null,
+        aggregate: agg,
+      );
+    }
+    final profile = _resolveRuleProfile(params);
+    return (
+      scope: 'profile',
+      id: profile.id,
+      label: profile.label ?? profile.id,
+      data: profile.overrideData,
+      profile: profile,
+      aggregate: null,
+    );
+  }
+
+  Future<void> _commitRuleTarget(
+    ({
+      String scope,
+      String id,
+      String label,
+      OverrideData data,
+      Profile? profile,
+      AggregateProfile? aggregate,
+    })
+    target,
+    OverrideData nextData, {
+    required AppController controller,
+  }) async {
+    if (target.profile != null) {
+      final updated = target.profile!.copyWith(overrideData: nextData);
+      await _commitProfileRules(updated, controller: controller);
+      return;
+    }
+    if (target.aggregate != null) {
+      final agg = target.aggregate!.copyWith(overrideData: nextData);
+      final nextList = [
+        for (final item in globalState.config.aggregates)
+          if (item.id == agg.id) agg else item,
+      ];
+      globalState.config = globalState.config.copyWith(aggregates: nextList);
+      await preferences.saveConfig(globalState.config);
+      if (globalState.config.currentAggregateId == agg.id &&
+          clashCore.hasLiveProcess) {
+        await controller.applyProfile(silence: true);
+      }
+      return;
+    }
+    globalState.config = globalState.config.copyWith(
+      aggregateOverrideData: nextData,
+    );
+    await preferences.saveConfig(globalState.config);
+    if (clashCore.hasLiveProcess &&
+        (globalState.config.currentAggregateId != null ||
+            globalState.config.profiles.any((p) => p.joinAggregate))) {
+      await controller.applyProfile(silence: true);
+    }
+  }
 
   Profile _resolveRuleProfile(Map<String, Object?> params) {
     final target = _optionalString(params, 'profile');
@@ -1750,8 +2260,7 @@ class ControlRpcService {
     controller.ref.read(profilesProvider.notifier).setProfile(updated);
     debouncer.cancel(FunctionTag.savePreferences);
     await controller.savePreferences();
-    if (controller.ref.read(currentProfileIdProvider) == updated.id &&
-        clashCore.hasLiveProcess) {
+    if (_shouldReloadForProfile(updated.id) && clashCore.hasLiveProcess) {
       await controller.applyProfile(silence: true);
     }
   }
@@ -1759,11 +2268,13 @@ class ControlRpcService {
   Future<Map<String, Object?>> _handleRuleList(
     Map<String, Object?> params,
   ) async {
-    final profile = _resolveRuleProfile(params);
-    final od = profile.overrideData;
+    _requireController();
+    final target = _resolveRuleTarget(params);
+    final od = target.data;
     return {
-      'profileId': profile.id,
-      'profileLabel': profile.label ?? profile.id,
+      'scope': target.scope,
+      'profileId': target.id,
+      'profileLabel': target.label,
       'enable': od.enable,
       'type': od.rule.type.name,
       'count': od.rule.rules.length,
@@ -1783,34 +2294,34 @@ class ControlRpcService {
     _RpcFlags flags,
   ) async {
     final controller = _requireController();
-    final profile = _resolveRuleProfile(params);
+    final target = _resolveRuleTarget(params);
     final enabled = _requireBool(params, 'enabled');
     final type = _parseOverrideRuleType(
       _optionalString(params, 'type'),
-      profile.overrideData.rule.type,
+      target.data.rule.type,
     );
 
     if (flags.dryRun) {
       return {
         'dryRun': true,
-        'profileId': profile.id,
+        'scope': target.scope,
+        'profileId': target.id,
         'enable': enabled,
         'type': type.name,
       };
     }
 
-    final updated = profile.copyWith(
-      overrideData: profile.overrideData.copyWith(
-        enable: enabled,
-        rule: profile.overrideData.rule.copyWith(type: type),
-      ),
+    final nextData = target.data.copyWith(
+      enable: enabled,
+      rule: target.data.rule.copyWith(type: type),
     );
-    await _commitProfileRules(updated, controller: controller);
+    await _commitRuleTarget(target, nextData, controller: controller);
     return {
-      'profileId': updated.id,
-      'enable': updated.overrideData.enable,
-      'type': updated.overrideData.rule.type.name,
-      'count': updated.overrideData.rule.rules.length,
+      'scope': target.scope,
+      'profileId': target.id,
+      'enable': nextData.enable,
+      'type': nextData.rule.type.name,
+      'count': nextData.rule.rules.length,
     };
   }
 
@@ -1819,7 +2330,7 @@ class ControlRpcService {
     _RpcFlags flags,
   ) async {
     final controller = _requireController();
-    final profile = _resolveRuleProfile(params);
+    final target = _resolveRuleTarget(params);
     final rawRules = params['rules'];
     if (rawRules is! List || rawRules.isEmpty) {
       throw const ControlRpcException(
@@ -1840,42 +2351,42 @@ class ControlRpcService {
         : true;
     final type = _parseOverrideRuleType(
       _optionalString(params, 'type'),
-      profile.overrideData.rule.type,
+      target.data.rule.type,
     );
 
     final newRules = validated.map(Rule.value).toList();
-    final nextRuleObj = profile.overrideData.rule.copyWith(type: type).updateRules(
+    final nextRuleObj = target.data.rule.copyWith(type: type).updateRules(
       (existing) => position == 'top'
           ? [...newRules, ...existing]
           : [...existing, ...newRules],
     );
-    final updated = profile.copyWith(
-      overrideData: profile.overrideData.copyWith(
-        enable: enable,
-        rule: nextRuleObj,
-      ),
+    final nextData = target.data.copyWith(
+      enable: enable,
+      rule: nextRuleObj,
     );
 
     if (flags.dryRun) {
       return {
         'dryRun': true,
-        'profileId': profile.id,
+        'scope': target.scope,
+        'profileId': target.id,
         'added': validated,
         'enable': enable,
         'type': type.name,
-        'totalAfter': updated.overrideData.rule.rules.length,
+        'totalAfter': nextData.rule.rules.length,
       };
     }
 
-    await _commitProfileRules(updated, controller: controller);
+    await _commitRuleTarget(target, nextData, controller: controller);
     return {
-      'profileId': updated.id,
+      'scope': target.scope,
+      'profileId': target.id,
       'added': [
         for (final r in newRules) {'id': r.id, 'value': r.value},
       ],
-      'enable': updated.overrideData.enable,
-      'type': updated.overrideData.rule.type.name,
-      'count': updated.overrideData.rule.rules.length,
+      'enable': nextData.enable,
+      'type': nextData.rule.type.name,
+      'count': nextData.rule.rules.length,
     };
   }
 
@@ -1884,7 +2395,7 @@ class ControlRpcService {
     _RpcFlags flags,
   ) async {
     final controller = _requireController();
-    final profile = _resolveRuleProfile(params);
+    final target = _resolveRuleTarget(params);
     final all = params['all'] == true;
     final id = _optionalString(params, 'id');
     final value = _optionalString(params, 'value');
@@ -1900,7 +2411,7 @@ class ControlRpcService {
       );
     }
 
-    final existing = profile.overrideData.rule.rules;
+    final existing = target.data.rule.rules;
     final removed = <Rule>[];
     final kept = <Rule>[];
     for (var i = 0; i < existing.length; i++) {
@@ -1926,20 +2437,20 @@ class ControlRpcService {
     if (flags.dryRun) {
       return {
         'dryRun': true,
-        'profileId': profile.id,
+        'scope': target.scope,
+        'profileId': target.id,
         'removedCount': removed.length,
         'remainingCount': kept.length,
       };
     }
 
-    final updated = profile.copyWith(
-      overrideData: profile.overrideData.copyWith(
-        rule: profile.overrideData.rule.updateRules((_) => kept),
-      ),
+    final nextData = target.data.copyWith(
+      rule: target.data.rule.updateRules((_) => kept),
     );
-    await _commitProfileRules(updated, controller: controller);
+    await _commitRuleTarget(target, nextData, controller: controller);
     return {
-      'profileId': updated.id,
+      'scope': target.scope,
+      'profileId': target.id,
       'removedCount': removed.length,
       'remainingCount': kept.length,
     };
@@ -1950,7 +2461,7 @@ class ControlRpcService {
     _RpcFlags flags,
   ) async {
     final controller = _requireController();
-    final profile = _resolveRuleProfile(params);
+    final target = _resolveRuleTarget(params);
     final rawRules = params['rules'];
     if (rawRules is! List) {
       throw const ControlRpcException(
@@ -1961,36 +2472,34 @@ class ControlRpcService {
     final validated = rawRules.map((e) => _validateRuleValue(e.toString())).toList();
     final type = _parseOverrideRuleType(
       _optionalString(params, 'type'),
-      profile.overrideData.rule.type,
+      target.data.rule.type,
     );
     final enable = params.containsKey('enable')
         ? _requireBool(params, 'enable')
-        : profile.overrideData.enable;
+        : target.data.enable;
     final newRules = validated.map(Rule.value).toList();
 
     if (flags.dryRun) {
       return {
         'dryRun': true,
-        'profileId': profile.id,
+        'scope': target.scope,
+        'profileId': target.id,
         'enable': enable,
         'type': type.name,
         'count': newRules.length,
       };
     }
 
-    final updated = profile.copyWith(
-      overrideData: profile.overrideData.copyWith(
-        enable: enable,
-        rule: profile.overrideData.rule
-            .copyWith(type: type)
-            .updateRules((_) => newRules),
-      ),
+    final nextData = target.data.copyWith(
+      enable: enable,
+      rule: target.data.rule.copyWith(type: type).updateRules((_) => newRules),
     );
-    await _commitProfileRules(updated, controller: controller);
+    await _commitRuleTarget(target, nextData, controller: controller);
     return {
-      'profileId': updated.id,
-      'enable': updated.overrideData.enable,
-      'type': updated.overrideData.rule.type.name,
+      'scope': target.scope,
+      'profileId': target.id,
+      'enable': nextData.enable,
+      'type': nextData.rule.type.name,
       'count': newRules.length,
     };
   }
@@ -2241,6 +2750,63 @@ class ControlRpcService {
     );
   }
 
+  @visibleForTesting
+  static ChainHopMode parseChainHopModeStrict(String raw) {
+    final lower = raw.trim().toLowerCase().replaceAll('-', '_');
+    return switch (lower) {
+      'twohop' || '2hop' || 'two_hop' || 'two' => ChainHopMode.twoHop,
+      'threehop' || '3hop' || 'three_hop' || 'three' => ChainHopMode.threeHop,
+      _ => throw ControlRpcException(
+        'INVALID_VALUE',
+        'Invalid chain hopMode "$raw". Allowed: twoHop, threeHop',
+      ),
+    };
+  }
+
+  @visibleForTesting
+  static ChainProxyProtocol parseChainProtocolStrict(String raw) {
+    final lower = raw.trim().toLowerCase();
+    return switch (lower) {
+      'socks5' || 'socks' || 'socks5h' => ChainProxyProtocol.socks5,
+      'http' || 'https' => ChainProxyProtocol.http,
+      'ss' || 'shadowsocks' => ChainProxyProtocol.ss,
+      'trojan' => ChainProxyProtocol.trojan,
+      'vless' => ChainProxyProtocol.vless,
+      'vmess' => ChainProxyProtocol.vmess,
+      _ => throw ControlRpcException(
+        'INVALID_VALUE',
+        'Invalid landing protocol "$raw". Allowed: socks5, http, ss, trojan, vless, vmess',
+      ),
+    };
+  }
+
+  @visibleForTesting
+  static WarpMode parseWarpModeStrict(String raw) {
+    final lower = raw.trim().toLowerCase().replaceAll('-', '').replaceAll('_', '');
+    return switch (lower) {
+      'googleandai' || 'smart' || 'default' => WarpMode.googleAndAi,
+      'all' || 'global' => WarpMode.all,
+      'custom' => WarpMode.custom,
+      _ => throw ControlRpcException(
+        'INVALID_VALUE',
+        'Invalid WARP mode "$raw". Allowed: googleAndAi, all, custom',
+      ),
+    };
+  }
+
+  @visibleForTesting
+  static WarpRoutingMode parseWarpRoutingModeStrict(String raw) {
+    final lower = raw.trim().toLowerCase().replaceAll('-', '').replaceAll('_', '');
+    return switch (lower) {
+      'warpoverproxy' => WarpRoutingMode.warpOverProxy,
+      'proxyoverwarp' || 'warpasentry' => WarpRoutingMode.proxyOverWarp,
+      _ => throw ControlRpcException(
+        'INVALID_VALUE',
+        'Invalid WARP routingMode "$raw". Allowed: warpOverProxy, proxyOverWarp',
+      ),
+    };
+  }
+
   Future<Map<String, Object?>> _handleChainSet(
     Map<String, Object?> params,
     _RpcFlags flags,
@@ -2255,12 +2821,12 @@ class ControlRpcService {
     final hopModeRaw = _optionalString(params, 'hopMode');
     ChainHopMode? hopMode;
     if (hopModeRaw != null && hopModeRaw.isNotEmpty) {
-      hopMode = ChainHopMode.fromString(hopModeRaw);
+      hopMode = parseChainHopModeStrict(hopModeRaw);
     }
-    final defaultDialerProxy = _optionalString(params, 'defaultDialerProxy');
-    final hop1Node = _optionalString(params, 'hop1Node');
-    final hop2Node = _optionalString(params, 'hop2Node');
-    final hop3Node = _optionalString(params, 'hop3Node');
+    var defaultDialerProxy = _optionalString(params, 'defaultDialerProxy');
+    var hop1Node = _optionalString(params, 'hop1Node');
+    var hop2Node = _optionalString(params, 'hop2Node');
+    var hop3Node = _optionalString(params, 'hop3Node');
     final dedicatedGroupName = _optionalString(params, 'dedicatedGroupName');
     final autoInjectGroups = params.containsKey('autoInjectGroups')
         ? _requireBool(params, 'autoInjectGroups')
@@ -2287,6 +2853,26 @@ class ControlRpcService {
           .map((e) => e.toString().trim())
           .where((e) => e.isNotEmpty)
           .toList();
+      // Mirror ChainProxyManager.setFrontHops() sync of hop1Node/defaultDialerProxy.
+      hop1Node ??= frontHops.isNotEmpty ? frontHops.first : '';
+      if (defaultDialerProxy == null && frontHops.isNotEmpty) {
+        defaultDialerProxy = frontHops.first;
+      }
+    }
+
+    // Mirror ChainProxyManager.setHopMode() exit-node migration when switching hopMode.
+    if (hopMode != null && hopMode != current.hopMode) {
+      if (hopMode == ChainHopMode.threeHop &&
+          hop3Node == null &&
+          current.hop3Node.isEmpty &&
+          current.hop2Node.isNotEmpty) {
+        hop3Node = current.hop2Node;
+        hop2Node ??= '';
+      } else if (hopMode == ChainHopMode.twoHop &&
+          hop2Node == null &&
+          current.hop3Node.isNotEmpty) {
+        hop2Node = current.hop3Node;
+      }
     }
 
     if (flags.dryRun) {
@@ -2343,8 +2929,15 @@ class ControlRpcService {
     }
 
     if (enable != null) {
+      final prevEnable = chainProxyManager.config.enable;
       final ok = await chainProxyManager.setEnable(enable);
       if (!ok) {
+        if (chainProxyManager.config.enable != prevEnable) {
+          await chainProxyManager.updateConfig(
+            (c) => c.copyWith(enable: prevEnable),
+            reloadCore: false,
+          );
+        }
         throw const ControlRpcException(
           'CHAIN_APPLY_FAILED',
           'Failed to apply chain proxy enable state',
@@ -2383,9 +2976,14 @@ class ControlRpcService {
         'Landing proxy port must be between 1 and 65535 (got $port)',
       );
     }
-    final protocol = ChainProxyProtocol.fromString(
+    final protocol = parseChainProtocolStrict(
       _optionalString(params, 'protocol') ?? 'socks5',
     );
+    final tls = params.containsKey('tls') ? _requireBool(params, 'tls') : false;
+    final udp = params.containsKey('udp') ? _requireBool(params, 'udp') : true;
+    final enable = params.containsKey('enable')
+        ? _requireBool(params, 'enable')
+        : true;
     final landing = LandingProxy.create(
       name: _optionalString(params, 'name'),
       protocol: protocol,
@@ -2394,11 +2992,11 @@ class ControlRpcService {
       username: _optionalString(params, 'username') ?? '',
       password: _optionalString(params, 'password') ?? '',
       cipher: _optionalString(params, 'cipher'),
-      tls: params['tls'] == true,
+      tls: tls,
       sni: _optionalString(params, 'sni'),
-      udp: params['udp'] != false,
+      udp: udp,
       dialerProxy: _optionalString(params, 'dialerProxy'),
-      enable: params['enable'] != false,
+      enable: enable,
     );
 
     if (flags.dryRun) {
@@ -2415,7 +3013,7 @@ class ControlRpcService {
     if (added == 0) {
       throw ControlRpcException(
         'DUPLICATE_LANDING',
-        'Landing proxy $server:$port already exists',
+        'Landing proxy "${landing.name}" ($server:$port) already exists',
       );
     }
     return {
@@ -2526,11 +3124,11 @@ class ControlRpcService {
         : null;
     final modeRaw = _optionalString(params, 'mode');
     final mode = (modeRaw != null && modeRaw.isNotEmpty)
-        ? WarpMode.fromString(modeRaw)
+        ? parseWarpModeStrict(modeRaw)
         : null;
     final routingRaw = _optionalString(params, 'routingMode');
     final routingMode = (routingRaw != null && routingRaw.isNotEmpty)
-        ? WarpRoutingMode.fromString(routingRaw)
+        ? parseWarpRoutingModeStrict(routingRaw)
         : null;
     final server = _optionalString(params, 'server');
     final port = _optionalInt(params, 'port');
@@ -2550,6 +3148,44 @@ class ControlRpcService {
     }
     final defaultDialerProxy = _optionalString(params, 'defaultDialerProxy');
     final licenseKey = _optionalString(params, 'licenseKey');
+    final proxyName = _optionalString(params, 'proxyName');
+    final dedicatedGroupName = _optionalString(params, 'dedicatedGroupName');
+    final udp = params.containsKey('udp') ? _requireBool(params, 'udp') : null;
+    final remoteDnsResolve = params.containsKey('remoteDnsResolve')
+        ? _requireBool(params, 'remoteDnsResolve')
+        : null;
+    final privateKey = _optionalString(params, 'privateKey');
+    final publicKey = _optionalString(params, 'publicKey');
+    final peerPublicKey = _optionalString(params, 'peerPublicKey');
+    final ip = _optionalString(params, 'ip');
+    final ipv6 = _optionalString(params, 'ipv6');
+    List<int>? reserved;
+    if (params.containsKey('reserved')) {
+      final rawRes = params['reserved'];
+      if (rawRes is List) {
+        reserved = rawRes.map((e) {
+          final n = e is int ? e : int.tryParse(e.toString().trim());
+          if (n == null || n < 0 || n > 255) {
+            throw ControlRpcException(
+              'INVALID_VALUE',
+              'Each WARP reserved byte must be an integer 0..255 (got $e)',
+            );
+          }
+          return n;
+        }).toList();
+      } else {
+        throw const ControlRpcException(
+          'INVALID_PARAMS',
+          '"reserved" must be a list of 3 byte integers (0..255)',
+        );
+      }
+      if (reserved.length != 3) {
+        throw const ControlRpcException(
+          'INVALID_VALUE',
+          '"reserved" must contain exactly 3 bytes',
+        );
+      }
+    }
     List<String>? customRules;
     if (params.containsKey('customRules')) {
       final raw = params['customRules'];
@@ -2569,10 +3205,20 @@ class ControlRpcService {
       enable: enable,
       mode: mode,
       routingMode: routingMode,
+      proxyName: proxyName,
+      dedicatedGroupName: dedicatedGroupName,
       server: server,
       port: port,
       cleanIp: cleanIp,
       mtu: mtu,
+      udp: udp,
+      remoteDnsResolve: remoteDnsResolve,
+      privateKey: privateKey,
+      publicKey: publicKey,
+      peerPublicKey: peerPublicKey,
+      ip: ip,
+      ipv6: ipv6,
+      reserved: reserved,
       defaultDialerProxy: defaultDialerProxy,
       licenseKey: licenseKey,
       customRules: customRules,
@@ -2587,7 +3233,14 @@ class ControlRpcService {
 
     await warpManager.updateConfig((_) => preview);
     if (enable == true && warpManager.config.privateKey.trim().isEmpty) {
-      await warpManager.registerCloudflareAccount();
+      final registered = await warpManager.registerCloudflareAccount();
+      if (!registered) {
+        throw const ControlRpcException(
+          'WARP_REGISTER_FAILED',
+          'WARP config saved, but automatic Cloudflare WARP account registration failed',
+          hint: 'Retry with "fluxora-cli warp register" or supply keys explicitly.',
+        );
+      }
     }
     return {
       'config': _serializeWarpConfig(
@@ -2678,9 +3331,11 @@ class ControlRpcService {
       if (flags.dryRun) {
         return {'dryRun': true, 'currentId': null};
       }
-      if (props.currentId != null) {
-        ref.read(scriptStateProvider.notifier).setId(props.currentId!);
-      }
+      await _withoutNeedSetupListener(() async {
+        if (props.currentId != null) {
+          ref.read(scriptStateProvider.notifier).setId(props.currentId!);
+        }
+      });
       await controller.savePreferences();
       if (clashCore.hasLiveProcess && ref.read(currentProfileProvider) != null) {
         await controller.applyProfile(silence: true);
@@ -2700,9 +3355,11 @@ class ControlRpcService {
     if (flags.dryRun) {
       return {'dryRun': true, 'currentId': script.id, 'label': script.label};
     }
-    if (props.currentId != script.id) {
-      ref.read(scriptStateProvider.notifier).setId(script.id);
-    }
+    await _withoutNeedSetupListener(() async {
+      if (props.currentId != script.id) {
+        ref.read(scriptStateProvider.notifier).setId(script.id);
+      }
+    });
     await controller.savePreferences();
     if (clashCore.hasLiveProcess && ref.read(currentProfileProvider) != null) {
       await controller.applyProfile(silence: true);
@@ -2747,7 +3404,7 @@ class ControlRpcService {
       }
       content = await file.readAsString();
     } else if (inlineContent != null && inlineContent.isNotEmpty) {
-      if (inlineContent.length > _maxScriptImportBytes) {
+      if (utf8.encode(inlineContent).length > _maxScriptImportBytes) {
         throw const ControlRpcException(
           'INVALID_VALUE',
           'Script content exceeds 2 MiB limit',
@@ -2761,23 +3418,32 @@ class ControlRpcService {
       );
     }
 
+    final contentBytes = utf8.encode(content).length;
     if (flags.dryRun) {
       return {
         'dryRun': true,
         'label': label,
-        'bytes': content.length,
+        'bytes': contentBytes,
         'use': use,
       };
     }
 
     final props = ref.read(scriptStateProvider);
     final existing = props.scripts.where((s) => s.label == label).firstOrNull;
+    if (existing != null) {
+      final oldContent = await existing.readContent();
+      if (oldContent.isNotEmpty && oldContent != content) {
+        JavaScriptRuntimeManager.invalidateCachedOptions(oldContent);
+      }
+    }
     final base = existing ?? Script.create(label: label);
     final stored = await base.writeContent(content);
-    ref.read(scriptStateProvider.notifier).setScript(stored);
-    if (use && ref.read(scriptStateProvider).currentId != stored.id) {
-      ref.read(scriptStateProvider.notifier).setId(stored.id);
-    }
+    await _withoutNeedSetupListener(() async {
+      ref.read(scriptStateProvider.notifier).setScript(stored);
+      if (use && ref.read(scriptStateProvider).currentId != stored.id) {
+        ref.read(scriptStateProvider.notifier).setId(stored.id);
+      }
+    });
     await controller.savePreferences();
     if ((use || ref.read(scriptStateProvider).currentId == stored.id) &&
         clashCore.hasLiveProcess &&
@@ -2811,7 +3477,9 @@ class ControlRpcService {
       return {'dryRun': true, 'id': script.id, 'label': script.label};
     }
     final wasCurrent = props.currentId == script.id;
-    await ref.read(scriptStateProvider.notifier).del(script.label);
+    await _withoutNeedSetupListener(() async {
+      await ref.read(scriptStateProvider.notifier).del(script.label);
+    });
     await controller.savePreferences();
     if (wasCurrent &&
         clashCore.hasLiveProcess &&
@@ -2831,12 +3499,19 @@ class ControlRpcService {
     final levelFilter = _optionalString(params, 'level')?.toLowerCase();
     final query = _optionalString(params, 'query')?.toLowerCase();
 
-    var logs = clashCore.hasLiveProcess
+    final coreLogs = clashCore.hasLiveProcess
         ? await clashCore.getLogs()
-        : List<Log>.from(globalState.appState.logs.list);
-    if (logs.isEmpty && globalState.appState.logs.list.isNotEmpty) {
-      logs = List<Log>.from(globalState.appState.logs.list);
+        : const <Log>[];
+    final appLogs = List<Log>.from(globalState.appState.logs.list);
+    final seen = <String>{};
+    var logs = <Log>[];
+    for (final entry in [...coreLogs, ...appLogs]) {
+      final key = '${entry.dateTime}|${entry.logLevel.name}|${entry.payload}';
+      if (seen.add(key)) {
+        logs.add(entry);
+      }
     }
+    logs.sort((a, b) => a.dateTime.compareTo(b.dateTime));
     if (levelFilter != null && levelFilter.isNotEmpty) {
       logs = logs
           .where((l) => l.logLevel.name.toLowerCase() == levelFilter)
@@ -2949,6 +3624,11 @@ class ControlRpcService {
     'isCurrent': isCurrent,
     if (profile.url.isNotEmpty)
       'url': redactUrl(profile.url, showSecrets: showSecrets),
+    if (profile.portalUrl.isNotEmpty)
+      'portalUrl': redactUrl(profile.portalUrl, showSecrets: showSecrets),
+    if (profile.portalLabel.isNotEmpty) 'portalLabel': profile.portalLabel,
+    if (profile.portalSource != ProfilePortalSource.unset)
+      'portalSource': profile.portalSource.name,
     'autoUpdate': profile.autoUpdate,
     'autoUpdateMinutes': profile.autoUpdateDuration.inMinutes,
     'lastUpdateDate': profile.lastUpdateDate?.toUtc().toIso8601String(),
@@ -3063,6 +3743,16 @@ class ControlRpcService {
     'hasKeys': c.privateKey.isNotEmpty,
     'privateKey': redactSecret(c.privateKey, showSecrets: showSecrets),
     'publicKey': c.publicKey,
+    'peerPublicKey': c.peerPublicKey,
+    'ip': c.ip,
+    'ipv6': c.ipv6,
+    'reserved': c.reserved,
+    'noise': {
+      'count': c.noiseCount,
+      'mode': c.noiseMode,
+      'size': c.noiseSize,
+      'delay': c.noiseDelay,
+    },
     'accountId': c.accountId,
     'accountToken': redactSecret(c.accountToken, showSecrets: showSecrets),
     'licenseKey': redactSecret(c.licenseKey, showSecrets: showSecrets),
@@ -3081,6 +3771,19 @@ class ControlRpcService {
     'googleStatus': report.googleStatus,
     'testedAt': report.testedAt.toUtc().toIso8601String(),
   };
+
+  @visibleForTesting
+  static Future<String> redactYamlText(String raw) =>
+      _ControlRpcExtended.redactYamlTextStatic(raw);
+
+  @visibleForTesting
+  static Map<String, Object?> redactProxyMap(
+    Map<String, dynamic> map, {
+    required bool showSecrets,
+  }) => _ControlRpcExtended.redactProxyMapStatic(
+    map,
+    showSecrets: showSecrets,
+  );
 
   static String _requireString(Map<String, Object?> params, String key) {
     final value = params[key]?.toString().trim() ?? '';
@@ -3131,7 +3834,12 @@ class ControlRpcService {
     final raw = params[key];
     if (raw is int) return raw;
     if (raw is num && raw == raw.toInt()) return raw.toInt();
-    if (raw is String) return int.tryParse(raw.trim());
+    if (raw is String) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) return null;
+      final parsed = int.tryParse(trimmed);
+      if (parsed != null) return parsed;
+    }
     throw ControlRpcException(
       'INVALID_PARAMS',
       'Parameter "$key" must be an integer',

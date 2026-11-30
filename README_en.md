@@ -104,6 +104,7 @@ Three design rules: **restrained** (no decorative motion or neon glow), **legibl
 - IPv6 toggle, memory usage, traffic statistics
 - Logs, request records, connection diagnostics
 - Optional IP risk intelligence (off by default)
+- Local desktop CLI `fluxora-cli` (bundled with desktop builds, with structured JSON output, live log/traffic streaming, safety gates, and shell completions — see [cli/README.md](cli/README.md))
 
 ### Interface and personalisation
 

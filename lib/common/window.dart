@@ -94,6 +94,10 @@ class Window {
     }
     await globalState.handleBackground();
   }
+
+  Future<void> setAlwaysOnTop(bool isPinned) async {
+    await windowManager.setAlwaysOnTop(isPinned);
+  }
 }
 
 final window = system.isDesktop ? Window() : null;

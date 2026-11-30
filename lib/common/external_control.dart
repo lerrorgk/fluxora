@@ -50,7 +50,6 @@ class ExternalControlException implements Exception {
 
 class ExternalControl {
   static ServerSocket? _server;
-  static TransportType? _transportType;
 
   /// Held for as long as this process owns the control channel.
   ///
@@ -82,9 +81,9 @@ class ExternalControl {
     // throwaway socket — so it can throw, and leaking the lock there would lock
     // every later instance out for the rest of this process's life.
     try {
-      _transportType = await PlatformChecker.getRecommendedTransport();
+      final transport = await PlatformChecker.getRecommendedTransport();
 
-      if (_transportType == TransportType.unixSocket) {
+      if (transport == TransportType.unixSocket) {
         try {
           await _startUnixSocket();
           return;
@@ -134,7 +133,6 @@ class ExternalControl {
   /// and hand the lock back so the next attempt can take it.
   static Future<void> _abortStart() async {
     await _discardBoundListener();
-    _transportType = null;
     await _releaseOwnership();
   }
 
@@ -195,7 +193,7 @@ class ExternalControl {
     final address = InternetAddress(socketPath, type: InternetAddressType.unix);
     _server = await ServerSocket.bind(address, 0);
     _ownsControlChannel = true;
-    _listen();
+    _listen(requireToken: false);
   }
 
   /// Per-session credential for the loopback TCP channel.
@@ -224,51 +222,61 @@ class ExternalControl {
     } catch (e) {
       // The listener is up but no client can learn the port or the token, so
       // `exit` / `restart` / second-instance wake-up are unreachable until the
-      // next start. Never report that as success, and never fall back to
-      // tokenless access — the channel stays fail-closed.
-      //
-      // Diagnosable, and deliberately free of secrets: error type, path, stage.
+      // next start. Fail closed by letting `start()` unwind the half-bound
+      // listener and release ownership instead of holding a dead channel.
       commonPrint.log(
         'ExternalControl: publishing the control port file failed '
         '[stage=publish type=${e.runtimeType} path="$portFilePath"]: $e',
       );
+      rethrow;
     }
-    _listen();
+    _listen(requireToken: true);
   }
 
   /// Publishes `<port>\n<token>\n` at [path] without ever leaving the target
   /// truncated, half-written, or briefly absent.
   ///
-  /// The write goes to a unique temp file **in the same directory** — same
-  /// volume, so the rename is a replace rather than a copy — and only then is it
-  /// moved onto [path]. The existing target is never deleted first: a valid old
-  /// file keeps working until the new one is complete.
-  ///
-  /// The temp file inherits the directory ACL exactly like the target does, so
-  /// it is never more permissive. Only this process's own temp file is ever
-  /// removed; the rename target belongs to this instance because the control
-  /// lock is already held.
+  /// Stage the write on the same volume so replacing the port file is atomic.
+  /// POSIX fallback uses a private staging directory and owner-only file mode
+  /// so another local user cannot read the token from a shared data directory.
   static Future<void> _publishTcpChannel(
     String path,
     int port,
     String token,
   ) async {
-    final temp = File('$path.${DateTime.now().microsecondsSinceEpoch}.tmp');
+    final stagingDir = Platform.isWindows
+        ? null
+        : await File(path).parent.createTemp('.control-');
+    final temp = stagingDir == null
+        ? File('$path.${DateTime.now().microsecondsSinceEpoch}.tmp')
+        : File('${stagingDir.path}/channel');
     try {
+      if (stagingDir != null) {
+        await temp.create();
+        final chmod = await Process.run('chmod', ['600', temp.path]);
+        if (chmod.exitCode != 0) {
+          throw FileSystemException(
+            'Failed to restrict control token file permissions',
+            temp.path,
+          );
+        }
+      }
       await temp.writeAsString('$port\n$token\n', flush: true);
       await temp.rename(path);
-    } catch (_) {
+    } finally {
       try {
         if (await temp.exists()) {
           await temp.delete();
         }
       } catch (_) {}
-      rethrow;
+      try {
+        await stagingDir?.delete();
+      } catch (_) {}
     }
   }
 
-  static void _listen() {
-    final requireToken = _transportType == TransportType.tcp;
+  static void _listen({required bool requireToken}) {
+    const maxLineBytes = maxRpcLineLength + 128;
     _server!.listen((socket) {
       void reply(String line) {
         try {
@@ -277,28 +285,76 @@ class ExternalControl {
         } catch (_) {}
       }
 
-      socket
-          .cast<List<int>>()
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .transform(const LineSplitter())
-          .listen(
-            (line) {
-              unawaited(
-                _handleCommand(line, reply, requireToken: requireToken)
-                    .catchError((Object e) {
-                      commonPrint.log('ExternalControl handler error: $e');
-                    }),
-              );
+      final lineBuf = <int>[];
+      var skippingOversized = false;
+
+      void dispatchLineBytes(List<int> bytes) {
+        final line = utf8.decode(bytes, allowMalformed: true);
+        unawaited(
+          _handleCommand(line, reply, requireToken: requireToken)
+              .catchError((Object e) {
+                commonPrint.log('ExternalControl handler error: $e');
+              }),
+        );
+      }
+
+      void emitOversizedError() {
+        reply(
+          jsonEncode({
+            'v': rpcProtocolVersion,
+            'ok': false,
+            'error': {
+              'code': 'PAYLOAD_TOO_LARGE',
+              'message': 'Control line exceeds maximum size',
             },
-            onError: (Object _) {},
-          );
+          }),
+        );
+      }
+
+      socket.listen(
+        (chunk) {
+          for (var i = 0; i < chunk.length; i++) {
+            final byte = chunk[i];
+            if (byte == 0x0A) {
+              if (skippingOversized) {
+                skippingOversized = false;
+                lineBuf.clear();
+                continue;
+              }
+              if (lineBuf.isNotEmpty && lineBuf.last == 0x0D) {
+                lineBuf.removeLast();
+              }
+              final bytes = List<int>.from(lineBuf);
+              lineBuf.clear();
+              dispatchLineBytes(bytes);
+              continue;
+            }
+            if (skippingOversized) continue;
+            if (lineBuf.length >= maxLineBytes) {
+              lineBuf.clear();
+              skippingOversized = true;
+              emitOversizedError();
+              continue;
+            }
+            lineBuf.add(byte);
+          }
+        },
+        onDone: () {
+          if (!skippingOversized && lineBuf.isNotEmpty) {
+            if (lineBuf.last == 0x0D) lineBuf.removeLast();
+            final bytes = List<int>.from(lineBuf);
+            lineBuf.clear();
+            dispatchLineBytes(bytes);
+          }
+        },
+        onError: (Object _) {},
+      );
     }, onError: (e) => commonPrint.log('ExternalControl server error: $e'));
   }
 
   static Future<void> stop() async {
     await _server?.close();
     _server = null;
-    _transportType = null;
     _sessionToken = null;
 
     // Delete **while the lock is still held**. Releasing first would let another

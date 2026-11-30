@@ -40,6 +40,8 @@ enum ConfigSlice {
   networkProps,
   vpnProps,
   appSetting,
+  proxiesStyle,
+  windowProps,
   overrideDns,
   overrideNtp,
   overrideSniffer,
@@ -274,6 +276,10 @@ class ControlSettingRegistry {
       }
     }
 
+    if (slices.contains(ConfigSlice.patchClashConfig)) {
+      _validateInboundPortCollisions(current.patchClashConfig);
+    }
+
     return SettingPatchResult(
       config: current,
       changes: changes,
@@ -446,10 +452,10 @@ class ControlSettingRegistry {
       return;
     }
     if (key == 'clash.tun.mtu') {
-      if (value < 576 || value > 65535) {
+      if (value < 1280 || value > 65535) {
         throw ControlRpcException(
           'INVALID_VALUE',
-          'Setting "$key" must be between 576 and 65535 (got $value)',
+          'Setting "$key" must be between 1280 and 65535 (got $value)',
         );
       }
       return;
@@ -479,6 +485,37 @@ class ControlSettingRegistry {
           'Setting "$key" must be between 500 and 60000 ms (got $value)',
         );
       }
+      return;
+    }
+    if (key == 'proxies.concurrencyLimit') {
+      if (value < 1 || value > 500) {
+        throw ControlRpcException(
+          'INVALID_VALUE',
+          'Setting "$key" must be between 1 and 500 (got $value)',
+        );
+      }
+    }
+  }
+
+  static void _validateInboundPortCollisions(ClashConfig clash) {
+    final active = <int, String>{};
+    final ports = <(String, int)>[
+      ('clash.mixedPort', clash.mixedPort),
+      ('clash.socksPort', clash.socksPort),
+      ('clash.port', clash.port),
+      ('clash.redirPort', clash.redirPort),
+      ('clash.tproxyPort', clash.tproxyPort),
+    ];
+    for (final (key, port) in ports) {
+      if (port <= 0) continue;
+      final existing = active[port];
+      if (existing != null) {
+        throw ControlRpcException(
+          'INVALID_VALUE',
+          'Inbound port conflict: "$key" and "$existing" cannot both use port $port',
+        );
+      }
+      active[port] = key;
     }
   }
 
@@ -504,6 +541,7 @@ class ControlSettingRegistry {
     }
     if ((key == 'app.testUrl' ||
             key == 'app.networkDetectionUrl' ||
+            key == 'clash.externalUiUrl' ||
             key == 'clash.geoXUrl.mmdb' ||
             key == 'clash.geoXUrl.asn' ||
             key == 'clash.geoXUrl.geosite') &&
@@ -539,6 +577,20 @@ class ControlSettingRegistry {
         }
       }
     }
+    if (key == 'app.pinnedMediaPlatforms') {
+      final allowed = MediaPlatform.values.map((e) => e.name.toLowerCase()).toSet();
+      for (final entry in values) {
+        final lower = entry.trim().toLowerCase();
+        if (lower == 'chatgpt') continue;
+        if (!allowed.contains(lower)) {
+          throw ControlRpcException(
+            'INVALID_VALUE',
+            'Unknown media platform "$entry" in app.pinnedMediaPlatforms',
+            hint: 'Allowed: ${MediaPlatform.values.map((e) => e.name).join(", ")}',
+          );
+        }
+      }
+    }
   }
 
   static String _normalizeEnum(ControlSettingDef def, String raw) {
@@ -567,6 +619,7 @@ class ControlSettingRegistry {
       description: 'Configured HTTP+SOCKS5 mixed inbound port (0 disables)',
       effect: SettingApplyEffect.updateClashConfig,
       slice: ConfigSlice.patchClashConfig,
+      touchesSystemProxy: true,
       read: (c) => c.patchClashConfig.mixedPort,
       write: (c, v) => c.copyWith.patchClashConfig(mixedPort: v as int),
     ),
@@ -716,8 +769,8 @@ class ControlSettingRegistry {
       key: 'clash.externalController',
       type: 'enum',
       enumValues: ExternalControllerStatus.values.map((e) => e.name).toList(),
-      description: 'Expose Mihomo external controller API (close or open)',
-      effect: SettingApplyEffect.updateClashConfig,
+      description: 'Expose Mihomo external controller API (close or open; auto-generates secret when opening if empty)',
+      effect: SettingApplyEffect.applyProfile,
       slice: ConfigSlice.patchClashConfig,
       unsafePredicate: (v) => v == ExternalControllerStatus.open.name,
       read: (c) => c.patchClashConfig.externalController.name,
@@ -737,6 +790,34 @@ class ControlSettingRegistry {
       write: (c, v) {
         final s = (v as String).trim();
         return c.copyWith.patchClashConfig(secret: s.isEmpty ? null : s);
+      },
+    ),
+    ControlSettingDef(
+      key: 'clash.externalUiName',
+      type: 'string',
+      description: 'External Web UI directory name served by Mihomo controller',
+      effect: SettingApplyEffect.applyProfile,
+      slice: ConfigSlice.patchClashConfig,
+      read: (c) => c.patchClashConfig.externalUiName ?? '',
+      write: (c, v) {
+        final s = (v as String).trim();
+        return c.copyWith.patchClashConfig(
+          externalUiName: s.isEmpty ? null : s,
+        );
+      },
+    ),
+    ControlSettingDef(
+      key: 'clash.externalUiUrl',
+      type: 'string',
+      description: 'Download URL for external Web UI archive',
+      effect: SettingApplyEffect.applyProfile,
+      slice: ConfigSlice.patchClashConfig,
+      read: (c) => c.patchClashConfig.externalUiUrl ?? '',
+      write: (c, v) {
+        final s = (v as String).trim();
+        return c.copyWith.patchClashConfig(
+          externalUiUrl: s.isEmpty ? null : s,
+        );
       },
     ),
     ControlSettingDef(
@@ -846,7 +927,7 @@ class ControlSettingRegistry {
       type: 'enum',
       enumValues: const ['', 'disabled', 'native', 'hijack'],
       description: 'TUN system DNS handling mode',
-      effect: SettingApplyEffect.updateClashConfig,
+      effect: SettingApplyEffect.applyProfile,
       slice: ConfigSlice.patchClashConfig,
       read: (c) => c.patchClashConfig.tun.dnsMode,
       write: (c, v) => c.copyWith.patchClashConfig.tun(dnsMode: v as String),
@@ -874,8 +955,8 @@ class ControlSettingRegistry {
     ControlSettingDef(
       key: 'clash.tun.mtu',
       type: 'int',
-      description: 'TUN interface MTU',
-      effect: SettingApplyEffect.updateClashConfig,
+      description: 'TUN interface MTU (1280..65535)',
+      effect: SettingApplyEffect.applyProfile,
       slice: ConfigSlice.patchClashConfig,
       read: (c) => c.patchClashConfig.tun.mtu,
       write: (c, v) => c.copyWith.patchClashConfig.tun(mtu: v as int),
@@ -895,7 +976,7 @@ class ControlSettingRegistry {
       key: 'clash.tun.endpointIndependentNat',
       type: 'bool',
       description: 'Enable endpoint-independent NAT for TUN',
-      effect: SettingApplyEffect.updateClashConfig,
+      effect: SettingApplyEffect.applyProfile,
       slice: ConfigSlice.patchClashConfig,
       read: (c) => c.patchClashConfig.tun.endpointIndependentNat,
       write: (c, v) => c.copyWith.patchClashConfig.tun(
@@ -1491,7 +1572,7 @@ class ControlSettingRegistry {
       key: 'vpn.controllerPortFallback',
       type: 'bool',
       description: 'Auto-select a free session controller port when 9090 is busy',
-      effect: SettingApplyEffect.saveOnly,
+      effect: SettingApplyEffect.applyProfile,
       slice: ConfigSlice.vpnProps,
       read: (c) => c.vpnProps.controllerPortFallback,
       write: (c, v) => c.copyWith.vpnProps(controllerPortFallback: v as bool),
@@ -1561,6 +1642,43 @@ class ControlSettingRegistry {
       read: (c) => c.vpnProps.storeFix,
       write: (c, v) => c.copyWith.vpnProps(storeFix: v as bool),
     ),
+    ControlSettingDef(
+      key: 'vpn.networkFix',
+      type: 'bool',
+      description: 'Windows NlaSvc network indicator probe fix (modifies HKLM registry; requires --allow-unsafe)',
+      effect: SettingApplyEffect.saveOnly,
+      slice: ConfigSlice.vpnProps,
+      unsafe: true,
+      read: (c) => c.vpnProps.networkFix,
+      write: (c, v) => c.copyWith.vpnProps(networkFix: v as bool),
+    ),
+    ControlSettingDef(
+      key: 'vpn.trayEnhancement',
+      type: 'bool',
+      description: 'Enable enhanced desktop tray interaction',
+      effect: SettingApplyEffect.saveOnly,
+      slice: ConfigSlice.vpnProps,
+      read: (c) => c.vpnProps.trayEnhancement,
+      write: (c, v) => c.copyWith.vpnProps(trayEnhancement: v as bool),
+    ),
+    ControlSettingDef(
+      key: 'vpn.enableTraySpeed',
+      type: 'bool',
+      description: 'Show live traffic speed in desktop tray/menu bar',
+      effect: SettingApplyEffect.saveOnly,
+      slice: ConfigSlice.vpnProps,
+      read: (c) => c.vpnProps.enableTraySpeed,
+      write: (c, v) => c.copyWith.vpnProps(enableTraySpeed: v as bool),
+    ),
+    ControlSettingDef(
+      key: 'vpn.alwaysShowTitleBar',
+      type: 'bool',
+      description: 'Always keep the desktop window title bar visible',
+      effect: SettingApplyEffect.saveOnly,
+      slice: ConfigSlice.vpnProps,
+      read: (c) => c.vpnProps.alwaysShowTitleBar,
+      write: (c, v) => c.copyWith.vpnProps(alwaysShowTitleBar: v as bool),
+    ),
 
     // ── App Settings ───────────────────────────────────────────────────────
     ControlSettingDef(
@@ -1605,7 +1723,7 @@ class ControlSettingRegistry {
     ControlSettingDef(
       key: 'app.openLogs',
       type: 'bool',
-      description: 'Capture live core logs',
+      description: 'Capture live core logs (session-scoped; resets to true on app restart)',
       effect: SettingApplyEffect.saveOnly,
       slice: ConfigSlice.appSetting,
       read: (c) => c.appSetting.openLogs,
@@ -1691,7 +1809,7 @@ class ControlSettingRegistry {
       key: 'app.healthCheckTimeout',
       type: 'int',
       description: 'Delay/health check timeout in milliseconds',
-      effect: SettingApplyEffect.saveOnly,
+      effect: SettingApplyEffect.applyProfile,
       slice: ConfigSlice.healthCheckTimeout,
       read: (c) => c.healthCheckTimeout,
       write: (c, v) => c.copyWith(healthCheckTimeout: v as int),
@@ -1734,6 +1852,89 @@ class ControlSettingRegistry {
       slice: ConfigSlice.appSetting,
       read: (c) => c.appSetting.onlyStatisticsProxy,
       write: (c, v) => c.copyWith.appSetting(onlyStatisticsProxy: v as bool),
+    ),
+    ControlSettingDef(
+      key: 'app.pinnedMediaPlatforms',
+      type: 'stringList',
+      description: 'Default platforms checked by media/AI unlock diagnostics',
+      effect: SettingApplyEffect.saveOnly,
+      slice: ConfigSlice.appSetting,
+      read: (c) =>
+          c.appSetting.pinnedMediaPlatforms.map((e) => e.name).toList(),
+      write: (c, v) {
+        final list = <MediaPlatform>[];
+        for (final item in (v as List<String>)) {
+          final lower = item.trim().toLowerCase();
+          final p = lower == 'chatgpt'
+              ? MediaPlatform.openai
+              : MediaPlatform.values.firstWhere(
+                  (m) => m.name.toLowerCase() == lower,
+                );
+          if (!list.contains(p)) list.add(p);
+        }
+        return c.copyWith.appSetting(pinnedMediaPlatforms: list);
+      },
+    ),
+    ControlSettingDef(
+      key: 'app.mediaUnlockRefreshOnNodeChange',
+      type: 'bool',
+      description: 'Automatically re-check pinned media unlock status when node changes',
+      effect: SettingApplyEffect.saveOnly,
+      slice: ConfigSlice.appSetting,
+      read: (c) => c.appSetting.mediaUnlockRefreshOnNodeChange,
+      write: (c, v) => c.copyWith.appSetting(
+        mediaUnlockRefreshOnNodeChange: v as bool,
+      ),
+    ),
+
+    // ── Proxies & Window Preferences ───────────────────────────────────────
+    ControlSettingDef(
+      key: 'proxies.concurrencyLimit',
+      type: 'int',
+      description: 'Max concurrent node delay tests (1..500)',
+      effect: SettingApplyEffect.saveOnly,
+      slice: ConfigSlice.proxiesStyle,
+      read: (c) => c.proxiesStyle.concurrencyLimit,
+      write: (c, v) => c.copyWith.proxiesStyle(concurrencyLimit: v as int),
+    ),
+    ControlSettingDef(
+      key: 'proxies.hideTimeoutProxies',
+      type: 'bool',
+      description: 'Hide timed-out nodes in proxy list',
+      effect: SettingApplyEffect.saveOnly,
+      slice: ConfigSlice.proxiesStyle,
+      read: (c) => c.proxiesStyle.hideTimeoutProxies,
+      write: (c, v) => c.copyWith.proxiesStyle(hideTimeoutProxies: v as bool),
+    ),
+    ControlSettingDef(
+      key: 'proxies.showHiddenItems',
+      type: 'bool',
+      description: 'Show hidden proxy groups in UI',
+      effect: SettingApplyEffect.saveOnly,
+      slice: ConfigSlice.proxiesStyle,
+      read: (c) => c.proxiesStyle.showHiddenItems,
+      write: (c, v) => c.copyWith.proxiesStyle(showHiddenItems: v as bool),
+    ),
+    ControlSettingDef(
+      key: 'proxies.sortType',
+      type: 'enum',
+      enumValues: ProxiesSortType.values.map((e) => e.name).toList(),
+      description: 'Proxy node sorting mode',
+      effect: SettingApplyEffect.saveOnly,
+      slice: ConfigSlice.proxiesStyle,
+      read: (c) => c.proxiesStyle.sortType.name,
+      write: (c, v) => c.copyWith.proxiesStyle(
+        sortType: ProxiesSortType.values.byName(v as String),
+      ),
+    ),
+    ControlSettingDef(
+      key: 'window.isPinned',
+      type: 'bool',
+      description: 'Keep desktop window always on top',
+      effect: SettingApplyEffect.saveOnly,
+      slice: ConfigSlice.windowProps,
+      read: (c) => c.windowProps.isPinned,
+      write: (c, v) => c.copyWith.windowProps(isPinned: v as bool),
     ),
   ];
 }

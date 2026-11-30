@@ -187,6 +187,15 @@ class ProfileChainManager extends ChangeNotifier {
     }
   }
 
+  Future<void> removeChain(String profileId) async {
+    if (!_chains.containsKey(profileId)) return;
+    final next = Map<String, ProfileChainConfig>.from(_chains)
+      ..remove(profileId);
+    await _saveConfig(next);
+    _chains = next;
+    notifyListeners();
+  }
+
   /// Injects pre-proxy and landing-proxy chain topology into the Clash configuration map at runtime.
   /// Called in `state.dart` within `patchRawConfig`.
   void applyToClashConfig(Map<String, dynamic> rawConfig, String profileId) {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +24,12 @@ const (
 	exitUsage        = 2
 	exitNotRunning   = 3
 	exitUnauthorized = 4
+)
+
+// Test seams (default to stdlib implementations in production).
+var (
+	osExecutableFunc = os.Executable
+	runtimeGOOS      = runtime.GOOS
 )
 
 type rpcFlags struct {
@@ -65,9 +72,29 @@ func (e *cliError) Error() string {
 }
 
 type clientOptions struct {
-	DataDir  string
-	Identity string
-	Timeout  time.Duration
+	Context         context.Context
+	DataDir         string
+	Identity        string
+	RequireIdentity bool
+	Timeout         time.Duration
+}
+
+func (opts clientOptions) context() context.Context {
+	if opts.Context == nil {
+		return context.Background()
+	}
+	return opts.Context
+}
+
+func resolveExecutableRealPath() (string, error) {
+	exePath, err := osExecutableFunc()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil && resolved != "" {
+		return resolved, nil
+	}
+	return exePath, nil
 }
 
 func normalizeIdentity(raw string) (string, error) {
@@ -108,15 +135,22 @@ func resolveDataDir(explicitDir, identity string) (string, error) {
 
 	dirName := dataDirNameForIdentity(identity)
 
-	if runtime.GOOS == "windows" {
+	if runtimeGOOS == "windows" {
 		// Mirror AppPath._resolvePortableDir(): .portable marker or userData beside the executable.
+		// Also check the parent directory to support `{app}\bin\fluxora-cli.exe` installs.
 		if identity != "hosttest" {
-			if exePath, err := os.Executable(); err == nil {
+			if exePath, err := resolveExecutableRealPath(); err == nil {
 				exeDir := filepath.Dir(exePath)
-				portableMarker := filepath.Join(exeDir, ".portable")
-				portableUserData := filepath.Join(exeDir, "userData")
-				if pathExists(portableMarker) || dirExists(portableUserData) {
-					return portableUserData, nil
+				checkDirs := []string{exeDir}
+				if parent := filepath.Dir(exeDir); parent != "" && parent != exeDir {
+					checkDirs = append(checkDirs, parent)
+				}
+				for _, dir := range checkDirs {
+					portableMarker := filepath.Join(dir, ".portable")
+					portableUserData := filepath.Join(dir, "userData")
+					if pathExists(portableMarker) || dirExists(portableUserData) {
+						return portableUserData, nil
+					}
 				}
 			}
 		}
@@ -130,7 +164,7 @@ func resolveDataDir(explicitDir, identity string) (string, error) {
 		return filepath.Join(home, "AppData", "Roaming", dirName), nil
 	}
 
-	if runtime.GOOS == "darwin" {
+	if runtimeGOOS == "darwin" {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err
@@ -140,9 +174,13 @@ func resolveDataDir(explicitDir, identity string) (string, error) {
 			filepath.Join(home, "Library", "Application Support", dirName),
 		}
 		if identity == "dev" {
-			candidates = append([]string{
+			// Xcode Debug builds use PRODUCT_BUNDLE_IDENTIFIER = io.fluxora.app.debug.
+			candidates = []string{
+				filepath.Join(home, "Library", "Application Support", "io.fluxora.app.debug"),
 				filepath.Join(home, "Library", "Application Support", "io.fluxora.app.dev"),
-			}, candidates...)
+			}
+		} else if identity == "hosttest" {
+			candidates = []string{filepath.Join(home, "Library", "Application Support", dirName)}
 		}
 		for _, c := range candidates {
 			if dirExists(c) {
@@ -166,9 +204,12 @@ func resolveDataDir(explicitDir, identity string) (string, error) {
 		filepath.Join(xdg, dirName),
 	}
 	if identity == "dev" {
-		candidates = append([]string{
+		candidates = []string{
 			filepath.Join(xdg, "io.fluxora.app.dev"),
-		}, candidates...)
+			filepath.Join(xdg, "io.fluxora.app.debug"),
+		}
+	} else if identity == "hosttest" {
+		candidates = []string{filepath.Join(xdg, dirName)}
 	}
 	for _, c := range candidates {
 		if dirExists(c) {
@@ -189,6 +230,10 @@ func dirExists(p string) bool {
 }
 
 func sendRPC(opts clientOptions, req rpcRequest) (*rpcResponse, error) {
+	ctx := opts.context()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if req.V == 0 {
 		req.V = rpcProtocolVersion
 	}
@@ -221,18 +266,25 @@ func sendRPC(opts clientOptions, req rpcRequest) (*rpcResponse, error) {
 			Message:  err.Error(),
 		}
 	}
-	rpcLine := "rpc " + string(payloadBytes)
+	identity := ""
+	if opts.RequireIdentity {
+		identity = opts.Identity
+	}
+
+	exchange := func(network, addr, token string) (*rpcResponse, error) {
+		return exchangeRPC(ctx, network, addr, token, payloadBytes, identity, timeout)
+	}
 
 	var transientErr error
 
 	// Never touch AF_UNIX on Windows (guards against afunix.sys BSOD 0xD1).
-	if runtime.GOOS != "windows" && pathExists(sockPath) {
-		resp, err := exchangeRPC("unix", sockPath, rpcLine, timeout)
+	if runtimeGOOS != "windows" && pathExists(sockPath) {
+		resp, err := exchange("unix", sockPath, "")
 		if err == nil {
 			return resp, nil
 		}
 		var ce *cliError
-		if errors.As(err, &ce) && ce.ExitCode != exitNotRunning {
+		if !errors.As(err, &ce) || ce.ExitCode != exitNotRunning {
 			return nil, err
 		}
 		transientErr = err
@@ -255,16 +307,12 @@ func sendRPC(opts clientOptions, req rpcRequest) (*rpcResponse, error) {
 				if len(lines) > 1 {
 					token = strings.TrimSpace(lines[1])
 				}
-				line := rpcLine
-				if token != "" {
-					line = token + " " + rpcLine
-				}
-				resp, err := exchangeRPC("tcp", fmt.Sprintf("127.0.0.1:%d", port), line, timeout)
+				resp, err := exchange("tcp", fmt.Sprintf("127.0.0.1:%d", port), token)
 				if err == nil {
 					return resp, nil
 				}
 				var ce *cliError
-				if errors.As(err, &ce) && ce.ExitCode != exitNotRunning {
+				if !errors.As(err, &ce) || ce.ExitCode != exitNotRunning {
 					return nil, err
 				}
 				transientErr = err
@@ -297,9 +345,15 @@ func splitLines(s string) []string {
 	return out
 }
 
-func exchangeRPC(network, addr, line string, timeout time.Duration) (*rpcResponse, error) {
-	conn, err := net.DialTimeout(network, addr, 2*time.Second)
+func exchangeRPC(ctx context.Context, network, addr, token string, payload []byte, identity string, timeout time.Duration) (*rpcResponse, error) {
+	requestCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+	conn, err := dialer.DialContext(requestCtx, network, addr)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, &cliError{
 			ExitCode: exitNotRunning,
 			Code:     "UNREACHABLE",
@@ -309,8 +363,62 @@ func exchangeRPC(network, addr, line string, timeout time.Duration) (*rpcRespons
 	}
 	defer conn.Close()
 
-	_ = conn.SetDeadline(time.Now().Add(timeout))
+	deadline, _ := requestCtx.Deadline()
+	_ = conn.SetDeadline(deadline)
+	if ctx.Done() != nil {
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = conn.Close()
+			case <-done:
+			}
+		}()
+	}
+
+	prefix := "rpc "
+	if token != "" {
+		prefix = token + " " + prefix
+	}
+	reader := bufio.NewReaderSize(conn, 64*1024)
+	if identity != "" {
+		if err := verifyRPCIdentity(ctx, conn, reader, prefix, identity); err != nil {
+			return nil, err
+		}
+	}
+	return exchangeRPCLine(ctx, conn, reader, prefix+string(payload))
+}
+
+func verifyRPCIdentity(ctx context.Context, conn net.Conn, reader *bufio.Reader, prefix, expected string) error {
+	// Verify the peer on the same connection before sending the requested command.
+	response, err := exchangeRPCLine(ctx, conn, reader, prefix+`{"v":1,"id":"identity","method":"schema"}`)
+	if err != nil {
+		return err
+	}
+	var peer struct {
+		Identity string `json:"identity"`
+	}
+	_ = json.Unmarshal(response.Data, &peer)
+	if !strings.EqualFold(peer.Identity, expected) {
+		return &cliError{
+			ExitCode: exitUnauthorized,
+			Code:     "IDENTITY_MISMATCH",
+			Message:  fmt.Sprintf("expected Fluxora identity %q, but the control channel reported %q", expected, peer.Identity),
+			Hint:     "Verify --data-dir and --identity match the intended Fluxora instance.",
+		}
+	}
+	return nil
+}
+
+func exchangeRPCLine(ctx context.Context, conn net.Conn, reader *bufio.Reader, line string) (*rpcResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if _, err := conn.Write([]byte(line + "\n")); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, &cliError{
 			ExitCode: exitNotRunning,
 			Code:     "WRITE_FAILED",
@@ -318,9 +426,11 @@ func exchangeRPC(network, addr, line string, timeout time.Duration) (*rpcRespons
 		}
 	}
 
-	reader := bufio.NewReaderSize(conn, 64*1024)
 	replyBytes, err := reader.ReadBytes('\n')
 	if err != nil && len(replyBytes) == 0 {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, &cliError{
 			ExitCode: exitRuntime,
 			Code:     "NO_RESPONSE",
@@ -371,11 +481,17 @@ func exitCodeForRPCError(code string) int {
 		"INVALID_JSON",
 		"INVALID_PARAMS",
 		"INVALID_VALUE",
+		"INVALID_OPERATION",
+		"INVALID_SCRIPT",
 		"UNKNOWN_SETTING",
 		"UNKNOWN_METHOD",
 		"UNSAFE_OPERATION_DENIED",
+		"SECRETS_REDACTED",
 		"PAYLOAD_TOO_LARGE",
-		"AMBIGUOUS_PROFILE":
+		"AMBIGUOUS_PROFILE",
+		"AMBIGUOUS_AGGREGATE",
+		"BACKUP_PASSWORD_REQUIRED",
+		"UNSUPPORTED_PLATFORM":
 		return exitUsage
 	case "UNAUTHORIZED", "UNSUPPORTED_VERSION":
 		return exitUnauthorized
@@ -386,22 +502,39 @@ func exitCodeForRPCError(code string) int {
 	}
 }
 
-func launchFluxoraApp(opts clientOptions, explicitExe string, wait bool, waitTimeout time.Duration) (map[string]interface{}, error) {
+func locateFluxoraAppExecutable(explicitExe string) string {
 	exePath := strings.TrimSpace(explicitExe)
-	if exePath == "" {
-		selfPath, err := os.Executable()
-		if err == nil {
-			exeDir := filepath.Dir(selfPath)
-			name := "Fluxora"
-			if runtime.GOOS == "windows" {
-				name = "Fluxora.exe"
-			}
-			candidate := filepath.Join(exeDir, name)
-			if pathExists(candidate) {
-				exePath = candidate
+	if exePath != "" {
+		return exePath
+	}
+	selfPath, err := resolveExecutableRealPath()
+	if err != nil {
+		return ""
+	}
+	exeDir := filepath.Dir(selfPath)
+	dirs := []string{exeDir}
+	if parent := filepath.Dir(exeDir); parent != "" && parent != exeDir {
+		dirs = append(dirs, parent)
+	}
+	var names []string
+	if runtimeGOOS == "windows" {
+		names = []string{"Fluxora.exe"}
+	} else {
+		names = []string{"Fluxora", "fluxora"}
+	}
+	for _, dir := range dirs {
+		for _, name := range names {
+			candidate := filepath.Join(dir, name)
+			if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+				return candidate
 			}
 		}
 	}
+	return ""
+}
+
+func launchFluxoraApp(opts clientOptions, explicitExe string, wait bool, waitTimeout time.Duration, dryRun bool) (map[string]interface{}, error) {
+	exePath := locateFluxoraAppExecutable(explicitExe)
 	if exePath == "" {
 		return nil, &cliError{
 			ExitCode: exitRuntime,
@@ -409,6 +542,12 @@ func launchFluxoraApp(opts clientOptions, explicitExe string, wait bool, waitTim
 			Message:  "could not locate Fluxora executable next to fluxora-cli",
 			Hint:     "Pass --exe <path-to-Fluxora> explicitly.",
 		}
+	}
+
+	if dryRun {
+		return map[string]interface{}{
+			"dryRun": true, "executable": exePath, "launched": false, "wait": wait,
+		}, nil
 	}
 
 	cmd := exec.Command(exePath)
@@ -436,25 +575,48 @@ func launchFluxoraApp(opts clientOptions, explicitExe string, wait bool, waitTim
 	if waitTimeout <= 0 {
 		waitTimeout = 20 * time.Second
 	}
-	deadline := time.Now().Add(waitTimeout)
+	ctx, cancel := context.WithTimeout(opts.context(), waitTimeout)
+	defer cancel()
 	probeOpts := opts
+	probeOpts.Context = ctx
 	probeOpts.Timeout = 3 * time.Second
-	for time.Now().Before(deadline) {
-		resp, err := sendRPC(probeOpts, rpcRequest{Method: "status"})
-		if err == nil && resp != nil && resp.OK {
-			result["ready"] = true
-			var st interface{}
-			if json.Unmarshal(resp.Data, &st) == nil {
-				result["status"] = st
-			}
-			return result, nil
-		}
-		time.Sleep(300 * time.Millisecond)
+	status, err := waitForInitializedApp(probeOpts)
+	if err == nil {
+		result["ready"] = true
+		result["status"] = status
+		return result, nil
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return nil, err
 	}
 
 	return nil, &cliError{
 		ExitCode: exitNotRunning,
 		Code:     "LAUNCH_TIMEOUT",
-		Message:  fmt.Sprintf("Fluxora (pid %d) did not open its control channel within %s", pid, waitTimeout),
+		Message:  fmt.Sprintf("Fluxora (pid %d) did not finish initializing within %s", pid, waitTimeout),
+	}
+}
+
+func waitForInitializedApp(opts clientOptions) (map[string]interface{}, error) {
+	ctx := opts.context()
+	ticker := time.NewTicker(300 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		resp, err := sendRPC(opts, rpcRequest{Method: "status"})
+		if err == nil && resp != nil && resp.OK {
+			var status map[string]interface{}
+			if json.Unmarshal(resp.Data, &status) == nil && status["initialized"] == true {
+				return status, nil
+			}
+		}
+		var rpcErr *cliError
+		if errors.As(err, &rpcErr) && rpcErr.ExitCode == exitUnauthorized {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
 	}
 }
