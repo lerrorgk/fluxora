@@ -1,6 +1,6 @@
 name: Build & Release
 
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('Build validation - {0}', github.ref_name) || format('Build {0}', github.ref_name) }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_run_id != '' && format('Publish {0} from run {1}', inputs.publish_tag, inputs.publish_run_id) || (github.event_name == 'workflow_dispatch' && format('Build validation - {0}', github.ref_name) || format('Build {0}', github.ref_name)) }}
 
 on:
   push:
@@ -26,6 +26,16 @@ on:
           - windows-amd64
           - macos
           - linux
+      publish_run_id:
+        description: 'Publish GitHub Release from an existing build run ID (skips build)'
+        required: false
+        default: ''
+        type: string
+      publish_tag:
+        description: 'Tag to publish when publish_run_id is set (e.g. v1.1.4-lg.1)'
+        required: false
+        default: ''
+        type: string
 
 env:
   APP_ENV: ${{ (github.event_name == 'push' || inputs.release_validation) && 'stable' || 'pre' }}
@@ -37,6 +47,7 @@ env:
   
 jobs:
   setup:
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_run_id == ''
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
@@ -57,12 +68,14 @@ jobs:
             {'platform': 'windows', 'os': 'windows-2022', 'arch': 'amd64'},
             {'platform': 'windows', 'os': 'windows-11-arm', 'arch': 'arm64'},
             {'platform': 'windows', 'os': 'windows-2022', 'arch': 'amd64', 'compatible': True},
-            {'platform': 'macos', 'os': 'macos-15', 'arch': 'arm64'},
-            {'platform': 'macos', 'os': 'macos-15', 'arch': 'amd64'},
-            {'platform': 'macos', 'os': 'macos-15', 'arch': 'amd64', 'compatible': True},
             {'platform': 'linux', 'os': 'ubuntu-22.04', 'arch': 'amd64'},
             {'platform': 'linux', 'os': 'ubuntu-24.04-arm', 'arch': 'arm64'},
             {'platform': 'linux', 'os': 'ubuntu-22.04', 'arch': 'amd64', 'compatible': True}
+          ]
+          macos_matrix = [
+            {'platform': 'macos', 'os': 'macos-15', 'arch': 'arm64'},
+            {'platform': 'macos', 'os': 'macos-15', 'arch': 'amd64'},
+            {'platform': 'macos', 'os': 'macos-15', 'arch': 'amd64', 'compatible': True}
           ]
           if target and target != 'all':
             if target == 'preview':
@@ -77,6 +90,8 @@ jobs:
                           if m['platform'] == 'windows'
                           and m.get('arch') == 'amd64'
                           and not m.get('compatible', False)]
+            elif target == 'macos':
+              filtered = macos_matrix
             else:
               filtered = [m for m in all_matrix if m['platform'] == target]
           else:
@@ -778,7 +793,7 @@ jobs:
       actions: read
     needs: [ build ]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push'
+    if: always() && ((github.event_name == 'push' && needs.build.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_run_id != '' && inputs.publish_tag != ''))
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -786,15 +801,31 @@ jobs:
           fetch-depth: 0
 
       - name: Download
+        if: github.event_name == 'push'
         uses: actions/download-artifact@v8
         with:
           path: ./dist/
           pattern: Fluxora-*
           merge-multiple: true
 
+      - name: Download from existing run
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_run_id != ''
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.publish_run_id }}
+          path: ./dist/
+          pattern: Fluxora-*
+          merge-multiple: true
+
+      - name: List Release Files
+        run: ls -la ./dist/
+
       - name: Generate release.md
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_tag || github.ref_name }}
         run: |
-          notes="RELEASE_NOTES_${GITHUB_REF_NAME#v}.md"
+          notes="RELEASE_NOTES_${RELEASE_TAG#v}.md"
           if [ -f "$notes" ]; then
             cp "$notes" release.md
           else
@@ -802,9 +833,11 @@ jobs:
           fi
 
       - name: Patch release.md
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_tag || github.ref_name }}
         run: |
-          if [[ "${{ github.ref_name }}" =~ ^v[0-9] ]]; then
-            version=$(echo "${{ github.ref_name }}" | sed 's/^v//')
+          if [[ "$RELEASE_TAG" =~ ^v[0-9] ]]; then
+            version=$(echo "$RELEASE_TAG" | sed 's/^v//')
           else
             version=$(grep '^version:' pubspec.yaml | cut -d' ' -f2 | cut -d'+' -f1)
           fi
@@ -815,13 +848,13 @@ jobs:
       - name: Release
         uses: softprops/action-gh-release@v3.0.0
         with:
-          name: ${{ github.ref_name }}
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_tag || github.ref_name }}
+          name: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_tag || github.ref_name }}
           # Size inventories remain CI artifacts; publish user packages only.
           files: |
             ./dist/Fluxora-*.apk
             ./dist/Fluxora-*.exe
             ./dist/Fluxora-*.zip
-            ./dist/Fluxora-*.dmg
             ./dist/Fluxora-*.deb
             ./dist/Fluxora-*.rpm
             ./dist/Fluxora-*.AppImage
