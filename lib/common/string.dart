@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 
 import 'app_localizations.dart';
+import 'localized_error.dart';
 import 'print.dart';
 
 extension StringExtension on String {
@@ -72,7 +73,10 @@ extension StringExtension on String {
   }
 
   bool get isSvg {
-    return endsWith('.svg');
+    final lower = toLowerCase();
+    return lower.startsWith('data:image/svg+xml;') ||
+        lower.startsWith('data:image/svg+xml,') ||
+        (Uri.tryParse(this)?.path.toLowerCase().endsWith('.svg') ?? false);
   }
 
   bool get isRegex {
@@ -115,6 +119,10 @@ extension ObjectExtension on Object {
             ? 'Failed to import profile. Please check your network status or try resetting the subscription link ( HTTP error code: $statusCode )'
             : appLocalizations.profileImportFailed(statusCode);
       }
+    }
+    if (!isLog) {
+      final localized = localizedOwnedError(this, appLocalizations);
+      if (localized != null) return localized;
     }
     return errorStr;
   }

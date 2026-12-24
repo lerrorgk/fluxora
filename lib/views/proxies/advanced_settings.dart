@@ -1,3 +1,5 @@
+import 'package:fluxora/clash/clash.dart';
+import 'package:fluxora/common/provider_script.dart';
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/providers/providers.dart';
 import 'package:fluxora/state.dart';
@@ -32,7 +34,7 @@ class _NodeExclusionWithInverseItem extends ConsumerWidget {
   String? _validateRegex(String? value) {
     if (value == null || value.trim().isEmpty) return null;
     try {
-      RegExp(value.trim());
+      proxyNameFilters(value.trim());
       return null;
     } catch (e) {
       final detail = e is FormatException && e.message.isNotEmpty
@@ -50,9 +52,9 @@ class _NodeExclusionWithInverseItem extends ConsumerWidget {
     final nodeExcludeFilter = ref.watch(nodeExcludeFilterProvider);
 
     return ListItem(
-      leading: const Icon(Icons.filter_alt_outlined),
-      title: Text(appLocalizations.nodeExclusion),
-      subtitle: Text(appLocalizations.nodeExclusionDesc),
+      leading: const SectionIcon(Icons.filter_alt_rounded),
+      title: Text(context.l10n.nodeExclusion),
+      subtitle: Text(context.l10n.nodeExclusionDesc),
       onTap: () async {
         await globalState.showCommonDialog(
           child: _NodeExclusionDialog(
@@ -79,6 +81,8 @@ class _NodeExclusionDialog extends ConsumerStatefulWidget {
 class _NodeExclusionDialogState extends ConsumerState<_NodeExclusionDialog> {
   late TextEditingController _controller;
   final _formKey = GlobalKey<FormState>();
+  bool _applying = false;
+  String? _error;
 
   @override
   void initState() {
@@ -92,24 +96,45 @@ class _NodeExclusionDialogState extends ConsumerState<_NodeExclusionDialog> {
     super.dispose();
   }
 
-  void _handleSubmit() {
-    if (_formKey.currentState?.validate() == false) return;
-
+  Future<void> _handleSubmit() async {
+    if (_applying || _formKey.currentState?.validate() == false) return;
+    final previous = ref.read(nodeExcludeFilterProvider);
     final filter = _controller.text.trim();
-    // 通过 provider notifier 更新，触发父 Widget 响应式重建
-    ref.read(nodeExcludeFilterProvider.notifier).value = filter;
-    globalState.appController.applyProfileDebounce();
-    Navigator.of(context, rootNavigator: true).pop();
+    setState(() {
+      _applying = true;
+      _error = null;
+    });
+    final notifier = ref.read(nodeExcludeFilterProvider.notifier);
+    notifier.value = filter;
+    try {
+      if (clashCore.hasLiveProcess) {
+        await globalState.appController.setupClashConfig(strict: true);
+      }
+      if (mounted) Navigator.of(context, rootNavigator: true).pop();
+    } catch (error) {
+      notifier.value = previous;
+      var message = error.formatError;
+      try {
+        if (clashCore.hasLiveProcess) {
+          await globalState.appController.setupClashConfig(strict: true);
+        }
+      } catch (restoreError) {
+        message = '$message\n${restoreError.formatError}';
+      }
+      if (mounted) setState(() => _error = message);
+    } finally {
+      if (mounted) setState(() => _applying = false);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     return CommonDialog(
-      title: appLocalizations.nodeExclusion,
+      title: context.l10n.nodeExclusion,
       actions: [
         TextButton(
-          onPressed: _handleSubmit,
-          child: Text(appLocalizations.submit),
+          onPressed: _applying ? null : _handleSubmit,
+          child: Text(context.l10n.submit),
         ),
       ],
       child: Form(
@@ -118,12 +143,17 @@ class _NodeExclusionDialogState extends ConsumerState<_NodeExclusionDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (_applying) const LinearProgressIndicator(),
             TextFormField(
               controller: _controller,
+              enabled: !_applying,
               decoration: InputDecoration(
                 border: const OutlineInputBorder(),
-                labelText: appLocalizations.nodeExclusion,
-                hintText: appLocalizations.nodeExclusionPlaceholder,
+                labelText: context.l10n.nodeExclusion,
+                hintText: context.l10n.nodeExclusionPlaceholder,
+                helperText: context.l10n.nodeExclusionDesc,
+                helperMaxLines: 4,
+                errorText: _error,
               ),
               validator: widget.validator,
               onFieldSubmitted: (_) => _handleSubmit(),
@@ -138,14 +168,7 @@ class _NodeExclusionDialogState extends ConsumerState<_NodeExclusionDialog> {
 class _ConcurrencyLimitItem extends ConsumerWidget {
   const _ConcurrencyLimitItem();
 
-  static const _options = [8, 16, 32, 64, 250];
-
-  String _getDisplayText(int value, BuildContext context) {
-    if (value == 250) {
-      return 'MAX';
-    }
-    return '$value';
-  }
+  static const _options = [8, 16, 32, maxConcurrentDelayTests];
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -154,14 +177,14 @@ class _ConcurrencyLimitItem extends ConsumerWidget {
     );
 
     return ListItem<int>.options(
-      leading: const Icon(Icons.speed),
-      title: Text(appLocalizations.concurrencyLimit),
-      subtitle: Text(appLocalizations.concurrencyLimitDesc),
+      leading: const SectionIcon(Icons.speed_rounded),
+      title: Text(context.l10n.concurrencyLimit),
+      subtitle: Text(context.l10n.concurrencyLimitDesc),
       delegate: OptionsDelegate(
-        title: appLocalizations.concurrencyLimit,
+        title: context.l10n.concurrencyLimit,
         options: _options,
-        value: concurrencyLimit,
-        textBuilder: (value) => _getDisplayText(value, context),
+        value: concurrencyLimit.clamp(1, maxConcurrentDelayTests),
+        textBuilder: (value) => '$value',
         onChanged: (value) {
           if (value != null) {
             ref
@@ -190,11 +213,11 @@ class _HealthCheckTimeoutItem extends ConsumerWidget {
     final timeout = ref.watch(healthCheckTimeoutProvider);
 
     return ListItem<int>.options(
-      leading: const Icon(Icons.timer_outlined),
-      title: Text(appLocalizations.healthCheckTimeout),
-      subtitle: Text(appLocalizations.healthCheckTimeoutDesc),
+      leading: const SectionIcon(Icons.timer_rounded),
+      title: Text(context.l10n.healthCheckTimeout),
+      subtitle: Text(context.l10n.healthCheckTimeoutDesc),
       delegate: OptionsDelegate(
-        title: appLocalizations.healthCheckTimeout,
+        title: context.l10n.healthCheckTimeout,
         options: _options,
         value: timeout,
         textBuilder: _getDisplayText,
@@ -221,9 +244,9 @@ class _SyncDelayAnimationItem extends ConsumerWidget {
     );
 
     return ListItem.switchItem(
-      leading: const Icon(Icons.sync_outlined),
-      title: Text(appLocalizations.syncDelayAnimation),
-      subtitle: Text(appLocalizations.delayAnimationDesc),
+      leading: const SectionIcon(Icons.sync_rounded),
+      title: Text(context.l10n.syncDelayAnimation),
+      subtitle: Text(context.l10n.delayAnimationDesc),
       delegate: SwitchDelegate(
         value: syncDelayAnimation,
         onChanged: (bool value) async {
@@ -246,50 +269,64 @@ class _DelayAnimationItem extends ConsumerWidget {
     final delayAnimation = ref.watch(
       proxiesStyleSettingProvider.select((state) => state.delayAnimation),
     );
-
-    return ListItem(
-      leading: const Icon(Icons.animation),
-      title: Text(appLocalizations.delayAnimation),
-      subtitle: Text(appLocalizations.delayAnimationDesc),
-      // Opens the live preview instead of a text-only option list: the whole
-      // point of an animation is what it looks like while a test runs.
-      onTap: () => showDelayAnimationPreview(context),
-      trailing: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 130),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SizedBox(
-              width: 22,
-              height: 22,
-              child: Center(
-                child: DelayAnimation(
-                  type: delayAnimation,
-                  size: 18,
-                  color: context.colorScheme.primary,
-                ),
+    final preview = ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 130),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: 22,
+            height: 22,
+            child: Center(
+              child: DelayAnimation(
+                type: delayAnimation,
+                size: 18,
+                color: context.colorScheme.primary,
               ),
             ),
-            const SizedBox(width: 8),
-            Flexible(
-              child: Text(
-                delayAnimationName(delayAnimation),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12,
-                  color: context.colorScheme.onSurfaceVariant,
-                ),
+          ),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              delayAnimationName(delayAnimation),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                color: context.colorScheme.onSurfaceVariant,
               ),
             ),
-            Icon(
-              Icons.chevron_right_rounded,
-              size: 18,
-              color: context.colorScheme.onSurfaceVariant,
-            ),
-          ],
-        ),
+          ),
+          Icon(
+            Icons.chevron_right_rounded,
+            size: 18,
+            color: context.colorScheme.onSurfaceVariant,
+          ),
+        ],
       ),
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact =
+            constraints.maxWidth < 360 ||
+            MediaQuery.textScalerOf(context).scale(14) > 18;
+        return ListItem(
+          leading: const SectionIcon(Icons.animation_rounded),
+          title: Text(context.l10n.delayAnimation),
+          subtitle: compact
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(context.l10n.delayAnimationDesc),
+                    const SizedBox(height: 8),
+                    preview,
+                  ],
+                )
+              : Text(context.l10n.delayAnimationDesc),
+          onTap: () => showDelayAnimationPreview(context),
+          trailing: compact ? null : preview,
+        );
+      },
     );
   }
 }

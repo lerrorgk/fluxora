@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"testing"
 	"time"
 
@@ -24,11 +26,14 @@ import (
 
 func TestStartListenerRejectsUnconfiguredAndOccupiedPort(t *testing.T) {
 	previous := currentConfig
+	previousAllowLan, previousBindAddress := listener.AllowLan(), listener.BindAddress()
 	proxies, providers, mode := tunnel.Proxies(), tunnel.Providers(), tunnel.Mode()
 	status := tunnel.Status()
 	allowed, denied, skipAuth := inbound.AllowedIPs(), inbound.DisAllowedIPs(), inbound.SkipAuthPrefixes()
 	t.Cleanup(func() {
 		handleStopListener()
+		listener.SetAllowLan(previousAllowLan)
+		listener.SetBindAddress(previousBindAddress)
 		currentConfig = previous
 		tunnel.UpdateProxies(proxies, providers)
 		tunnel.SetMode(mode)
@@ -48,12 +53,36 @@ func TestStartListenerRejectsUnconfiguredAndOccupiedPort(t *testing.T) {
 	if handleStartListener() || isRunning {
 		t.Fatal("unconfigured core reported running")
 	}
-	blocker, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	// Avoid selecting a TCP ephemeral port that the OS excludes for UDP.
+	// Mixed listeners need both protocols, and Windows runners can reject UDP
+	// binds in the dynamic TCP range even after the TCP blocker is closed.
+	const firstTestPort, testPortCount = 20000, 10000
+	startOffset := int(time.Now().UnixNano() % testPortCount)
+	var blocker net.Listener
+	port := 0
+	for offset := 0; offset < testPortCount; offset++ {
+		candidate := firstTestPort + (startOffset+offset)%testPortCount
+		address := net.JoinHostPort("127.0.0.1", strconv.Itoa(candidate))
+		tcp, listenErr := net.Listen("tcp4", address)
+		if listenErr != nil {
+			continue
+		}
+		udp, packetErr := net.ListenPacket("udp4", address)
+		if packetErr != nil {
+			_ = tcp.Close()
+			continue
+		}
+		if closeErr := udp.Close(); closeErr != nil {
+			_ = tcp.Close()
+			t.Fatal(closeErr)
+		}
+		blocker, port = tcp, candidate
+		break
+	}
+	if blocker == nil {
+		t.Fatal("could not reserve a local TCP and UDP test port")
 	}
 	defer blocker.Close()
-	port := blocker.Addr().(*net.TCPAddr).Port
 	currentConfig = &config.Config{General: &config.General{
 		Inbound: config.Inbound{
 			MixedPort: port, BindAddress: "127.0.0.1",
@@ -75,6 +104,42 @@ func TestStartListenerRejectsUnconfiguredAndOccupiedPort(t *testing.T) {
 		t.Fatal("core could not start after the port became available")
 	}
 
+	controllerAddress := "127.0.0.1:0"
+	if err := updateConfig(&UpdateParams{ExternalController: &controllerAddress}); err == nil {
+		t.Fatal("accepted a controller change without a controller configuration")
+	}
+
+	free, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	udp, err := net.ListenPacket("udp4", free.Addr().String())
+	if err != nil {
+		free.Close()
+		t.Fatal(err)
+	}
+	if err := free.Close(); err != nil {
+		udp.Close()
+		t.Fatal(err)
+	}
+	conflict := udp.LocalAddr().(*net.UDPAddr).Port
+	payload, err := json.Marshal(&UpdateParams{MixedPort: &conflict})
+	if err != nil {
+		udp.Close()
+		t.Fatal(err)
+	}
+	if message := handleUpdateConfig(payload); message == "" {
+		udp.Close()
+		t.Fatal("accepted a mixed port occupied by UDP")
+	}
+	if currentConfig.General.MixedPort != port || listener.GetPorts().MixedPort != port {
+		udp.Close()
+		t.Fatal("failed rebind displaced the active mixed listener")
+	}
+	if err := udp.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
@@ -93,35 +158,24 @@ func TestStartListenerRejectsUnconfiguredAndOccupiedPort(t *testing.T) {
 	if response.StatusCode != http.StatusNoContent {
 		t.Fatalf("HTTPS through the mixed listener returned %s", response.Status)
 	}
+	if message := handleUpdateConfig(payload); message != "" {
+		t.Fatalf("could not retry the mixed port after it became available: %s", message)
+	}
+	if currentConfig.General.MixedPort != conflict || listener.GetPorts().MixedPort != conflict {
+		t.Fatal("mixed listener did not retry the same port after the conflict cleared")
+	}
 
-	free, err := net.Listen("tcp4", "127.0.0.1:0")
+	// A failed address change can restore the old listener on the same port.
+	// The port alone is not enough to report startup success.
+	udpOnNewAddress, err := net.ListenPacket("udp6", net.JoinHostPort("::1", strconv.Itoa(conflict)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer free.Close()
-	udp, err := net.ListenPacket("udp4", free.Addr().String())
-	free.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer udp.Close()
-	conflict := udp.LocalAddr().(*net.UDPAddr).Port
-	if err := updateConfig(&UpdateParams{MixedPort: &conflict}); err == nil {
-		t.Fatal("accepted a UDP-only conflict")
-	}
-	if currentConfig.General.MixedPort != port || listener.GetPorts().MixedPort != port {
-		t.Fatal("failed rebind moved the active port")
-	}
-	handleStopListener()
-	currentConfig.General.MixedPort = conflict
-	if handleStartListener() || listener.GetPorts().MixedPort != 0 {
-		t.Fatal("UDP failure left a partially active mixed listener")
-	}
-	if err := udp.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if !handleStartListener() || listener.GetPorts().MixedPort != conflict {
-		t.Fatal("could not retry the same mixed port")
+	defer udpOnNewAddress.Close()
+	currentConfig.General.AllowLan = true
+	currentConfig.General.BindAddress = "::1"
+	if handleStartListener() || isRunning {
+		t.Fatal("core reported running after a failed mixed-listener address change")
 	}
 }
 
@@ -182,8 +236,10 @@ func TestDNSPortFollowsListenerLifecycle(t *testing.T) {
 	t.Cleanup(func() {
 		handleStopListener()
 		dns.ReCreateServer("", nil, nil)
+		dns.SetServerEnabled(true)
 		currentConfig, isRunning = previous, running
 	})
+	handleStopListener()
 	currentConfig = &config.Config{General: &config.General{}}
 	blocker, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

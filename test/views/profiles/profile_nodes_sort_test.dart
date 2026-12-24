@@ -11,6 +11,7 @@ import 'package:fluxora/providers/app.dart';
 import 'package:fluxora/providers/state.dart';
 import 'package:fluxora/state.dart';
 import 'package:fluxora/views/profiles/profile_nodes_view.dart';
+import '../../support/test_localizations.dart';
 
 /// The **profile nodes page** sort, driven through the real widget.
 ///
@@ -87,6 +88,9 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         child: MaterialApp(
+          locale: testLocale,
+          supportedLocales: testSupportedLocales,
+          localizationsDelegates: testLocalizationsDelegates,
           home: Consumer(
             builder: (context, ref, child) {
               capturedRef = ref;
@@ -140,16 +144,11 @@ void main() {
   /// Opens the overflow menu and taps the sort entry labelled [label].
   Future<void> chooseSort(WidgetTester tester, String label) async {
     await tester.tap(find.byTooltip(appLocalizations.more));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pumpAndSettle();
 
-    // The label is a `Text` inside a `_MenuItem`, so the tap offset is computed
-    // from the paragraph, which is not itself hit-testable — the menu item
-    // underneath is. `warnIfMissed: false` silences that false alarm; the
-    // assertions in each test are what prove the selection actually landed.
+    // The text itself is not hit-testable; its parent menu row receives taps.
     await tester.tap(find.text(label).last, warnIfMissed: false);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pumpAndSettle();
   }
 
   /// Node names in the order the page renders them.
@@ -216,12 +215,7 @@ void main() {
       await pumpNodes(tester, names);
       await chooseSort(tester, appLocalizations.nodeSortName);
 
-      expect(renderedNames(tester, names), [
-        '-dash',
-        '5G',
-        'apple',
-        '中',
-      ]);
+      expect(renderedNames(tester, names), ['-dash', '5G', 'apple', '中']);
     });
 
     testWidgets('two nodes sharing a pinyin key fall back to code point', (
@@ -364,16 +358,14 @@ void main() {
           .toList();
 
       // The tiers themselves, so the agreement below cannot be vacuous.
-      expect(
-        fromPage.take(2).toList(),
-        ['Node-B', 'Node-A'],
-        reason: 'measured delays still ascend',
-      );
-      expect(
-        fromPage.sublist(2),
-        ['Node-C', 'Node-D'],
-        reason: 'E5: failed (-1) must precede never-tested (absent)',
-      );
+      expect(fromPage.take(2).toList(), [
+        'Node-B',
+        'Node-A',
+      ], reason: 'measured delays still ascend');
+      expect(fromPage.sublist(2), [
+        'Node-C',
+        'Node-D',
+      ], reason: 'E5: failed (-1) must precede never-tested (absent)');
 
       expect(fromPage, fromController, reason: 'E5: one rule, two pages');
     });

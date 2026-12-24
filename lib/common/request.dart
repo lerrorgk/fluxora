@@ -3,13 +3,46 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:intl/intl.dart';
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/models/models.dart';
 import 'package:fluxora/state.dart';
+import 'package:path/path.dart' as p;
 import 'package:flutter/cupertino.dart';
+
+class _DecompressedResponseLimitExceeded extends FormatException {
+  const _DecompressedResponseLimitExceeded()
+    : super('Decompressed response exceeds 64 MiB');
+}
+
+class _ResponseBodyLimitExceeded extends FormatException {
+  const _ResponseBodyLimitExceeded()
+    : super('HTTP response body exceeds 64 MiB');
+}
+
+class _LimitedByteSink extends ByteConversionSinkBase {
+  _LimitedByteSink(this.maxBytes, this.limitExceeded);
+
+  final int maxBytes;
+  final BytesBuilder _builder = BytesBuilder(copy: false);
+
+  Uint8List takeBytes() => _builder.takeBytes();
+  final FormatException limitExceeded;
+
+  @override
+  void add(List<int> chunk) {
+    if (_builder.length + chunk.length > maxBytes) {
+      throw limitExceeded;
+    }
+    _builder.add(chunk);
+  }
+
+  @override
+  void close() {}
+}
 
 /// IP 检测失败的原因。
 ///
@@ -24,32 +57,148 @@ enum IpFailureReason {
 }
 
 class Request {
+  static const _maxDecompressedBytes = 64 * 1024 * 1024;
+  static const _maxResponseBodyBytes = 64 * 1024 * 1024;
+
   /// 最近一次 IP 检测失败的原因；成功时为 null。
   IpFailureReason? lastIpFailureReason;
   late final Dio _dio;
   late final Dio _clashDio;
+  Dio? _controllerDio;
   String? userAgent;
 
-  Request() {
-    _dio = Dio(BaseOptions(headers: {'User-Agent': browserUa}));
-    _dio.httpClientAdapter = IOHttpClientAdapter(
-      createHttpClient: () {
-        final client = HttpClient();
-        client.autoUncompress = false;
-        return client;
-      },
+  Request({Dio? dio, Dio? controllerDio}) : _controllerDio = controllerDio {
+    _dio = dio ?? Dio(BaseOptions(headers: {'User-Agent': browserUa}));
+    if (dio == null) {
+      _dio.httpClientAdapter = IOHttpClientAdapter(
+        createHttpClient: () {
+          final client = HttpClient();
+          client.autoUncompress = false;
+          return client;
+        },
+      );
+    }
+    _clashDio = _subscriptionClient();
+  }
+
+  Dio _subscriptionClient({bool skipCertVerify = false}) {
+    return Dio(
+        BaseOptions(
+          connectTimeout: const Duration(seconds: 15),
+          sendTimeout: const Duration(seconds: 30),
+          receiveTimeout: const Duration(seconds: 30),
+        ),
+      )
+      ..httpClientAdapter = IOHttpClientAdapter(
+        createHttpClient: () {
+          final client = HttpClient();
+          client.autoUncompress = false;
+          if (skipCertVerify) {
+            client.badCertificateCallback = (_, _, _) => true;
+          }
+          client.findProxy = (Uri uri) {
+            client.userAgent = globalState.ua;
+            return FluxoraHttpOverrides.handleFindProxy(uri);
+          };
+          return client;
+        },
+      );
+  }
+
+  static bool isValidUserAgent(String value) =>
+      value.codeUnits.every((unit) => unit >= 0x20 && unit <= 0x7e);
+
+  /// Read-only Mihomo DNS API. Management credentials only travel to a local
+  /// controller, directly, and redirects cannot forward them to another host.
+  Future<Response<dynamic>> queryDns({
+    required Uri controller,
+    required String secret,
+    required String name,
+    required String type,
+    String source = 'core',
+    String? server,
+    required CancelToken cancelToken,
+    required Duration timeout,
+  }) async {
+    return _dnsControllerRequest(
+      controller: controller,
+      secret: secret,
+      path: '/dns/query',
+      query: {'name': name, 'type': type, 'source': source, 'server': ?server},
+      cancelToken: cancelToken,
+      timeout: timeout,
     );
-    _clashDio = Dio();
-    _clashDio.httpClientAdapter = IOHttpClientAdapter(
-      createHttpClient: () {
-        final client = HttpClient();
-        client.autoUncompress = false;
-        client.findProxy = (Uri uri) {
-          client.userAgent = globalState.ua;
-          return FluxoraHttpOverrides.handleFindProxy(uri);
-        };
-        return client;
-      },
+  }
+
+  Future<Response<dynamic>> dnsHistory({
+    required Uri controller,
+    required String secret,
+    required CancelToken cancelToken,
+    required Duration timeout,
+    bool? enabled,
+    bool clear = false,
+  }) => _dnsControllerRequest(
+    controller: controller,
+    secret: secret,
+    path: '/dns/events',
+    method: clear
+        ? 'DELETE'
+        : enabled == null
+        ? 'GET'
+        : 'POST',
+    data: enabled == null ? null : {'enabled': enabled},
+    cancelToken: cancelToken,
+    timeout: timeout,
+  );
+
+  Future<Response<dynamic>> _dnsControllerRequest({
+    required Uri controller,
+    required String secret,
+    required String path,
+    required CancelToken cancelToken,
+    required Duration timeout,
+    String method = 'GET',
+    Map<String, dynamic>? query,
+    Map<String, dynamic>? data,
+  }) async {
+    final address = InternetAddress.tryParse(controller.host);
+    if (controller.scheme != 'http' ||
+        address == null ||
+        !address.isLoopback ||
+        controller.userInfo.isNotEmpty ||
+        controller.port < 1 ||
+        controller.port > 65535 ||
+        controller.hasQuery ||
+        controller.hasFragment ||
+        (controller.path.isNotEmpty && controller.path != '/')) {
+      throw const FormatException('Invalid local controller endpoint');
+    }
+    final client = _controllerDio ??= Dio()
+      ..httpClientAdapter = IOHttpClientAdapter(
+        createHttpClient: () {
+          final client = HttpClient();
+          client.findProxy = (_) => 'DIRECT';
+          client.connectionTimeout = timeout;
+          return client;
+        },
+      );
+    return client.request<dynamic>(
+      controller.replace(path: path).toString(),
+      queryParameters: query,
+      data: data,
+      cancelToken: cancelToken,
+      options: Options(
+        method: method,
+        followRedirects: false,
+        validateStatus: (_) => true,
+        responseType: ResponseType.json,
+        receiveTimeout: timeout,
+        sendTimeout: timeout,
+        headers: {
+          'Accept': 'application/json',
+          if (secret.isNotEmpty) 'Authorization': 'Bearer $secret',
+        },
+      ),
     );
   }
 
@@ -66,30 +215,40 @@ class Request {
           current.length >= 2 && current[0] == 0x1f && current[1] == 0x8b;
       if (wantGzip || isGzipMagic) {
         if (!isGzipMagic) {
+          if (wantGzip) throw const FormatException('Invalid gzip response');
           break;
         }
+        if (current.length < 20) {
+          throw const FormatException('Truncated gzip response');
+        }
         try {
-          current = Uint8List.fromList(gzip.decode(current));
+          current = _decodeWithLimit(gzip.decoder, current);
           wantGzip = false;
           continue;
-        } catch (_) {
-          break;
+        } on _DecompressedResponseLimitExceeded {
+          rethrow;
+        } catch (error) {
+          throw FormatException('Invalid gzip response: $error');
         }
       }
       if (wantDeflate) {
         try {
-          current = Uint8List.fromList(zlib.decode(current));
+          current = _decodeWithLimit(zlib.decoder, current);
           wantDeflate = false;
           continue;
-        } catch (_) {
+        } on _DecompressedResponseLimitExceeded {
+          rethrow;
+        } catch (zlibError) {
           try {
-            current = Uint8List.fromList(
-              ZLibDecoder(raw: true).convert(current),
-            );
+            current = _decodeWithLimit(ZLibDecoder(raw: true), current);
             wantDeflate = false;
             continue;
-          } catch (_) {
-            break;
+          } on _DecompressedResponseLimitExceeded {
+            rethrow;
+          } catch (rawError) {
+            throw FormatException(
+              'Invalid deflate response: $zlibError; $rawError',
+            );
           }
         }
       }
@@ -104,10 +263,52 @@ class Request {
     return Uint8List.fromList((data as List).cast<int>());
   }
 
+  Uint8List _decodeWithLimit(
+    Converter<List<int>, List<int>> decoder,
+    Uint8List input,
+  ) {
+    final sink = _LimitedByteSink(
+      _maxDecompressedBytes,
+      const _DecompressedResponseLimitExceeded(),
+    );
+    final inputSink = decoder.startChunkedConversion(sink);
+    inputSink.add(input);
+    inputSink.close();
+    return sink.takeBytes();
+  }
+
+  Future<Uint8List> _readResponseBody(
+    ResponseBody responseBody, {
+    void Function(int received, int total)? onProgress,
+  }) async {
+    final sink = _LimitedByteSink(
+      _maxResponseBodyBytes,
+      const _ResponseBodyLimitExceeded(),
+    );
+    final total = responseBody.contentLength;
+    var received = 0;
+    try {
+      await for (final chunk in responseBody.stream) {
+        sink.add(chunk);
+        received += chunk.length;
+        if (total > 0) onProgress?.call(received, total);
+      }
+      return sink.takeBytes();
+    } finally {
+      // Close the adapter response when a size-limit error ends the stream early.
+      // ignore: invalid_use_of_internal_member
+      responseBody.close();
+    }
+  }
+
   Future<Response> _getResponseForUrl(
     String url,
-    ResponseType responseType,
-  ) async {
+    ResponseType responseType, {
+    CancelToken? cancelToken,
+    void Function(int received, int total)? onProgress,
+    Dio? client,
+    String? userAgent,
+  }) async {
     String? userInfo;
     String requestUrl = url;
 
@@ -132,17 +333,26 @@ class Request {
     }
 
     final headers = <String, dynamic>{'Connection': 'close'};
+    if (userAgent != null && userAgent.isNotEmpty) {
+      if (!isValidUserAgent(userAgent)) {
+        throw const FormatException('Invalid User-Agent header');
+      }
+      headers['User-Agent'] = userAgent;
+    }
     if (userInfo != null && userInfo.isNotEmpty) {
       final auth = base64Encode(utf8.encode(userInfo));
       headers['Authorization'] = 'Basic $auth';
     }
 
-    final response = await _clashDio.get(
+    final response = await (client ?? _clashDio).get<ResponseBody>(
       requestUrl,
-      options: Options(responseType: ResponseType.bytes, headers: headers),
+      options: Options(responseType: ResponseType.stream, headers: headers),
+      cancelToken: cancelToken,
     );
 
-    final rawBytes = _bytesFromResponse(response);
+    final body = response.data;
+    if (body == null) throw const FormatException('Empty HTTP response body');
+    final rawBytes = await _readResponseBody(body, onProgress: onProgress);
     final decompressedBytes = _decompressIfNeeded(rawBytes, response.headers);
 
     if (responseType == ResponseType.plain) {
@@ -171,23 +381,216 @@ class Request {
     }
   }
 
-  Future<Response> getFileResponseForUrl(String url) async {
-    return _getResponseForUrl(url, ResponseType.bytes);
+  Future<Response> getFileResponseForUrl(
+    String url, {
+    CancelToken? cancelToken,
+    bool skipCertVerify = false,
+    String? userAgent,
+  }) async {
+    // Certificate exceptions belong to this download only. Never change the
+    // shared adapter, whose connection pool also serves other subscriptions.
+    final client = skipCertVerify
+        ? _subscriptionClient(skipCertVerify: true)
+        : null;
+    try {
+      return await _getResponseForUrl(
+        url,
+        ResponseType.bytes,
+        cancelToken: cancelToken,
+        client: client,
+        userAgent: userAgent,
+      );
+    } finally {
+      client?.close(force: true);
+    }
   }
 
-  Future<Response> getTextResponseForUrl(String url) async {
-    return _getResponseForUrl(url, ResponseType.plain);
+  /// Metadata is fetched only after the user selects an update. GitHub's
+  /// published asset digest lets the installer reject tampered or partial
+  /// downloads before they reach the operating system.
+  Future<Map<String, dynamic>> getReleaseAsset(
+    String tag,
+    String assetSuffix, {
+    CancelToken? cancelToken,
+  }) async {
+    final response = await _dio.get(
+      'https://api.github.com/repos/$repository/releases/tags/${Uri.encodeComponent(tag)}',
+      cancelToken: cancelToken,
+      options: Options(
+        responseType: ResponseType.json,
+        headers: const {'Accept': 'application/vnd.github+json'},
+      ),
+    );
+    final release = response.data;
+    if (release is! Map || release['assets'] is! List) {
+      throw const FormatException('GitHub release has no asset list');
+    }
+    final assets = (release['assets'] as List)
+        .whereType<Map>()
+        .cast<Map<String, dynamic>>()
+        .toList();
+    return selectGithubReleaseAsset(assets, assetSuffix, releaseTag: tag);
+  }
+
+  Future<File> downloadVerifiedReleaseAsset(
+    Map<String, dynamic> asset, {
+    CancelToken? cancelToken,
+    void Function(int received, int total)? onProgress,
+  }) async {
+    final verifiedAsset = validateGithubReleaseAsset(asset);
+    final uri = Uri.parse(verifiedAsset['browser_download_url'] as String);
+    final name = verifiedAsset['name'] as String;
+    final expectedDigest = (verifiedAsset['digest'] as String).substring(7);
+    final expectedSize = verifiedAsset['size'] as int;
+
+    final directory = Directory(
+      p.join((await appPath.tempDir.future).path, 'fluxora-updates'),
+    );
+    return downloadVerifiedFile(
+      uri: uri,
+      target: File(p.join(directory.path, name)),
+      expectedSize: expectedSize,
+      expectedDigest: expectedDigest,
+      cancelToken: cancelToken,
+      onProgress: onProgress,
+    );
+  }
+
+  /// Download into a sibling staging file; a failed transfer never replaces a
+  /// working resource. Callers supply a trusted, pinned digest and byte count.
+  Future<File> downloadVerifiedFile({
+    required Uri uri,
+    required File target,
+    required int expectedSize,
+    required String expectedDigest,
+    CancelToken? cancelToken,
+    void Function(int received, int total)? onProgress,
+    Dio? client,
+  }) async {
+    if (uri.scheme != 'https' ||
+        uri.userInfo.isNotEmpty ||
+        expectedSize <= 0 ||
+        expectedSize > 512 * 1024 * 1024 ||
+        !RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(expectedDigest)) {
+      throw const FormatException('Invalid verified download');
+    }
+    await target.parent.create(recursive: true);
+    final staging = File(
+      '${target.path}.${DateTime.now().microsecondsSinceEpoch}.part',
+    );
+    IOSink? output;
+    var received = 0;
+    try {
+      final response = await (client ?? _dio).get<ResponseBody>(
+        uri.toString(),
+        cancelToken: cancelToken,
+        options: Options(
+          responseType: ResponseType.stream,
+          receiveTimeout: const Duration(seconds: 30),
+          sendTimeout: const Duration(seconds: 30),
+        ),
+      );
+      final body = response.data;
+      if (body == null) throw const FormatException('Empty update package');
+      output = staging.openWrite();
+      await for (final chunk in body.stream) {
+        received += chunk.length;
+        if (received > expectedSize) {
+          throw const FormatException(
+            'Update package exceeds its published size',
+          );
+        }
+        output.add(chunk);
+        onProgress?.call(received, expectedSize);
+      }
+      await output.flush();
+      await output.close();
+      output = null;
+      if (cancelToken?.isCancelled == true) throw cancelToken!.cancelError!;
+      if (received != expectedSize) {
+        throw const FormatException('Update package download was incomplete');
+      }
+      final actualDigest = await sha256.bind(staging.openRead()).first;
+      if (actualDigest.toString().toLowerCase() !=
+          expectedDigest.toLowerCase()) {
+        throw const FormatException('Update package checksum did not match');
+      }
+      if (cancelToken?.isCancelled == true) throw cancelToken!.cancelError!;
+      return await staging.rename(target.path);
+    } catch (_) {
+      try {
+        await output?.close();
+        if (await staging.exists()) await staging.delete();
+      } on FileSystemException {
+        // Preserve the original download, checksum, or cancellation error.
+      }
+      rethrow;
+    }
+  }
+
+  /// Resources required to start Core cannot be fetched through that same
+  /// not-yet-running proxy. Once ready, use the user's normal proxy path.
+  Future<File> downloadOptionalResource({
+    required Uri uri,
+    required File target,
+    required int expectedSize,
+    required String expectedDigest,
+    CancelToken? cancelToken,
+    void Function(int received, int total)? onProgress,
+  }) async {
+    final client = Dio(BaseOptions(connectTimeout: const Duration(seconds: 15)))
+      ..httpClientAdapter = IOHttpClientAdapter(
+        createHttpClient: () {
+          final http = HttpClient();
+          http.findProxy = (url) {
+            final ready =
+                globalState.hasAppController &&
+                globalState.isStart &&
+                globalState.appState.isInit &&
+                !globalState.appState.loading;
+            return ready ? FluxoraHttpOverrides.handleFindProxy(url) : 'DIRECT';
+          };
+          return http;
+        },
+      );
+    try {
+      return await downloadVerifiedFile(
+        uri: uri,
+        target: target,
+        expectedSize: expectedSize,
+        expectedDigest: expectedDigest,
+        cancelToken: cancelToken,
+        onProgress: onProgress,
+        client: client,
+      );
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<Response> getTextResponseForUrl(
+    String url, {
+    CancelToken? cancelToken,
+    void Function(int received, int total)? onProgress,
+  }) async {
+    return _getResponseForUrl(
+      url,
+      ResponseType.plain,
+      cancelToken: cancelToken,
+      onProgress: onProgress,
+    );
   }
 
   Future<MemoryImage?> getImage(String url) async {
     if (url.isEmpty) return null;
-    final response = await _dio.get<Uint8List>(
+    final response = await _dio.get<ResponseBody>(
       url,
-      options: Options(responseType: ResponseType.bytes),
+      options: Options(responseType: ResponseType.stream),
     );
-    final data = response.data;
-    if (data == null) return null;
-    final bytes = _decompressIfNeeded(data, response.headers);
+    final body = response.data;
+    if (body == null) return null;
+    final rawBytes = await _readResponseBody(body);
+    final bytes = _decompressIfNeeded(rawBytes, response.headers);
     return MemoryImage(bytes);
   }
 
@@ -208,7 +611,9 @@ class Request {
       );
       final xml = response.data.toString();
       final current = globalState.packageInfo.version;
-      for (final match in RegExp(r'<entry>([\s\S]*?)</entry>').allMatches(xml)) {
+      for (final match in RegExp(
+        r'<entry>([\s\S]*?)</entry>',
+      ).allMatches(xml)) {
         final entry = match.group(1) ?? '';
         final title = RegExp(
           r'<title>([^<]*)</title>',
@@ -225,13 +630,15 @@ class Request {
         final link = RegExp(
           r'<link[^>]*href="([^"]+)"',
         ).firstMatch(entry)?.group(1);
-        final content = RegExp(
-          r'<content[^>]*>([\s\S]*?)</content>',
-        ).firstMatch(entry)?.group(1) ?? '';
+        final content =
+            RegExp(
+              r'<content[^>]*>([\s\S]*?)</content>',
+            ).firstMatch(entry)?.group(1) ??
+            '';
         return {
           'tag_name': title,
           'html_url': link ?? 'https://github.com/$repository/releases',
-          'body': _releaseNotesFromHtml(content),
+          'body': releaseNotesFromHtml(content),
         };
       }
     } catch (e) {
@@ -243,7 +650,7 @@ class Request {
   /// Turns the Atom entry's HTML into the `- ` bullet lines that
   /// `utils.parseReleaseBody` reads, so the dialog shows the real notes instead
   /// of a placeholder sentence.
-  static String _releaseNotesFromHtml(String html) {
+  static String releaseNotesFromHtml(String html) {
     // GitHub escapes the release body inside <content>, so the markup arrives
     // as entities (&lt;li&gt;). Decoding has to happen *first*: stripping tags
     // before that finds no <li> at all, every bullet is lost, and the dialog
@@ -256,28 +663,38 @@ class Request {
         .replaceAll('&gt;', '>')
         .replaceAll('&quot;', '"')
         .replaceAll('&#39;', "'")
+        .replaceAll('&#x27;', "'")
+        .replaceAll('&nbsp;', ' ')
         // Last, so an escaped entity (&amp;lt;) is not decoded twice.
         .replaceAll('&amp;', '&');
 
     final decoded = decode(decode(html));
     final text = decoded
+        .replaceAll(
+          RegExp(r'<(script|style)\b[^>]*>[\s\S]*?</\1>', caseSensitive: false),
+          '',
+        )
+        .replaceAll(RegExp(r'<h[1-6]\b[^>]*>', caseSensitive: false), '\n## ')
+        .replaceAll(RegExp(r'</h[1-6]\s*>', caseSensitive: false), '\n')
         .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
+        .replaceAll(RegExp(r'<li\b[^>]*>', caseSensitive: false), '\n- ')
         .replaceAll(RegExp(r'</li>', caseSensitive: false), '\n')
-        .replaceAll(RegExp(r'<li[^>]*>', caseSensitive: false), '- ')
+        .replaceAll(RegExp(r'</p>|</div>', caseSensitive: false), '\n')
         .replaceAll(RegExp(r'<[^>]+>'), '');
     final lines = text
         .split('\n')
-        .map((line) => line.trim())
+        .map((line) => line.replaceAll(RegExp(r'[ \t]+'), ' ').trim())
         .where((line) => line.isNotEmpty)
         .toList();
 
-    // Release bodies are mostly boilerplate: community links, download tables,
-    // feedback and the licence credits. Only the changelog belongs in an update
-    // prompt, so stop at the first section that is clearly not one.
+    // Keep every release and install note. Only omit the repository's separate
+    // community, download, feedback, and credit sections.
     const stopMarkers = [
       'telegram',
       'download',
       '下载',
+      '下载链接',
+      'community',
       'feedback',
       '反馈',
       '致谢',
@@ -286,13 +703,13 @@ class Request {
       '开源协议',
       'license',
       'licence',
-      'notice',
-      'lineage',
     ];
     final notes = <String>[];
     for (final line in lines) {
-      final lower = line.toLowerCase();
-      if (stopMarkers.any(lower.contains)) break;
+      final heading = line.startsWith('## ')
+          ? line.substring(3).toLowerCase()
+          : '';
+      if (heading.isNotEmpty && stopMarkers.any(heading.contains)) break;
       notes.add(line);
     }
     return notes.join('\n');
@@ -301,9 +718,7 @@ class Request {
   // Returns the current *built-in* primary IP source for the given locale.
   // Kept as the fallback when the user has not overridden the URL.
   String _builtinPrimaryIpSource() {
-    final locale = Intl.getCurrentLocale().toLowerCase();
-    final isZh = locale.startsWith('zh');
-    return isZh ? 'http://ip-api.com/json/?lang=zh-CN' : 'http://ip-api.com/json';
+    return defaultNetworkDetectionUrl;
   }
 
   // Reads the user-configured network detection URL (primary source).
@@ -342,6 +757,9 @@ class Request {
     CancelToken? cancelToken,
     Duration? timeout, {
     void Function(IpInfo info)? onUpdate,
+    void Function(IpInfo info)? onObservation,
+    bool preferIpv6 = false,
+    bool direct = false,
   }) async {
     final effectiveTimeout = timeout ?? const Duration(seconds: 5);
 
@@ -355,6 +773,7 @@ class Request {
       createHttpClient: () {
         final client = HttpClient();
         client.autoUncompress = false;
+        if (direct) client.findProxy = (_) => 'DIRECT';
         return client;
       },
     );
@@ -362,11 +781,27 @@ class Request {
     final Completer<Result<IpInfo?>> firstCompleter = Completer();
     IpInfo? primaryInfo;
     IpInfo? fallbackInfo;
+    IpInfo? publishedInfo;
     int completedCount = 0;
     Timer? cleanupTimer;
     var sawTimeout = false;
     var sawConnectionError = false;
     lastIpFailureReason = null;
+
+    IpInfo? preferredInfo() {
+      final primary = primaryInfo;
+      final fallback = fallbackInfo;
+      if (preferIpv6 &&
+          fallback != null &&
+          InternetAddress.tryParse(fallback.ip)?.type ==
+              InternetAddressType.IPv6 &&
+          (primary == null ||
+              InternetAddress.tryParse(primary.ip)?.type !=
+                  InternetAddressType.IPv6)) {
+        return fallback;
+      }
+      return primary?.withCountryCodeFrom(fallback) ?? fallback;
+    }
 
     void cleanup() {
       cleanupTimer?.cancel();
@@ -381,7 +816,7 @@ class Request {
       completedCount++;
       if (completedCount == sources.length) {
         if (!firstCompleter.isCompleted) {
-          final res = primaryInfo ?? fallbackInfo;
+          final res = preferredInfo();
           if (res != null) {
             onUpdate?.call(res);
           } else {
@@ -411,6 +846,9 @@ class Request {
             options: Options(responseType: ResponseType.bytes),
           )
           .then((res) {
+            final probeDurationMs = DateTime.now()
+                .difference(startedAt)
+                .inMilliseconds;
             if (res.statusCode == HttpStatus.ok && res.data != null) {
               try {
                 final text = utf8
@@ -434,27 +872,26 @@ class Request {
                   ipInfo = IpInfo.fromCloudflareTrace(text);
                 }
 
-                if (ipInfo != null) {
+                if (ipInfo != null &&
+                    InternetAddress.tryParse(ipInfo.ip) != null) {
+                  ipInfo = ipInfo.copyWith(
+                    probeDurationMs: probeDurationMs,
+                    observedAt: DateTime.now(),
+                    source: Uri.parse(url).host,
+                  );
+                  onObservation?.call(ipInfo);
                   if (isPrimary) {
-                    final info = ipInfo.withCountryCodeFrom(fallbackInfo);
-                    primaryInfo = info;
-                    onUpdate?.call(info);
-                    if (!firstCompleter.isCompleted) {
-                      firstCompleter.complete(Result.success(info));
-                    }
+                    primaryInfo = ipInfo;
                   } else {
                     fallbackInfo = ipInfo;
-                    final primary = primaryInfo;
-                    if (primary != null) {
-                      final info = primary.withCountryCodeFrom(ipInfo);
-                      if (!identical(info, primary)) {
-                        primaryInfo = info;
-                        onUpdate?.call(info);
-                      }
-                    } else if (!firstCompleter.isCompleted) {
-                      onUpdate?.call(ipInfo);
-                      firstCompleter.complete(Result.success(ipInfo));
-                    }
+                  }
+                  final info = preferredInfo()!;
+                  if (!identical(info, publishedInfo)) {
+                    publishedInfo = info;
+                    onUpdate?.call(info);
+                  }
+                  if (!firstCompleter.isCompleted) {
+                    firstCompleter.complete(Result.success(info));
                   }
                 }
               } catch (_) {}
@@ -464,7 +901,7 @@ class Request {
           .catchError((e) {
             final elapsed = DateTime.now().difference(startedAt).inMilliseconds;
             commonPrint.log(
-              '[ip] $url -> ${e.runtimeType}: $e (${elapsed}ms)',
+              '[ip] lookup failed: ${e.runtimeType} (${elapsed}ms)',
             );
             if (e is DioException) {
               switch (e.type) {
@@ -489,10 +926,12 @@ class Request {
     return await firstCompleter.future.timeout(
       effectiveTimeout,
       onTimeout: () {
-        final res = primaryInfo ?? fallbackInfo;
+        final res = preferredInfo();
         if (res == null) {
           lastIpFailureReason = IpFailureReason.timeout;
-          commonPrint.log('[ip] overall timeout after ${effectiveTimeout.inSeconds}s');
+          commonPrint.log(
+            '[ip] overall timeout after ${effectiveTimeout.inSeconds}s',
+          );
         }
         return Result.success(res);
       },
@@ -525,14 +964,25 @@ class Request {
     CancelToken? cancelToken,
     Duration? timeout,
     void Function(IpInfo info)? onUpdate,
+    void Function(IpInfo info)? onObservation,
     int retries = 2,
+    bool direct = false,
   }) async {
+    final sources = _getPrimaryIpSources();
+    final primary = sources.first;
+    final preferIpv6 =
+        globalState.config.patchClashConfig.ipv6 &&
+        (primary == defaultNetworkDetectionUrl ||
+            primary == _builtinPrimaryIpSource());
     return _withRetries(
       () => _checkIpFromSources(
-        _getPrimaryIpSources(),
+        sources,
         cancelToken,
         timeout,
         onUpdate: onUpdate,
+        onObservation: onObservation,
+        preferIpv6: preferIpv6,
+        direct: direct,
       ),
       retries: retries,
       cancelToken: cancelToken,
@@ -543,12 +993,16 @@ class Request {
     CancelToken? cancelToken,
     Duration? timeout,
     void Function(IpInfo info)? onUpdate,
+    void Function(IpInfo info)? onObservation,
+    bool direct = false,
   }) async {
     return _checkIpFromSources(
       _domesticIpSources,
       cancelToken,
       timeout,
       onUpdate: onUpdate,
+      onObservation: onObservation,
+      direct: direct,
     );
   }
 
@@ -702,6 +1156,157 @@ class Request {
       return Result.error(e.toString());
     }
   }
+}
+
+/// Validates official GitHub release asset metadata before any download or
+/// platform installer sees it.
+Map<String, dynamic> validateGithubReleaseAsset(
+  Map<String, dynamic> asset, {
+  String? assetSuffix,
+  String? releaseTag,
+}) {
+  final uri = Uri.tryParse(asset['browser_download_url'] as String? ?? '');
+  final name = asset['name'] as String? ?? '';
+  final digest = asset['digest'] as String? ?? '';
+  final size = asset['size'];
+  final path = uri?.pathSegments ?? const <String>[];
+  final repoParts = repository.split('/');
+  final isFluxoraRelease =
+      path.length == 6 &&
+      repoParts.length == 2 &&
+      path[0] == repoParts[0] &&
+      path[1] == repoParts[1] &&
+      path[2] == 'releases' &&
+      path[3] == 'download' &&
+      path[5] == name &&
+      (releaseTag == null || path[4] == releaseTag);
+  if (uri == null ||
+      uri.scheme != 'https' ||
+      uri.host != 'github.com' ||
+      uri.userInfo.isNotEmpty ||
+      (uri.hasPort && uri.port != 443) ||
+      !isFluxoraRelease ||
+      !RegExp(r'^[A-Za-z0-9._+-]+$').hasMatch(name) ||
+      (assetSuffix != null && !name.endsWith(assetSuffix)) ||
+      !RegExp(r'^sha256:[0-9a-fA-F]{64}$').hasMatch(digest) ||
+      size is! int ||
+      size <= 0 ||
+      size > 512 * 1024 * 1024) {
+    throw const FormatException('GitHub release asset metadata is invalid');
+  }
+  return asset;
+}
+
+@visibleForTesting
+bool matchesGithubReleaseAssetSuffix(String name, String suffix) {
+  return _releaseAssetSuffixes(suffix).any(name.endsWith);
+}
+
+Iterable<String> _releaseAssetSuffixes(String suffix) sync* {
+  String? alias(String value) => switch (value) {
+    'x86_64.AppImage' => 'linux-amd64.AppImage',
+    'linux-amd64.AppImage' => 'x86_64.AppImage',
+    'x86_64-compatible.AppImage' => 'linux-amd64-compatible.AppImage',
+    'linux-amd64-compatible.AppImage' => 'x86_64-compatible.AppImage',
+    _ => null,
+  };
+  yield suffix;
+  if (alias(suffix) case final oldName?) yield oldName;
+  if (_compatibleReleaseAssetSuffix(suffix) case final compatible?) {
+    yield compatible;
+    if (alias(compatible) case final oldCompatible?) yield oldCompatible;
+  }
+}
+
+/// Preserve package/CPU selection across the AppImage naming migration.
+Map<String, dynamic> selectGithubReleaseAsset(
+  List<Map<String, dynamic>> assets,
+  String suffix, {
+  required String releaseTag,
+}) {
+  for (final candidate in _releaseAssetSuffixes(suffix)) {
+    final selected = assets
+        .where((asset) => (asset['name'] as String? ?? '').endsWith(candidate))
+        .firstOrNull;
+    if (selected != null) {
+      return validateGithubReleaseAsset(
+        selected,
+        assetSuffix: candidate,
+        releaseTag: releaseTag,
+      );
+    }
+  }
+  throw FormatException('This release has no $suffix package');
+}
+
+String? _compatibleReleaseAssetSuffix(String suffix) {
+  if ((!suffix.startsWith('macos-') &&
+          !suffix.startsWith('linux-') &&
+          suffix != 'x86_64.AppImage') ||
+      suffix.contains('-compatible.')) {
+    return null;
+  }
+  final extension = suffix.lastIndexOf('.');
+  if (extension <= 0) return null;
+  return '${suffix.substring(0, extension)}-compatible${suffix.substring(extension)}';
+}
+
+/// Selects the Linux package built for the running distribution and CPU.
+/// Unknown x86_64 distributions use the portable AppImage release.
+String? resolveLinuxUpdateAssetSuffix(String osRelease, String architecture) {
+  if (architecture != 'amd64' && architecture != 'arm64') return null;
+
+  final fields = <String, String>{};
+  for (final line in osRelease.split('\n')) {
+    final separator = line.indexOf('=');
+    if (separator <= 0) continue;
+    var value = line.substring(separator + 1).trim();
+    if (value.length >= 2 &&
+        ((value.startsWith('"') && value.endsWith('"')) ||
+            (value.startsWith("'") && value.endsWith("'")))) {
+      value = value.substring(1, value.length - 1);
+    }
+    fields[line.substring(0, separator)] = value;
+  }
+  final distroIds = {
+    ...?fields['ID']?.split(RegExp(r'\s+')),
+    ...?fields['ID_LIKE']?.split(RegExp(r'\s+')),
+  }.map((id) => id.toLowerCase());
+
+  const debianBased = {
+    'debian',
+    'ubuntu',
+    'linuxmint',
+    'pop',
+    'elementary',
+    'zorin',
+    'kali',
+    'raspbian',
+    'deepin',
+  };
+  const rpmBased = {
+    'fedora',
+    'rhel',
+    'centos',
+    'rocky',
+    'almalinux',
+    'opensuse',
+    'suse',
+    'sles',
+    'ol',
+    'amzn',
+    'mariner',
+  };
+
+  if (distroIds.any(debianBased.contains)) return 'linux-$architecture.deb';
+  if (architecture == 'amd64' &&
+      distroIds.any(
+        (id) => rpmBased.contains(id) || id.startsWith('opensuse'),
+      )) {
+    return 'linux-amd64.rpm';
+  }
+  if (architecture == 'amd64') return 'x86_64.AppImage';
+  return null;
 }
 
 final request = Request();

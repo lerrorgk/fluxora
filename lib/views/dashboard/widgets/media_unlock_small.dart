@@ -25,12 +25,16 @@ class _MediaUnlockSmallState extends ConsumerState<MediaUnlockSmall> {
     bool isItemTesting = false,
     required bool colorfulIcons,
   }) {
-    final isTesting = isItemTesting ||
+    final isTesting =
+        isItemTesting ||
         (isLoading &&
             (result == null || result.status == MediaUnlockStatus.testing));
     final status = isTesting
         ? MediaUnlockStatus.testing
-        : (result?.status ?? (isLoading ? MediaUnlockStatus.testing : MediaUnlockStatus.unknown));
+        : (result?.status ??
+              (isLoading
+                  ? MediaUnlockStatus.testing
+                  : MediaUnlockStatus.unknown));
     final color = status.statusColor(context.colorScheme);
 
     final Widget icon;
@@ -136,8 +140,9 @@ class _MediaUnlockSmallState extends ConsumerState<MediaUnlockSmall> {
       child: ValueListenableBuilder<MediaUnlockState>(
         valueListenable: mediaUnlockState.state,
         builder: (context, state, _) {
-          final isWidgetLoading =
-              displayedPlatforms.any(state.testingPlatforms.contains);
+          final isWidgetLoading = displayedPlatforms.any(
+            state.testingPlatforms.contains,
+          );
           return CommonCard(
             onPressed: () {
               showExtend(
@@ -151,15 +156,11 @@ class _MediaUnlockSmallState extends ConsumerState<MediaUnlockSmall> {
                   padding: EdgeInsets.fromLTRB(16.ap, 10.ap, 8.ap, 6.ap),
                   child: Row(
                     children: [
-                      Icon(
-                        Icons.link_rounded,
-                        size: 18.ap,
-                        color: context.colorScheme.onSurfaceVariant,
-                      ),
+                      const SectionIcon(Icons.link_rounded, size: 24),
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          appLocalizations.mediaUnlock,
+                          context.l10n.mediaUnlock,
                           style: context.textTheme.titleSmall?.copyWith(
                             color: context.colorScheme.onSurfaceVariant,
                           ),
@@ -175,9 +176,9 @@ class _MediaUnlockSmallState extends ConsumerState<MediaUnlockSmall> {
                           onPressed: isWidgetLoading
                               ? null
                               : () => mediaUnlockState.checkPlatforms(
-                                    displayedPlatforms,
-                                    force: true,
-                                  ),
+                                  displayedPlatforms,
+                                  force: true,
+                                ),
                           icon: isWidgetLoading
                               ? SizedBox(
                                   width: 13.ap,
@@ -220,8 +221,7 @@ class _MediaUnlockSmallState extends ConsumerState<MediaUnlockSmall> {
                             state.results[p],
                             state.isLoading,
                             context,
-                            isItemTesting:
-                                state.testingPlatforms.contains(p),
+                            isItemTesting: state.testingPlatforms.contains(p),
                             colorfulIcons: colorfulIcons,
                           ),
                       ],

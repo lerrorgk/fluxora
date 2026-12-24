@@ -12,6 +12,7 @@ import 'package:emoji_regex/emoji_regex.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:fluxora/views/proxies/node_details_dialog.dart';
+import 'notification_switch_card.dart';
 
 final proxyIconProvider = Provider.family<String, String>((ref, proxyName) {
   if (proxyName.isEmpty) return '';
@@ -60,14 +61,13 @@ class ProxyCard extends StatelessWidget {
 
   Measure get measure => globalState.measure;
 
-  // B4: delegates to the single shared rule so the card's bolt button cannot
-  // offer a delay test for `DIRECT`, a proxy group or a shadow node.
-  bool get _isNonTestableProxy =>
-      !ChainProxyConfig.isSelectableProxy(name: proxy.name, type: proxy.type);
+  // The same shared rule used by manual and batch probes permits measurable
+  // strategy groups while excluding built-in direct/reject and shadow nodes.
+  bool get _isNonTestableProxy => !isDelayTestableProxy(proxy);
 
   void _handleTestCurrentDelay() {
     if (_isNonTestableProxy) return;
-    proxyDelayTest(proxy, testUrl: testUrl);
+    proxyDelayTest(proxy, testUrl: testUrl, groupName: groupName);
   }
 
   /// The latency slot handed to [FluxoraProxyTile].
@@ -95,16 +95,42 @@ class ProxyCard extends StatelessWidget {
             }
 
             if (delay == 0) {
-              return SizedBox(
-                height: measure.labelSmallHeight,
-                width: measure.labelSmallHeight,
-                child: delayAnimation == DelayAnimationType.none
-                    ? const CircularProgressIndicator(strokeWidth: 2)
-                    : _buildDelayAnimation(
-                        delayAnimation,
-                        measure.labelSmallHeight,
-                        context.colorScheme.primary,
+              return Tooltip(
+                message: appLocalizations.checking,
+                child: Semantics(
+                  button: true,
+                  label: appLocalizations.checking,
+                  hint: appLocalizations.startTest,
+                  liveRegion: true,
+                  onTap: _handleTestCurrentDelay,
+                  child: InkResponse(
+                    key: ValueKey(
+                      'proxy-delay-testing-$groupName-${proxy.name}',
+                    ),
+                    radius: 20,
+                    onTap: _handleTestCurrentDelay,
+                    child: SizedBox.square(
+                      dimension: measure.labelSmallHeight + 8,
+                      child: Center(
+                        child: SizedBox.square(
+                          dimension: measure.labelSmallHeight,
+                          child: FluxoraMotion.ofContext(context).reduceMotion
+                              ? const Icon(
+                                  Icons.hourglass_top_rounded,
+                                  size: 18,
+                                )
+                              : delayAnimation == DelayAnimationType.none
+                              ? const CircularProgressIndicator(strokeWidth: 2)
+                              : _buildDelayAnimation(
+                                  delayAnimation,
+                                  measure.labelSmallHeight,
+                                  context.colorScheme.primary,
+                                ),
+                        ),
                       ),
+                    ),
+                  ),
+                ),
               );
             }
 
@@ -122,12 +148,17 @@ class ProxyCard extends StatelessWidget {
               );
             }
 
-            return FluxoraLatencyBadge(
-              delay: delay,
-              dense: true,
-              tintBackground: false,
-              timeoutLabel: appLocalizations.timeoutLabel,
-              onTap: _handleTestCurrentDelay,
+            return Tooltip(
+              message: delay < 0
+                  ? appLocalizations.retry
+                  : appLocalizations.startTest,
+              child: FluxoraLatencyBadge(
+                delay: delay,
+                dense: true,
+                tintBackground: false,
+                timeoutLabel: appLocalizations.timeoutLabel,
+                onTap: _handleTestCurrentDelay,
+              ),
             );
           },
         ),
@@ -311,6 +342,17 @@ class ProxyCard extends StatelessWidget {
       builder: (_, ref, child) {
         final isSelected = _isSelectedProxy(ref);
         final isLocked = groupType.isComputedSelected && _isPinnedProxy(ref);
+        final coreConfirmed =
+            isSelected &&
+            ref.watch(runTimeProvider.select((value) => value != null)) &&
+            !ref.watch(isRestartingCoreProvider) &&
+            !ref.watch(isSmartStoppedProvider) &&
+            ref.watch(connectionTargetProvider) == null &&
+            ref.watch(
+              groupsProvider.select(
+                (groups) => groups.getGroup(groupName)?.realNow == proxy.name,
+              ),
+            );
         final latencyTier = ref.watch(
           getDelayProvider(
             proxyName: proxy.name,
@@ -319,7 +361,7 @@ class ProxyCard extends StatelessWidget {
         );
         final subGroupIcon = _subGroupIcon(ref);
 
-        // Keep the existing list extent and callbacks; only the presentation changes.
+        // Selection continues through the existing controller and its readback.
         return FluxoraProxyTile(
           name: proxy.name,
           protocol: proxy.type,
@@ -336,16 +378,21 @@ class ProxyCard extends StatelessWidget {
           // `min` cards only ever showed one line; the wider types showed two.
           nameMaxLines: type == ProxyCardType.min ? 1 : 2,
           onTap: () => _changeProxy(ref),
-          // 长按看配置：节点名、服务器、加密方式这些平时看不到的信息。
-          onLongPress: () => showNodeDetailsDialog(
-            context,
-            proxyName: proxy.name,
-            profileId: globalState.config.currentProfileId,
-            protocol: proxy.type,
-            delay: ref.read(
-              getDelayProvider(proxyName: proxy.name, testUrl: testUrl),
-            ),
-          ),
+          onLongPress: () {
+            if (ref.read(groupsProvider).getGroup(proxy.name) != null) {
+              showNotificationSwitchCard(context, initialGroupName: proxy.name);
+              return;
+            }
+            showNodeDetailsDialog(
+              context,
+              proxyName: proxy.name,
+              profileId: globalState.config.currentProfileId,
+              protocol: proxy.type,
+              delay: ref.read(
+                getDelayProvider(proxyName: proxy.name, testUrl: testUrl),
+              ),
+            );
+          },
           padding: const EdgeInsets.symmetric(
             horizontal: FluxoraSpacing.sm,
             vertical: 6,
@@ -358,9 +405,8 @@ class ProxyCard extends StatelessWidget {
                 ),
           nameTrailing: isLocked
               ? Tooltip(
-                  message: Localizations.localeOf(context).languageCode == 'zh'
-                      ? '已锁定 · 再次点击恢复自动'
-                      : 'Locked · tap again to resume automatic selection',
+                  message:
+                      context.l10n.uiLockedTapAgainToResumeAutomaticSelection,
                   child: Icon(
                     Icons.lock_rounded,
                     size: 14,
@@ -369,12 +415,23 @@ class ProxyCard extends StatelessWidget {
                 )
               : groupType.isComputedSelected && isSelected
               ? Tooltip(
-                  message: Localizations.localeOf(context).languageCode == 'zh'
-                      ? '自动选中'
-                      : 'Automatically selected',
+                  message: context.l10n.uiAutomaticallySelected,
                   child: Icon(
                     Icons.autorenew_rounded,
                     size: 14,
+                    color: context.colorScheme.primary,
+                  ),
+                )
+              : isSelected
+              ? Tooltip(
+                  message: coreConfirmed
+                      ? (context.l10n.uiSelectedConfirmedByCore)
+                      : (context.l10n.uiSelectedNotConfirmedByARunningCore),
+                  child: Icon(
+                    coreConfirmed
+                        ? Icons.check_circle_rounded
+                        : Icons.check_circle_outline_rounded,
+                    size: 15,
                     color: context.colorScheme.primary,
                   ),
                 )
@@ -410,8 +467,8 @@ class _ProxyDesc extends ConsumerWidget {
             ? landing.dialerProxy!
             : (chainConfig.defaultDialerProxy.isNotEmpty
                   ? chainConfig.defaultDialerProxy
-                  : appLocalizations.cardFollowMain);
-        return _ProxyMetaTag(appLocalizations.cardHopValue(hop));
+                  : context.l10n.cardFollowMain);
+        return _ProxyMetaTag(context.l10n.cardHopValue(hop));
       }
     }
 
@@ -455,12 +512,12 @@ class GroupSelectionControl extends ConsumerWidget {
     if (!group.type.isComputedSelected) return const SizedBox.shrink();
     final locked =
         ref.watch(selectedMapProvider)[group.name]?.isNotEmpty == true;
-    final chinese = Localizations.localeOf(context).languageCode == 'zh';
+
     return IconButton(
       key: ValueKey('group-auto-${group.name}'),
       tooltip: locked
-          ? (chinese ? '已锁定 · 恢复自动选择' : 'Locked · resume automatic selection')
-          : (chinese ? '自动选择 · 锁定当前节点' : 'Automatic · lock current node'),
+          ? (context.l10n.uiLockedResumeAutomaticSelection)
+          : (context.l10n.uiAutomaticLockCurrentNode),
       color: locked
           ? context.colorScheme.primary
           : context.colorScheme.onSurfaceVariant,

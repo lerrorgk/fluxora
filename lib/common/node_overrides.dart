@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:fluxora/common/common.dart';
+import 'package:fluxora/models/models.dart';
 
 /// 本地节点覆盖层。
 ///
@@ -83,6 +84,88 @@ class NodeOverrideStore {
     } catch (e) {
       commonPrint.log('NodeOverrideStore: save failed: $e');
     }
+  }
+
+  Future<Map<String, dynamic>> exportBackup({Set<String>? profileIds}) async {
+    await ensureLoaded();
+    return jsonDecode(
+          jsonEncode({
+            'nodes': {
+              for (final e in _data.entries)
+                if (profileIds == null || profileIds.contains(e.key))
+                  e.key: e.value,
+            },
+            'renames': {
+              for (final e in _renames.entries)
+                if (profileIds == null || profileIds.contains(e.key))
+                  e.key: e.value,
+            },
+          }),
+        )
+        as Map<String, dynamic>;
+  }
+
+  static Map<String, dynamic> validateBackup(Object? raw) {
+    if (raw is! Map) throw const FormatException('Invalid node overrides');
+    final result = <String, dynamic>{};
+    for (final section in ['nodes', 'renames']) {
+      final profiles = raw[section] ?? const {};
+      if (profiles is! Map) {
+        throw const FormatException('Invalid node overrides');
+      }
+      final values = <String, dynamic>{};
+      for (final entry in profiles.entries) {
+        if (entry.key is! String || entry.value is! Map) {
+          throw const FormatException('Invalid node overrides');
+        }
+        final nodes = <String, dynamic>{};
+        for (final node in (entry.value as Map).entries) {
+          if (node.key is! String ||
+              (section == 'renames'
+                  ? node.value is! String
+                  : node.value is! Map)) {
+            throw const FormatException('Invalid node overrides');
+          }
+          nodes[node.key as String] = section == 'nodes'
+              ? Map<String, dynamic>.from(node.value as Map)
+              : node.value;
+        }
+        values[entry.key as String] = nodes;
+      }
+      result[section] = values;
+    }
+    return result;
+  }
+
+  /// Persist first, then publish the in-memory layer. Restore failures are not
+  /// swallowed: the backup transaction must be able to roll them back.
+  Future<void> restoreBackup(Object? raw, {required bool merge}) async {
+    final incoming = validateBackup(raw);
+    final current = merge ? await exportBackup() : <String, dynamic>{};
+    final next = {
+      for (final section in ['nodes', 'renames'])
+        section: {
+          ...?current[section] as Map<String, dynamic>?,
+          ...incoming[section] as Map<String, dynamic>,
+        },
+    };
+    final prefs = await Preferences().sharedPreferencesCompleter.future;
+    if (prefs == null || !await prefs.setString(_prefsKey, jsonEncode(next))) {
+      throw const FormatException('Unable to persist node overrides');
+    }
+    _data.clear();
+    for (final entry in next['nodes']!.entries) {
+      _data[entry.key] = {
+        for (final node in (entry.value as Map).entries)
+          node.key as String: Map<String, dynamic>.from(node.value as Map),
+      };
+    }
+    _renames.clear();
+    for (final entry in next['renames']!.entries) {
+      _renames[entry.key] = Map<String, String>.from(entry.value as Map);
+    }
+    _loaded = true;
+    revision++;
   }
 
   Map<String, dynamic>? overridesFor(String profileId, String nodeName) =>
@@ -177,6 +260,10 @@ class NodeOverrideStore {
         final name = item['name']?.toString();
         final renamed = name == null ? null : mapName(name);
         if (renamed != null) item['name'] = renamed;
+        final dialer = item['dialer-proxy'];
+        if (dialer is String && renames.containsKey(dialer)) {
+          item['dialer-proxy'] = renames[dialer];
+        }
       }
     }
 
@@ -193,18 +280,16 @@ class NodeOverrideStore {
       }
     }
 
-    // 规则形如 `DOMAIN,x.com,节点名`，只有最后一段可能是节点名。
+    // MATCH 和带 no-resolve 的规则同样需要更新节点引用。
     final rules = configMap['rules'];
     if (rules is List) {
       for (var i = 0; i < rules.length; i++) {
         final rule = rules[i];
         if (rule is! String) continue;
-        final parts = rule.split(',');
-        if (parts.length < 3) continue;
-        final renamed = mapName(parts.last.trim());
+        final parsed = ParsedRule.parseString(rule);
+        final renamed = mapName(parsed.ruleTarget ?? '');
         if (renamed == null) continue;
-        parts[parts.length - 1] = renamed;
-        rules[i] = parts.join(',');
+        rules[i] = parsed.copyWith(ruleTarget: renamed).value;
       }
     }
   }

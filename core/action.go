@@ -1,13 +1,17 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 
+	proxyProvider "github.com/metacubex/mihomo/adapter/provider"
 	"github.com/metacubex/mihomo/component/age"
 	"github.com/metacubex/mihomo/constant"
 )
@@ -45,6 +49,24 @@ func (result ActionResult) error(data interface{}) {
 
 func handleAction(action *Action, result ActionResult) {
 	switch action.Method {
+	case meshControlMethod:
+		data, _ := action.Data.(string)
+		go func() { result.success(handleMeshControl(data)) }()
+		return
+	case "updateAndroidPrivateDns":
+		value, ok := action.Data.(string)
+		if runtime.GOOS != "android" || !ok {
+			result.success("Android Private DNS update is unavailable")
+			return
+		}
+		go func() {
+			if err := updateAndroidPrivateDNS(value); err != nil {
+				result.success(err.Error())
+			} else {
+				result.success("")
+			}
+		}()
+		return
 	case initClashMethod:
 		paramsString := action.Data.(string)
 		result.success(handleInitClash(paramsString))
@@ -66,6 +88,14 @@ func handleAction(action *Action, result ActionResult) {
 		return
 	case speedTestMethod:
 		handleSpeedTest(action, result)
+		return
+	case probeWarpMethod:
+		data, ok := action.Data.(string)
+		if !ok {
+			result.success(`{"error":"invalid WARP probe"}`)
+			return
+		}
+		go func() { result.success(handleProbeWarp(data)) }()
 		return
 	case speedTestStatusMethod:
 		handleSpeedTestStatus(action, result)
@@ -117,6 +147,10 @@ func handleAction(action *Action, result ActionResult) {
 	case getTotalTrafficMethod:
 		result.success(handleGetTotalTraffic())
 		return
+	case trafficInsightsMethod:
+		command, _ := action.Data.(string)
+		result.success(handleTrafficInsights(command))
+		return
 	case resetTrafficMethod:
 		handleResetTraffic()
 		result.success(true)
@@ -134,8 +168,18 @@ func handleAction(action *Action, result ActionResult) {
 			result.success(value)
 		})
 		return
+	case asyncTestDelaysMethod:
+		data, _ := action.Data.(string)
+		handleAsyncTestDelays(data, func(value string) {
+			result.success(value)
+		})
+		return
 	case getConnectionsMethod:
-		result.success(handleGetConnections())
+		if isConnectionCountRequest(action.Data) {
+			result.success(handleGetConnectionCount())
+		} else {
+			result.success(handleGetConnections())
+		}
 		return
 	case closeConnectionsMethod:
 		result.success(handleCloseConnections())
@@ -156,6 +200,44 @@ func handleAction(action *Action, result ActionResult) {
 			return
 		}
 		result.success(config)
+		return
+	case readProviderNodesMethod:
+		go func() {
+			var mapping map[string]any
+			data, ok := action.Data.(string)
+			if !ok {
+				result.error("invalid provider definition")
+				return
+			}
+			if err := json.Unmarshal([]byte(data), &mapping); err != nil {
+				result.error("invalid provider definition")
+				return
+			}
+			preferCache := false
+			if definition, ok := mapping["definition"].(map[string]any); ok {
+				var options struct {
+					PreferCache bool `json:"prefer-cache"`
+				}
+				if err := json.Unmarshal([]byte(data), &options); err == nil {
+					mapping = definition
+					preferCache = options.PreferCache
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			var nodes []map[string]any
+			var err error
+			if preferCache {
+				nodes, err = proxyProvider.ReadProxyMappingsWithCache(ctx, mapping)
+			} else {
+				nodes, err = proxyProvider.ReadProxyMappings(ctx, mapping)
+			}
+			if err != nil {
+				result.error(err.Error())
+				return
+			}
+			result.success(nodes)
+		}()
 		return
 	case closeConnectionMethod:
 		id := action.Data.(string)
@@ -314,4 +396,9 @@ func readProviderImport(name, digest string) ([]byte, error) {
 		return nil, fmt.Errorf("provider import content changed")
 	}
 	return data, nil
+}
+
+func isConnectionCountRequest(data interface{}) bool {
+	request, ok := data.(map[string]interface{})
+	return ok && request["countOnly"] == true
 }

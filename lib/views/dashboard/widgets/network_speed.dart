@@ -1,7 +1,6 @@
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/models/models.dart';
 import 'package:fluxora/providers/app.dart';
-import 'package:fluxora/state.dart';
 import 'package:fluxora/widgets/widgets.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -9,7 +8,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'speed_test_card.dart';
 
 class NetworkSpeed extends ConsumerWidget {
-  const NetworkSpeed({super.key});
+  const NetworkSpeed({super.key, this.compact = false});
+
+  final bool compact;
 
   // Cache as const
   static const _initPoints = [Point(0, 0), Point(1, 0)];
@@ -41,62 +42,125 @@ class NetworkSpeed extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final primaryColor = Theme.of(context).colorScheme.primary;
+    final stopped = ref.watch(runTimeProvider.select((value) => value == null));
+    final traffics = ref.watch(trafficsProvider).list;
+    final hasSamples = traffics.isNotEmpty;
+    final points = _getPoints(traffics);
+    final last = _getLastTraffic(traffics);
     return SizedBox(
-      height: getWidgetHeight(1.5),
+      height: getWidgetHeight(compact ? 1 : 1.5),
       child: FluxoraCard(
+        filled: true,
         onTap: () {
           showDialog(context: context, builder: (_) => const SpeedTestCard());
         },
         info: Info(
-          label: appLocalizations.networkSpeed,
+          label: context.l10n.networkSpeed,
           iconData: Icons.speed_sharp,
         ),
         child: RepaintBoundary(
-          child: ValueListenableBuilder<int>(
-            valueListenable: TickerMode.valuesOf(context).enabled
-                ? dashboardRefreshManager.tick1s
-                : dashboardRefreshManager.paused,
-            builder: (_, _, _) {
-              final traffics = ref.read(trafficsProvider).list;
-              final points = _getPoints(traffics);
-              final last = _getLastTraffic(traffics);
+          child: LayoutBuilder(
+            builder: (context, box) {
+              final textScaler = MediaQuery.textScalerOf(context);
+              final horizontal =
+                  box.maxWidth >= 260 ||
+                  box.maxHeight < textScaler.scale(40) + FluxoraSpacing.sm;
+              final dense = compact || box.maxHeight < 100;
+              final rateHeight = textScaler.scale(dense ? 16 : 20);
+              final ratesHeight = rateHeight * (horizontal ? 1 : 2);
+              // Short cards retain a readable chart after the shared heading.
+              final ratePadding = !compact && box.maxHeight < ratesHeight + 32
+                  ? 2.0
+                  : 4.0;
+              final showChart =
+                  box.maxHeight >= ratesHeight + ratePadding * 2 + 24;
+              Widget rate(FluxoraSpeedGaugeMode mode) => FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: FluxoraSpeedGauge(
+                  mode: mode,
+                  compact: dense,
+                  download: hasSamples || stopped ? last.down.value : null,
+                  upload: hasSamples || stopped ? last.up.value : null,
+                  state: hasSamples ? null : FluxoraSpeedGaugeState.zero,
+                ),
+              );
+              final down = rate(FluxoraSpeedGaugeMode.download);
+              final up = rate(FluxoraSpeedGaugeMode.upload);
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: FluxoraSpacing.lg,
-                      vertical: FluxoraSpacing.sm,
-                    ),
-                    child: Wrap(
-                      spacing: FluxoraSpacing.xl,
-                      runSpacing: FluxoraSpacing.sm,
-                      children: [
-                        FluxoraSpeedGauge(
-                          mode: FluxoraSpeedGaugeMode.download,
-                          download: traffics.isEmpty ? null : last.down.value,
-                          // No sample is unknown (—), not a measured zero or loading task.
-                          state: traffics.isEmpty
-                              ? FluxoraSpeedGaugeState.zero
-                              : null,
+                  Flexible(
+                    flex: 0,
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: ratePadding,
+                      ),
+                      child: SizedBox(
+                        height: ratesHeight.clamp(
+                          0,
+                          (box.maxHeight - ratePadding * 2).clamp(
+                            0,
+                            double.infinity,
+                          ),
                         ),
-                        FluxoraSpeedGauge(
-                          mode: FluxoraSpeedGaugeMode.upload,
-                          upload: traffics.isEmpty ? null : last.up.value,
-                          state: traffics.isEmpty
-                              ? FluxoraSpeedGaugeState.zero
-                              : null,
-                        ),
-                      ],
+                        child: horizontal
+                            ? Row(
+                                children: [
+                                  Expanded(child: down),
+                                  const SizedBox(width: 12),
+                                  Expanded(child: up),
+                                ],
+                              )
+                            : Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Expanded(child: down),
+                                  Expanded(child: up),
+                                ],
+                              ),
+                      ),
                     ),
                   ),
-                  Expanded(
-                    child: LineChart(
-                      gradient: true,
-                      color: primaryColor,
-                      points: points,
+                  if (showChart)
+                    Expanded(
+                      child: hasSamples
+                          ? LineChart(
+                              gradient: true,
+                              color: primaryColor,
+                              points: points,
+                            )
+                          : SizedBox.expand(
+                              key: const ValueKey('network-speed-idle-chart'),
+                              child: stopped
+                                  ? Stack(
+                                      fit: StackFit.expand,
+                                      children: [
+                                        Align(
+                                          alignment: Alignment.bottomCenter,
+                                          child: FractionallySizedBox(
+                                            widthFactor: 1,
+                                            heightFactor: .3,
+                                            child: ColoredBox(
+                                              color: primaryColor.withValues(
+                                                alpha: .08,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                        LineChart(
+                                          duration: Duration.zero,
+                                          color: primaryColor.withValues(
+                                            alpha: .55,
+                                          ),
+                                          points: points,
+                                        ),
+                                      ],
+                                    )
+                                  : null,
+                            ),
                     ),
-                  ),
                 ],
               );
             },

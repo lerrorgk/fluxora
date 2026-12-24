@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:fluxora/common/common.dart';
+import 'package:fluxora/models/models.dart';
 import 'package:fluxora/views/proxies/notification_switch_card.dart';
 
 /// Picks a node for one front hop.
@@ -12,26 +15,49 @@ Future<void> showChainHopPicker({
   required BuildContext context,
   required String title,
   required Set<String> excludeNames,
-  required void Function(String name) onSelect,
+  required FutureOr<void> Function(String name) onSelect,
   bool allowFollowMain = true,
+  bool allowPolicyGroups = true,
+  String? sourceProfileId,
+  List<Group>? candidateGroups,
+  String? selectedName,
+  List<SwitchCardSpecialOption> specialOptions = const [],
 }) {
   return showDialog(
     context: context,
-    builder: (ctx) => SwitchCard(
-      title: title,
-      excludeNames: excludeNames,
-      specialOptions: [
-        if (allowFollowMain)
-          SwitchCardSpecialOption(
-            label: appLocalizations.cardFollowMain,
-            value: '',
-            icon: Icons.auto_awesome,
+    builder: (ctx) => Theme(
+      data: Theme.of(ctx).copyWith(
+        dialogTheme: Theme.of(ctx).dialogTheme.copyWith(
+          insetPadding: const EdgeInsets.symmetric(
+            horizontal: 24,
+            vertical: 24,
           ),
-      ],
-      onSelect: (name, _) {
-        onSelect(name);
-        Navigator.of(ctx).pop();
-      },
+          titleTextStyle: Theme.of(
+            ctx,
+          ).textTheme.titleLarge?.merge(FluxoraTypography.title),
+        ),
+      ),
+      child: SwitchCard(
+        title: title,
+        excludeNames: excludeNames,
+        allowPolicyGroups: allowPolicyGroups,
+        sourceProfileId: sourceProfileId,
+        candidateGroups: candidateGroups,
+        selectedName: selectedName,
+        specialOptions: [
+          ...specialOptions,
+          if (allowFollowMain)
+            SwitchCardSpecialOption(
+              label: appLocalizations.cardFollowMain,
+              value: '',
+              icon: Icons.auto_awesome,
+            ),
+        ],
+        onSelect: (name, _) => onSelect(name),
+        onFinished: () {
+          if (ctx.mounted) Navigator.of(ctx).pop();
+        },
+      ),
     ),
   );
 }

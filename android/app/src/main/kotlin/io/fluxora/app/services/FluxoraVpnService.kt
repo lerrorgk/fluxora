@@ -12,6 +12,8 @@ import android.os.IBinder
 import android.os.Parcel
 import android.util.Log
 import io.fluxora.app.GlobalState
+import io.fluxora.app.SessionLifecycle
+import io.fluxora.app.RunState
 import io.fluxora.app.extensions.getIpv4RouteAddress
 import io.fluxora.app.extensions.getIpv6RouteAddress
 import io.fluxora.app.extensions.toCIDR
@@ -37,6 +39,7 @@ class FluxoraVpnService : VpnService(), BaseServiceInterface {
 
     override fun onCreate() {
         super.onCreate()
+        SessionLifecycle.event("service_created", "type=vpn")
         GlobalState.initServiceEngine()
 
         unlockReceiver = object : BroadcastReceiver() {
@@ -50,9 +53,7 @@ class FluxoraVpnService : VpnService(), BaseServiceInterface {
                         GlobalState.getCurrentVPNPlugin()?.notifyScreenStateChanged(true)
                     }
                 }
-                CoroutineScope(Dispatchers.Main).launch {
-                    startForeground()
-                }
+                VpnPlugin.refreshForegroundNotification()
             }
         }
         val filter = IntentFilter().apply {
@@ -98,9 +99,14 @@ class FluxoraVpnService : VpnService(), BaseServiceInterface {
             }.onFailure { Log.d("addAddress6", "IPv6 is not supported.") }
         }
 
-        if (options.dnsServerAddress.isNotBlank()) {
-            runCatching { addDnsServer(options.dnsServerAddress) }
-                .onFailure { Log.e(TAG, "Invalid DNS: ${options.dnsServerAddress}") }
+        try {
+            require(options.dnsServerAddress.isNotBlank()) { "VPN DNS is missing" }
+            addDnsServer(options.dnsServerAddress)
+        } catch (error: IllegalArgumentException) {
+            // Establishing without the requested DNS makes Android inherit
+            // another resolver while the app reports a successful DNS setup.
+            Log.e(TAG, "VPN DNS configuration rejected", error)
+            return -1
         }
 
         setMtu(options.mtu.coerceIn(1280..65535).takeIf { it > 0 } ?: 1480)
@@ -142,8 +148,29 @@ class FluxoraVpnService : VpnService(), BaseServiceInterface {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == FluxoraService.ACTION_KEEP_ALIVE &&
+            (isStopped || GlobalState.isCurrentlyStopping() ||
+                (GlobalState.currentRunState == RunState.STOP && !GlobalState.isSmartStopped))) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         // Notification action buttons (stop / switch / reset / speed test).
-        if (handleNotificationAction(intent)) return START_NOT_STICKY
+        if (handleNotificationAction(intent)) {
+            return if (intent?.action == FluxoraService.ACTION_STOP) START_NOT_STICKY else START_STICKY
+        }
+        if (intent == null) {
+            if (!GlobalState.wasRunningBeforeRestart() || prepare(this) != null) {
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
+            GlobalState.handleStart(skipDebounce = true)
+        } else if (intent.action == SERVICE_INTERFACE) {
+            if (!SessionLifecycle.automaticStartAllowed() || prepare(this) != null) {
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
+            GlobalState.handleStart(skipDebounce = true)
+        }
         return START_STICKY
     }
     override fun stop() {
@@ -166,7 +193,10 @@ class FluxoraVpnService : VpnService(), BaseServiceInterface {
         stopSelf()
     }
 
-    override suspend fun flashNotification() = foregroundNotification.flash()
+    override suspend fun flashNotification() {
+        runCatching { foregroundNotification.flash() }
+            .onFailure { SessionLifecycle.event("notification_refresh_failed", it.javaClass.simpleName) }
+    }
 
     override suspend fun startForeground() = foregroundNotification.update(force = true)
 
@@ -180,6 +210,11 @@ class FluxoraVpnService : VpnService(), BaseServiceInterface {
         }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        SessionLifecycle.event("task_removed", "type=vpn state=${GlobalState.currentRunState.name}")
+        super.onTaskRemoved(rootIntent)
+    }
+
     private val binder = LocalBinder()
 
     inner class LocalBinder : Binder() {
@@ -187,9 +222,9 @@ class FluxoraVpnService : VpnService(), BaseServiceInterface {
 
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean =
             runCatching {
-                super.onTransact(code, data, reply, flags).also { success ->
-                    if (!success) GlobalState.getCurrentTilePlugin()?.handleStop()
-                }
+                // An unsupported Binder transaction is not a disconnect request.
+                // Only explicit stop/revoke lifecycle events may stop the VPN.
+                super.onTransact(code, data, reply, flags)
             }.getOrElse { Log.e(TAG, "onTransact failed: ${it.message}"); false }
     }
 
@@ -197,6 +232,7 @@ class FluxoraVpnService : VpnService(), BaseServiceInterface {
         if (intent?.action == VpnService.SERVICE_INTERFACE) {
             return super.onBind(intent)
         }
+        GlobalState.initServiceEngine()
         return binder
     }
 
@@ -207,6 +243,7 @@ class FluxoraVpnService : VpnService(), BaseServiceInterface {
 
     override fun onRevoke() {
         runCatching {
+            SessionLifecycle.explicitStop("vpn_revoked")
             VpnPlugin.handleStop()
             getSystemService(android.app.NotificationManager::class.java)
                 ?.cancel(GlobalState.NOTIFICATION_ID)
@@ -215,6 +252,7 @@ class FluxoraVpnService : VpnService(), BaseServiceInterface {
     }
 
     override fun onDestroy() {
+        VpnPlugin.onServiceDestroyed(this)
         stop()
         unlockReceiver?.let {
             unregisterReceiver(it)

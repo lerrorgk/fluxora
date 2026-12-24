@@ -10,6 +10,9 @@ _AppSettingProps _$AppSettingPropsFromJson(
   Map<String, dynamic> json,
 ) => _AppSettingProps(
   locale: json['locale'] as String?,
+  quickControl: json['quickControl'] == null
+      ? const QuickControlPreferences()
+      : QuickControlPreferences.fromJson(json['quickControl']),
   dashboardWidgets: json['dashboardWidgets'] == null
       ? defaultDashboardWidgets
       : dashboardWidgetsSafeFromJson(json['dashboardWidgets'] as List?),
@@ -23,6 +26,11 @@ _AppSettingProps _$AppSettingPropsFromJson(
       : desktopDashboardWidgetsSafeFromJson(
           json['desktopDashboardWidgets'] as List?,
         ),
+  dashboardWidgetLayouts: json['dashboardWidgetLayouts'] == null
+      ? const <String, String>{}
+      : dashboardWidgetLayoutsSafeFromJson(
+          json['dashboardWidgetLayouts'] as Map<String, dynamic>?,
+        ),
   pinnedMediaPlatforms: json['pinnedMediaPlatforms'] == null
       ? defaultPinnedMediaPlatforms
       : pinnedMediaPlatformsSafeFromJson(json['pinnedMediaPlatforms'] as List?),
@@ -32,7 +40,7 @@ _AppSettingProps _$AppSettingPropsFromJson(
   mediaUnlockColorfulIcons: json['mediaUnlockColorfulIcons'] as bool? ?? true,
   onlyStatisticsProxy: json['onlyStatisticsProxy'] as bool? ?? true,
   autoLaunch: json['autoLaunch'] as bool? ?? false,
-  silentLaunch: json['silentLaunch'] as bool? ?? true,
+  silentLaunch: json['silentLaunch'] as bool? ?? false,
   smartDelayLaunch: json['smartDelayLaunch'] as bool? ?? false,
   autoRun: json['autoRun'] as bool? ?? false,
   openLogs: json['openLogs'] as bool? ?? true,
@@ -40,6 +48,11 @@ _AppSettingProps _$AppSettingPropsFromJson(
   testUrl: json['testUrl'] as String? ?? defaultTestUrl,
   networkDetectionUrl:
       json['networkDetectionUrl'] as String? ?? defaultNetworkDetectionUrl,
+  networkInfoFields:
+      (json['networkInfoFields'] as List<dynamic>?)
+          ?.map((e) => e as String)
+          .toSet() ??
+      const {'country', 'region', 'isp', 'asn', 'domain'},
   ipReputationEnabled: json['ipReputationEnabled'] as bool? ?? false,
   tolerateRuleProviderErrors:
       json['tolerateRuleProviderErrors'] as bool? ?? false,
@@ -70,6 +83,7 @@ _AppSettingProps _$AppSettingPropsFromJson(
 Map<String, dynamic> _$AppSettingPropsToJson(_AppSettingProps instance) =>
     <String, dynamic>{
       'locale': instance.locale,
+      'quickControl': instance.quickControl,
       'dashboardWidgets': instance.dashboardWidgets
           .map((e) => _$DashboardWidgetEnumMap[e]!)
           .toList(),
@@ -79,6 +93,7 @@ Map<String, dynamic> _$AppSettingPropsToJson(_AppSettingProps instance) =>
       'desktopDashboardWidgets': instance.desktopDashboardWidgets
           .map((e) => _$DashboardWidgetEnumMap[e]!)
           .toList(),
+      'dashboardWidgetLayouts': instance.dashboardWidgetLayouts,
       'pinnedMediaPlatforms': instance.pinnedMediaPlatforms
           .map((e) => _$MediaPlatformEnumMap[e]!)
           .toList(),
@@ -94,6 +109,7 @@ Map<String, dynamic> _$AppSettingPropsToJson(_AppSettingProps instance) =>
       'closeConnections': instance.closeConnections,
       'testUrl': instance.testUrl,
       'networkDetectionUrl': instance.networkDetectionUrl,
+      'networkInfoFields': instance.networkInfoFields.toList(),
       'ipReputationEnabled': instance.ipReputationEnabled,
       'tolerateRuleProviderErrors': instance.tolerateRuleProviderErrors,
       'ipReputationFields': instance.ipReputationFields.toList(),
@@ -126,6 +142,7 @@ const _$DashboardWidgetEnumMap = {
   DashboardWidget.vpnButton: 'vpnButton',
   DashboardWidget.systemProxyButton: 'systemProxyButton',
   DashboardWidget.intranetIp: 'intranetIp',
+  DashboardWidget.profileConfig: 'profileConfig',
   DashboardWidget.memoryInfo: 'memoryInfo',
   DashboardWidget.connectionsCount: 'connectionsCount',
   DashboardWidget.ipv6Switch: 'ipv6Switch',
@@ -288,8 +305,8 @@ _VpnProps _$VpnPropsFromJson(Map<String, dynamic> json) => _VpnProps(
   notificationShowNode: json['notificationShowNode'] as bool? ?? false,
   excludeChina: json['excludeChina'] as bool? ?? false,
   loopbackProtection: json['loopbackProtection'] as bool? ?? false,
-  portFallback: json['portFallback'] as bool? ?? true,
-  controllerPortFallback: json['controllerPortFallback'] as bool? ?? true,
+  portFallback: json['portFallback'] as bool? ?? false,
+  controllerPortFallback: json['controllerPortFallback'] as bool? ?? false,
   portFallbackNotice: json['portFallbackNotice'] as bool? ?? false,
   trayEnhancement: json['trayEnhancement'] as bool? ?? false,
   trayLeftClickBehavior:
@@ -513,17 +530,16 @@ _ThemeProps _$ThemePropsFromJson(Map<String, dynamic> json) => _ThemeProps(
         unknownValue: FluxoraMotionStyle.system,
       ) ??
       FluxoraMotionStyle.system,
-  glassIntensity: (json['glassIntensity'] as num?)?.toDouble() ?? .55,
-  glassClarity: (json['glassClarity'] as num?)?.toDouble() ?? .5,
-  motionIntensity: (json['motionIntensity'] as num?)?.toDouble() ?? .5,
+  glassIntensity: (json['glassIntensity'] as num?)?.toDouble() ?? 0.55,
+  glassClarity: (json['glassClarity'] as num?)?.toDouble() ?? 0.5,
+  motionIntensity: (json['motionIntensity'] as num?)?.toDouble() ?? 0.5,
   launchAnimation: json['launchAnimation'] as bool? ?? true,
-  visualStyle:
-      $enumDecodeNullable(
-        _$FluxoraVisualStyleEnumMap,
-        json['visualStyle'],
-        unknownValue: FluxoraVisualStyle.fluxora,
-      ) ??
-      FluxoraVisualStyle.fluxora,
+  autoHideNavigationBar: json['autoHideNavigationBar'] as bool? ?? false,
+  backgroundImage: ThemeProps.readBackgroundImage(json['backgroundImage']),
+  backgroundBlur: (json['backgroundBlur'] as num?)?.toDouble() ?? 0.25,
+  backgroundShade: (json['backgroundShade'] as num?)?.toDouble() ?? 0.35,
+  backgroundCardOpacity:
+      (json['backgroundCardOpacity'] as num?)?.toDouble() ?? 0.82,
   useHarmonyFont: json['useHarmonyFont'] as bool? ?? false,
   invertTrayIcon: json['invertTrayIcon'] as bool? ?? false,
 );
@@ -546,7 +562,11 @@ Map<String, dynamic> _$ThemePropsToJson(_ThemeProps instance) =>
       'glassClarity': instance.glassClarity,
       'motionIntensity': instance.motionIntensity,
       'launchAnimation': instance.launchAnimation,
-      'visualStyle': _$FluxoraVisualStyleEnumMap[instance.visualStyle]!,
+      'autoHideNavigationBar': instance.autoHideNavigationBar,
+      'backgroundImage': instance.backgroundImage,
+      'backgroundBlur': instance.backgroundBlur,
+      'backgroundShade': instance.backgroundShade,
+      'backgroundCardOpacity': instance.backgroundCardOpacity,
       'useHarmonyFont': instance.useHarmonyFont,
       'invertTrayIcon': instance.invertTrayIcon,
     };
@@ -589,11 +609,6 @@ const _$FluxoraMotionStyleEnumMap = {
   FluxoraMotionStyle.off: 'off',
 };
 
-const _$FluxoraVisualStyleEnumMap = {
-  FluxoraVisualStyle.fluxora: 'fluxora',
-  FluxoraVisualStyle.obsidian: 'obsidian',
-};
-
 _ScriptProps _$ScriptPropsFromJson(Map<String, dynamic> json) => _ScriptProps(
   currentId: json['currentId'] as String?,
   scripts:
@@ -613,11 +628,14 @@ _AggregateProfile _$AggregateProfileFromJson(Map<String, dynamic> json) =>
     _AggregateProfile(
       id: json['id'] as String,
       name: json['name'] as String,
+      profileId: json['profileId'] as String?,
+      baseProfileId: json['baseProfileId'] as String?,
       memberIds:
           (json['memberIds'] as List<dynamic>?)
               ?.map((e) => e as String)
               .toList() ??
           const [],
+      hideSourceProfiles: json['hideSourceProfiles'] as bool? ?? true,
       mode: $enumDecodeNullable(_$AggregateModeEnumMap, json['mode']),
       scriptTiming: $enumDecodeNullable(
         _$AggregateScriptTimingEnumMap,
@@ -638,7 +656,10 @@ Map<String, dynamic> _$AggregateProfileToJson(_AggregateProfile instance) =>
     <String, dynamic>{
       'id': instance.id,
       'name': instance.name,
+      'profileId': instance.profileId,
+      'baseProfileId': instance.baseProfileId,
       'memberIds': instance.memberIds,
+      'hideSourceProfiles': instance.hideSourceProfiles,
       'mode': _$AggregateModeEnumMap[instance.mode],
       'scriptTiming': _$AggregateScriptTimingEnumMap[instance.scriptTiming],
       'mergeNodes': instance.mergeNodes,

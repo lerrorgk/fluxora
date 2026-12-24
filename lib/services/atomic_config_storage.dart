@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
-import 'package:synchronized/synchronized.dart';
 
 /// Atomic Config Storage for chain_proxies.json
 ///
@@ -21,16 +20,25 @@ class AtomicConfigStorage {
 
   final String filePath;
   static int _tmpCounter = 0;
-  static final _writers = <String, Lock>{};
+  static final _operations = <String, Future<void>>{};
 
-  Future<void> save(Map<String, dynamic> data) async {
-    final key = p.canonicalize(filePath);
-    final lock = _writers.putIfAbsent(key, () => Lock());
-    try {
-      await lock.synchronized(() => _save(data));
-    } finally {
-      if (!lock.locked && identical(_writers[key], lock)) _writers.remove(key);
-    }
+  Future<void> save(Map<String, dynamic> data) => _serialize(() => _save(data));
+
+  Future<T> _serialize<T>(Future<T> Function() operation) {
+    final absolute = p.normalize(p.absolute(filePath));
+    final key = Platform.isWindows ? absolute.toLowerCase() : absolute;
+    // Windows cannot replace a target while another writer is backing it up.
+    // Recovery also writes the target: it must share the queue with saves or
+    // an older backup can overwrite an already committed configuration.
+    final result = (_operations[key] ?? Future<void>.value()).then(
+      (_) => operation(),
+    );
+    final settled = result.then<void>((_) {}, onError: (Object _) {});
+    _operations[key] = settled;
+    settled.then((_) {
+      if (identical(_operations[key], settled)) _operations.remove(key);
+    });
+    return result;
   }
 
   Future<void> _save(Map<String, dynamic> data) async {
@@ -64,8 +72,9 @@ class AtomicConfigStorage {
         }
       }
 
-      // Both paths share a directory. A failed replacement must reach the
-      // caller so it can retain the previously applied configuration.
+      // The temporary file is a sibling: rename replaces an existing file on
+      // supported platforms. A failed replacement must not report success or
+      // truncate the previous configuration through a non-atomic copy.
       await tmpFile.rename(targetFile.path);
     } catch (e) {
       // Clean up orphaned tmp on failure.
@@ -86,6 +95,10 @@ class AtomicConfigStorage {
   /// version in the primary does not prevent recovery from a valid `.bak`.
   /// When omitted, behaviour is byte-for-byte the pre-P2.5-C contract.
   Future<Map<String, dynamic>?> load({
+    bool Function(Map<String, dynamic> data)? accept,
+  }) => _serialize(() => _load(accept: accept));
+
+  Future<Map<String, dynamic>?> _load({
     bool Function(Map<String, dynamic> data)? accept,
   }) async {
     final targetFile = File(filePath);

@@ -13,8 +13,11 @@ import android.os.Build
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import io.fluxora.app.GlobalState
+import io.fluxora.app.AppLocale
 import io.fluxora.app.R
 import io.fluxora.app.RunState
+import io.fluxora.app.extensions.getActionIntent
+import io.fluxora.app.extensions.getApplicationIntent
 import io.fluxora.app.models.VpnOptions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -27,6 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.concurrent.withLock
 
 interface BaseServiceInterface {
     suspend fun start(options: VpnOptions): Int
@@ -59,6 +63,11 @@ fun Service.buildExpandedNotificationViews(
     val views = RemoteViews(packageName, R.layout.notification_expanded)
     views.setTextViewText(R.id.nf_title, title)
     views.setTextViewText(R.id.nf_speed, content)
+    val context = AppLocale.context(this)
+    views.setTextViewText(R.id.nf_stop, context.getString(R.string.action_stop))
+    views.setTextViewText(R.id.nf_switch, context.getString(R.string.action_switch))
+    views.setTextViewText(R.id.nf_reset, context.getString(R.string.action_reset))
+    views.setTextViewText(R.id.nf_speed_test, context.getString(R.string.action_speed_test))
 
     val flags = if (Build.VERSION.SDK_INT >= 31) {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
@@ -80,28 +89,49 @@ fun Service.buildExpandedNotificationViews(
     // service to forward it only worked while the Flutter UI was still alive.
     views.setOnClickPendingIntent(R.id.nf_switch, buildSwitchCardIntent(flags))
     views.setOnClickPendingIntent(
-        R.id.nf_reset, action(FluxoraService.ACTION_RESET, 103)
+        R.id.nf_reset, buildControllerActionIntent("reset", 103, flags)
     )
     views.setOnClickPendingIntent(
-        R.id.nf_speed_test, action(FluxoraService.ACTION_SPEED_TEST, 104)
+        R.id.nf_speed_test, buildControllerActionIntent("speedTest", 104, flags)
     )
     return views
 }
 
-/// Opens the app and asks it to show the compact switch card.
-///
-/// The previous implementation forwarded the action to Dart, which needed a live
-/// navigator context — null whenever the UI had been torn down, so the button
-/// did nothing. Launching the activity first guarantees there is a UI to draw in.
+/// Notification and launcher shortcuts share the transparent Flutter host.
 fun Service.buildSwitchCardIntent(flags: Int): PendingIntent {
-    // 原生卡片：浮在当前 App 之上、四周透明，不经过 Flutter。
-    val intent = Intent(this, io.fluxora.app.SwitchCardActivity::class.java).apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    return PendingIntent.getActivity(this, 102, intent, flags)
+    return PendingIntent.getActivity(this, 102, getActionIntent("CHANGE"), flags or PendingIntent.FLAG_IMMUTABLE)
 }
 
 const val EXTRA_SHOW_SWITCH_CARD = "io.fluxora.app.extra.SHOW_SWITCH_CARD"
+const val EXTRA_NOTIFICATION_ACTION = "io.fluxora.app.extra.NOTIFICATION_ACTION"
+const val NOTIFICATION_ACTION_ACTIVITY = "io.fluxora.app.NotificationActionActivity"
+
+fun Service.buildOpenApplicationIntent(requestCode: Int, flags: Int): PendingIntent {
+    return PendingIntent.getActivity(
+        this,
+        requestCode,
+        getApplicationIntent(),
+        flags or PendingIntent.FLAG_IMMUTABLE,
+    )
+}
+
+internal fun Intent.notificationControllerAction(): String? {
+    if (component?.className != NOTIFICATION_ACTION_ACTIVITY) return null
+    return getStringExtra(EXTRA_NOTIFICATION_ACTION)?.takeIf {
+        it == "reset" || it == "speedTest" || it == "quickControl"
+    }
+}
+
+// These actions need the UI's config/controller. A direct activity PendingIntent
+// also avoids Android 12's notification-trampoline restriction.
+fun Service.buildControllerActionIntent(action: String, requestCode: Int, flags: Int): PendingIntent {
+    val intent = if (action == "quickControl") getActionIntent("CHANGE") else getApplicationIntent().apply {
+        putExtra(EXTRA_NOTIFICATION_ACTION, action)
+    }
+    // The app's minSdk is 26, so even callers using pre-31 flags can and must
+    // keep the internal controller action immutable.
+    return PendingIntent.getActivity(this, requestCode, intent, flags or PendingIntent.FLAG_IMMUTABLE)
+}
 
 /// Shared notification-action dispatch.
 ///
@@ -117,22 +147,7 @@ fun BaseServiceInterface.handleNotificationAction(intent: Intent?): Boolean {
     android.util.Log.i(TAG, "action=$action service=${this::class.java.simpleName}")
     return when (action) {
         FluxoraService.ACTION_STOP -> {
-            // Stopping the service alone leaves Dart believing the tunnel is
-            // still up, and its state machine then starts it again - which
-            // looks exactly like "stop restarts the service". Ask the app to
-            // stop; fall back to a plain stop if no engine is attached.
-            val plugin = GlobalState.getCurrentVPNPlugin()
-            if (plugin == null) {
-                android.util.Log.w(TAG, "stop: no VpnPlugin, stopping service only")
-                stop()
-                GlobalState.updateRunState(RunState.STOP)
-            } else {
-                runCatching { plugin.requestNotificationStop() }.onFailure {
-                    android.util.Log.e(TAG, "stop: forward failed: ${it.message}")
-                    stop()
-                    GlobalState.updateRunState(RunState.STOP)
-                }
-            }
+            GlobalState.handleStop(skipDebounce = true)
             true
         }
         FluxoraService.ACTION_SWITCH -> {
@@ -207,6 +222,7 @@ internal class ForegroundNotification(
             }
 
             val suspended = GlobalState.isSmartStopped
+            val pending = GlobalState.currentRunState == RunState.PENDING
             val highPriority = GlobalState.isNotificationHighPriority
             val channelKey = suspended to highPriority
             val channelChanged = channel != channelKey
@@ -222,20 +238,24 @@ internal class ForegroundNotification(
             if (suspended || details?.showSpeed != true) speed = null
             val profile = details?.profileName?.takeIf { details.showProfile && it.isNotBlank() }
             val node = details?.nodeName?.takeIf { details.showNode && it.isNotBlank() }
-            val status = service.getString(
-                if (suspended) R.string.core_suspended else R.string.core_connected
+            val localized = AppLocale.context(service)
+            val status = localized.getString(
+                if (pending) R.string.core_connecting
+                else if (suspended) R.string.core_suspended else R.string.core_connected
             )
             val lines = buildList {
-                if (profile != null && suspended) add(status)
-                if (node != null && !suspended) add(service.getString(R.string.notification_selected_node, node))
+                if (profile != null && (suspended || pending)) add(status)
+                if (node != null && !suspended) add(localized.getString(
+                    R.string.notification_selected_node, AppLocale.displayName(service, node)))
                 speed?.takeIf { it.isNotBlank() }?.let(::add)
                 if (isEmpty()) {
-                    add(service.getString(
+                    add(localized.getString(
                         if (suspended) R.string.smart_auto_stop_service_running else R.string.service_running
                     ))
                 }
             }
-            val content = Content(profile ?: status, lines, NotificationIconTheme.smallIcon(service))
+            val content = Content(profile?.let { AppLocale.displayName(service, it) } ?: status,
+                lines, NotificationIconTheme.smallIcon(service))
             if (!force && !channelChanged && content == previous) return
 
             val notification = notificationBuilder
@@ -249,11 +269,23 @@ internal class ForegroundNotification(
                 )
                 .build()
 
-            if (builder == null || channel?.first != suspended) {
-                if (!service.startForeground(notification, useSpecialType = !suspended)) return
-            } else {
-                service.getSystemService(NotificationManager::class.java)
-                    ?.notify(GlobalState.NOTIFICATION_ID, notification)
+            val published = GlobalState.runLock.withLock publish@ {
+                if (isStopped() || GlobalState.isCurrentlyStopping() ||
+                    (GlobalState.currentRunState == RunState.STOP && !GlobalState.isSmartStopped)) return@publish false
+                if (builder == null || channel?.first != suspended) {
+                    service.startForeground(notification, useSpecialType = !suspended)
+                } else {
+                    service.getSystemService(NotificationManager::class.java)
+                        ?.notify(GlobalState.NOTIFICATION_ID, notification)
+                    true
+                }
+            }
+            if (!published) {
+                if (!isStopped() && !GlobalState.isCurrentlyStopping() &&
+                    GlobalState.currentRunState != RunState.STOP) {
+                    throw IllegalStateException("Foreground service was not started")
+                }
+                return
             }
             builder = notificationBuilder
             channel = channelKey
@@ -284,26 +316,12 @@ suspend fun Service.createFluxoraNotificationBuilder(
     isHighPriority: Boolean = GlobalState.isNotificationHighPriority
 ): NotificationCompat.Builder =
     withContext(Dispatchers.IO) {
-        val targetComponent = NotificationComponentCache.get(this@createFluxoraNotificationBuilder)
-
-        android.util.Log.d("Notification", "Using ${targetComponent.className}")
-
-        val intent = Intent().apply {
-            component = targetComponent
-            action = Intent.ACTION_MAIN
-            addCategory(Intent.CATEGORY_LAUNCHER)
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-
+        val localized = AppLocale.context(this@createFluxoraNotificationBuilder)
         val flags = if (Build.VERSION.SDK_INT >= 31) {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         } else {
             PendingIntent.FLAG_UPDATE_CURRENT
         }
-        val pendingIntent = withContext(Dispatchers.Main) {
-            PendingIntent.getActivity(this@createFluxoraNotificationBuilder, 0, intent, flags)
-        }
-
         val channelId = when {
             isSuspended -> GlobalState.NOTIFICATION_CHANNEL_SUSPENDED
             isHighPriority -> GlobalState.NOTIFICATION_CHANNEL_HIGH
@@ -313,8 +331,10 @@ suspend fun Service.createFluxoraNotificationBuilder(
 
         NotificationCompat.Builder(this@createFluxoraNotificationBuilder, channelId).apply {
             setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-            setContentTitle(getString(R.string.fluxora))
-            setContentIntent(pendingIntent)
+            setContentTitle(localized.getString(R.string.fluxora))
+            // The body opens the regular app. Only the explicit Switch button
+            // starts the transparent quick-control host.
+            setContentIntent(buildOpenApplicationIntent(105, flags))
             setCategory(NotificationCompat.CATEGORY_SERVICE)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 foregroundServiceBehavior = FOREGROUND_SERVICE_IMMEDIATE
@@ -341,18 +361,18 @@ suspend fun Service.createFluxoraNotificationBuilder(
 
             addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
-                (GlobalState.notificationLabels?.get("stop") ?: getString(R.string.action_stop)),
+                localized.getString(R.string.action_stop),
                 actionIntent(FluxoraService.ACTION_STOP, 101)
             )
             addAction(
                 android.R.drawable.ic_menu_compass,
-                (GlobalState.notificationLabels?.get("switch") ?: getString(R.string.action_switch)),
+                localized.getString(R.string.action_switch),
                 buildSwitchCardIntent(flags)
             )
             addAction(
                 android.R.drawable.ic_menu_rotate,
-                (GlobalState.notificationLabels?.get("reset") ?: getString(R.string.action_reset)),
-                actionIntent(FluxoraService.ACTION_RESET, 103)
+                localized.getString(R.string.action_reset),
+                buildControllerActionIntent("reset", 103, flags)
             )
 
             // Four buttons do not fit the stock layout, so the expanded state is
@@ -379,16 +399,16 @@ fun Service.ensureNotificationChannel(
         else -> GlobalState.NOTIFICATION_CHANNEL
     }
     val channel = manager.getNotificationChannel(channelId)
+    val name = AppLocale.text(this, when {
+        isSuspended -> R.string.notification_channel_suspended
+        isHighPriority -> R.string.notification_channel_high
+        else -> R.string.notification_channel_service
+    })
     if (channel == null) {
         val importance = when {
             isSuspended -> NotificationManager.IMPORTANCE_DEFAULT
             isHighPriority -> NotificationManager.IMPORTANCE_HIGH
             else -> NotificationManager.IMPORTANCE_LOW
-        }
-        val name = when {
-            isSuspended -> "Fluxora Suspended Service"
-            isHighPriority -> "Fluxora High Priority Service"
-            else -> "Fluxora Service"
         }
         val newChannel = NotificationChannel(channelId, name, importance).apply {
             setShowBadge(false)
@@ -398,6 +418,22 @@ fun Service.ensureNotificationChannel(
             }
         }
         manager.createNotificationChannel(newChannel)
+    } else if (channel.name.toString() != name) {
+        channel.name = name
+        manager.createNotificationChannel(channel)
+    }
+}
+
+internal fun Context.refreshNotificationChannelNames() {
+    val manager = getSystemService(NotificationManager::class.java) ?: return
+    for ((id, resource) in listOf(
+        GlobalState.NOTIFICATION_CHANNEL to R.string.notification_channel_service,
+        GlobalState.NOTIFICATION_CHANNEL_HIGH to R.string.notification_channel_high,
+        GlobalState.NOTIFICATION_CHANNEL_SUSPENDED to R.string.notification_channel_suspended,
+    )) {
+        val channel = manager.getNotificationChannel(id) ?: continue
+        channel.name = AppLocale.text(this, resource)
+        manager.createNotificationChannel(channel)
     }
 }
 
@@ -422,5 +458,14 @@ fun Service.startForeground(notification: Notification, useSpecialType: Boolean 
         startForeground(GlobalState.NOTIFICATION_ID, notification)
     }.onFailure { error ->
         android.util.Log.e("BaseServiceInterface", "startForeground fallback failed: ${error.message}")
-    }.isSuccess
+    }.isSuccess.also { foreground ->
+        if (foreground) {
+            // 前台服务还必须登记为 started，才能独立于界面的绑定继续运行。
+            runCatching {
+                startService(Intent(this, javaClass).setAction(FluxoraService.ACTION_KEEP_ALIVE))
+            }.onFailure {
+                android.util.Log.e("BaseServiceInterface", "Could not retain started service: ${it.message}")
+            }
+        }
+    }
 }

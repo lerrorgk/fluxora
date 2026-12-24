@@ -4,6 +4,7 @@ import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 
 import 'package:fluxora/clash/clash.dart';
+import 'package:fluxora/common/backup_archive.dart';
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/manager/chain_proxy_manager.dart';
 import 'package:fluxora/models/chain_proxy.dart';
@@ -129,6 +130,85 @@ class FixedProxyRoutes extends ChangeNotifier {
 
   Future<void> reload() => _lock.synchronized(() async {
     await _readRoutes();
+    ++_bindingRequest;
+    _bindingSession = null;
+    _bindings.clear();
+    _paths.clear();
+    issues.clear();
+    _reports.clear();
+    notifyListeners();
+  });
+
+  Map<String, dynamic> backupConfig() => {
+    'version': 1,
+    'routes': [for (final route in _routes) route.toJson()],
+  };
+
+  static List<FixedProxyRoute> importBackup(
+    Object? raw,
+    String? Function(String?) remapProfileId,
+  ) {
+    if (raw is! Map || raw['version'] != 1 || raw['routes'] is! List) {
+      throw const BackupValidationException(
+        'Unsupported fixed proxy configuration.',
+      );
+    }
+    final ports = <int>{};
+    final result = <FixedProxyRoute>[];
+    for (final item in raw['routes'] as List) {
+      if (item is! Map) {
+        throw const BackupValidationException('Invalid fixed proxy route.');
+      }
+      final route = FixedProxyRoute.fromJson(Map<String, dynamic>.from(item));
+      if (route.port < 1 ||
+          route.port > 65535 ||
+          route.hops.isEmpty ||
+          !ports.add(route.port)) {
+        throw const BackupValidationException('Invalid fixed proxy route.');
+      }
+      final hops = [
+        for (final hop in route.hops)
+          (
+            source: hop.source.isEmpty
+                ? ''
+                : (remapProfileId(hop.source) ?? hop.source),
+            node: hop.node,
+          ),
+      ];
+      result.add(
+        FixedProxyRoute(
+          route.port,
+          hops,
+          name: route.name,
+          enabled: route.enabled,
+        ),
+      );
+    }
+    result.sort((a, b) => a.port.compareTo(b.port));
+    return result;
+  }
+
+  Future<void> restoreBackupConfig(
+    List<FixedProxyRoute> incoming, {
+    required bool merge,
+  }) => _lock.synchronized(() async {
+    if (merge && !_loaded) {
+      await _readRoutes();
+    }
+    final next = {
+      if (merge)
+        for (final route in _routes) route.port: route,
+      for (final route in incoming) route.port: route,
+    }.values.toList()..sort((a, b) => a.port.compareTo(b.port));
+    final storage = await _storage();
+    await storage.save({
+      'version': 1,
+      'routes': [for (final route in next) route.toJson()],
+    });
+    _routes
+      ..clear()
+      ..addAll(next);
+    _loaded = true;
     ++_bindingRequest;
     _bindingSession = null;
     _bindings.clear();

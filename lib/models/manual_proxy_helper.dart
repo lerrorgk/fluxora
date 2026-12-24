@@ -1,12 +1,31 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:fluxora/common/archive.dart' show profileFilesLock;
+import 'package:fluxora/clash/core.dart';
+import 'package:fluxora/common/atomic_file.dart';
 import 'package:fluxora/common/common.dart';
+import 'package:fluxora/common/data_path.dart';
+import 'package:fluxora/common/node_overrides.dart';
+import 'package:fluxora/common/provider_route_nodes.dart';
 import 'package:fluxora/models/models.dart';
+import 'package:fluxora/models/node_cleanup.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:synchronized/synchronized.dart';
 import 'package:yaml/yaml.dart';
+
+/// A subscription source stays distinct from an equally named inline node.
+class ProfileNode {
+  const ProfileNode(this.config, {this.provider, this.storedOnly = false});
+
+  final Map<String, dynamic> config;
+  final String? provider;
+  final bool storedOnly;
+  bool get retired => ManualProxyHelper._isRetired(config);
+  String get name => config['name']?.toString() ?? '';
+  (String?, String) get key => (provider, name);
+  bool get isEditable => provider == null;
+}
 
 enum ManualProtocol {
   vmess,
@@ -22,6 +41,7 @@ enum ManualProtocol {
   wireguard,
   amneziaWg,
   snell,
+  mieru,
   ssh,
   shadowTls,
   juicity,
@@ -59,14 +79,15 @@ extension ManualProtocolExt on ManualProtocol {
     ManualProtocol.wireguard => 'WireGuard',
     ManualProtocol.amneziaWg => 'AmneziaWG 2/3',
     ManualProtocol.snell => 'Snell',
+    ManualProtocol.mieru => 'Mieru',
     ManualProtocol.ssh => 'SSH',
     ManualProtocol.shadowTls => 'ShadowTLS',
     ManualProtocol.juicity => 'Juicity',
     ManualProtocol.naive => 'Naïve (NaiveProxy)',
     ManualProtocol.socks5 => 'SOCKS5',
     ManualProtocol.http => 'HTTP(S)',
-    ManualProtocol.direct => 'Direct (直连)',
-    ManualProtocol.custom => 'Custom Config (自定义配置)',
+    ManualProtocol.direct => appLocalizations.direct,
+    ManualProtocol.custom => appLocalizations.custom,
   };
 
   String get typeKey => switch (this) {
@@ -82,6 +103,7 @@ extension ManualProtocolExt on ManualProtocol {
     ManualProtocol.wireguard => 'wireguard',
     ManualProtocol.amneziaWg => 'wireguard',
     ManualProtocol.snell => 'snell',
+    ManualProtocol.mieru => 'mieru',
     ManualProtocol.ssh => 'ssh',
     ManualProtocol.shadowTls => 'shadow-tls',
     ManualProtocol.juicity => 'juicity',
@@ -106,6 +128,7 @@ extension ManualProtocolExt on ManualProtocol {
     ManualProtocol.wireguard => Colors.green,
     ManualProtocol.amneziaWg => Colors.lightGreen.shade800,
     ManualProtocol.snell => Colors.indigo,
+    ManualProtocol.mieru => Colors.teal,
     ManualProtocol.ssh => Colors.brown,
     ManualProtocol.shadowTls => Colors.purple,
     ManualProtocol.juicity => Colors.lime.shade900,
@@ -119,6 +142,13 @@ extension ManualProtocolExt on ManualProtocol {
 }
 
 class ManualProxyHelper {
+  // Confirmation dialogs, subscription refresh and manual edits share the
+  // profile file and its persistent manual-node list.
+  static final _editLock = Lock();
+  static const _removedProxyTypes = {'tor', 'psiphon', 'aether-wg'};
+  static bool _isRetired(Map proxy) =>
+      _removedProxyTypes.contains(proxy['type']?.toString().toLowerCase());
+
   /// Base64 decoding with padding and URL-safe normalization
   static String safeBase64Decode(String input) {
     String normalized = input.trim().replaceAll('-', '+').replaceAll('_', '/');
@@ -160,8 +190,6 @@ class ManualProxyHelper {
         return _parseSS(raw);
       } else if (raw.startsWith('ssr://')) {
         return _parseSSR(raw);
-      } else if (raw.startsWith('trojan-go://')) {
-        return _parseTrojanGo(raw);
       } else if (raw.startsWith('trojan://')) {
         return _parseTrojan(raw);
       } else if (raw.startsWith('hysteria2://') || raw.startsWith('hy2://')) {
@@ -170,24 +198,17 @@ class ManualProxyHelper {
         return _parseHysteria(raw);
       } else if (raw.startsWith('tuic://')) {
         return _parseTUIC(raw);
-      } else if (raw.startsWith('awg://') ||
-          raw.startsWith('amnezia://') ||
-          raw.startsWith('amneziawg://')) {
-        return _parseAmneziaWG(raw);
       } else if (raw.startsWith('wireguard://')) {
         return _parseWireGuard(raw);
       } else if (raw.startsWith('snell://')) {
         return _parseSnell(raw);
+      } else if (raw.startsWith('mierus://')) {
+        return _parseMieru(raw);
       } else if (raw.startsWith('ssh://')) {
         return _parseSSH(raw);
       } else if (raw.startsWith('shadow-tls://') ||
           raw.startsWith('shadowtls://')) {
         return _parseShadowTLS(raw);
-      } else if (raw.startsWith('juicity://')) {
-        return _parseJuicity(raw);
-      } else if (raw.startsWith('naive+https://') ||
-          raw.startsWith('naive://')) {
-        return _parseNaive(raw);
       } else if (raw.startsWith('anytls://')) {
         return _parseAnyTls(raw);
       } else if (raw.startsWith('socks5://') ||
@@ -202,7 +223,9 @@ class ManualProxyHelper {
         return _parseRawYamlOrJson(raw);
       }
     } catch (e) {
-      commonPrint.log('ManualProxyHelper: Failed to parse link $raw: $e');
+      commonPrint.log(
+        'ManualProxyHelper: Failed to parse link (${e.runtimeType})',
+      );
     }
     return null;
   }
@@ -213,10 +236,22 @@ class ManualProxyHelper {
     final trimmed = text.trim();
     if (trimmed.isEmpty) return results;
 
-    // Check if entire text is a YAML block with proxies list
-    if (trimmed.contains('proxies:')) {
+    // Parse structured input as a whole before splitting share-link lines.
+    if (trimmed.startsWith('{') ||
+        trimmed.contains('proxies:') ||
+        trimmed.contains('type:')) {
       try {
-        final yaml = loadYaml(trimmed);
+        dynamic yaml;
+        if (trimmed.startsWith('{')) {
+          try {
+            yaml = jsonDecode(trimmed);
+          } on FormatException {
+            // Flow-style YAML also starts with a brace.
+            yaml = loadYaml(trimmed);
+          }
+        } else {
+          yaml = loadYaml(trimmed);
+        }
         if (yaml is Map && yaml['proxies'] is List) {
           for (final p in yaml['proxies']) {
             if (p is Map && p['name'] != null && p['type'] != null) {
@@ -224,6 +259,9 @@ class ManualProxyHelper {
             }
           }
           if (results.isNotEmpty) return results;
+        }
+        if (yaml is Map && yaml['name'] != null && yaml['type'] != null) {
+          return [deepConvertYamlMap(yaml)];
         }
       } catch (_) {}
     }
@@ -239,6 +277,14 @@ class ManualProxyHelper {
     }
     return results;
   }
+
+  static bool _allowsInsecure(Map query) =>
+      ['insecure', 'allowInsecure', 'skip-cert-verify'].any(
+        (key) =>
+            query[key] == true ||
+            query[key]?.toString() == '1' ||
+            query[key]?.toString().toLowerCase() == 'true',
+      );
 
   // --- Parser Implementations ---
 
@@ -276,7 +322,7 @@ class ManualProxyHelper {
 
     if (isTls) {
       map['tls'] = true;
-      map['skip-cert-verify'] = true;
+      map['skip-cert-verify'] = _allowsInsecure(json);
       if (sni != null && sni.isNotEmpty) {
         map['servername'] = sni;
       } else if (host != null && host.isNotEmpty) {
@@ -322,7 +368,7 @@ class ManualProxyHelper {
     final parsedUri = Uri.parse(rawUri);
     final uuid = parsedUri.userInfo;
     final server = parsedUri.host;
-    final port = parsedUri.port == 0 ? 443 : parsedUri.port;
+    final port = parsedUri.hasPort ? parsedUri.port : 443;
     final name = parsedUri.fragment.isNotEmpty
         ? Uri.decodeComponent(parsedUri.fragment)
         : 'VLESS_${server}_$port';
@@ -331,6 +377,7 @@ class ManualProxyHelper {
     final net = query['type']?.toLowerCase() ?? 'tcp';
     final security = query['security']?.toLowerCase() ?? 'none';
     final flow = query['flow'];
+    final encryption = query['encryption'];
     final sni = query['sni'];
     final host = query['host'];
     final path = query['path'];
@@ -350,16 +397,20 @@ class ManualProxyHelper {
     if (flow != null && flow.isNotEmpty) {
       map['flow'] = flow;
     }
+    if (encryption != null && encryption.isNotEmpty && encryption != 'none') {
+      map['encryption'] = encryption;
+    }
 
+    final isXHttp = net == 'xhttp' || net == 'splithttp';
     if (security == 'tls') {
       map['tls'] = true;
-      map['skip-cert-verify'] = true;
+      if (_allowsInsecure(query)) map['skip-cert-verify'] = true;
       if (sni != null && sni.isNotEmpty) {
         map['servername'] = sni;
       }
     } else if (security == 'reality') {
       map['tls'] = true;
-      map['skip-cert-verify'] = true;
+      if (_allowsInsecure(query)) map['skip-cert-verify'] = true;
       if (sni != null && sni.isNotEmpty) {
         map['servername'] = sni;
       }
@@ -372,7 +423,25 @@ class ManualProxyHelper {
       }
     }
 
-    if (net == 'ws') {
+    if (isXHttp) {
+      final mode = query['mode'];
+      final alpn = query['alpn'];
+      final extra = query['extra'];
+      Object? padding = query['xPaddingBytes'] ?? query['x-padding-bytes'];
+      if (padding == null && extra != null && extra.isNotEmpty) {
+        final options = jsonDecode(extra);
+        if (options is Map) padding = options['xPaddingBytes'];
+      }
+      map['network'] = 'xhttp';
+      map['xhttp-opts'] = {
+        if (path != null && path.isNotEmpty) 'path': path,
+        if (host != null && host.isNotEmpty) 'host': host,
+        if (mode != null && mode.isNotEmpty) 'mode': mode,
+        if (padding is String && padding.isNotEmpty) 'x-padding-bytes': padding,
+      };
+      if (alpn != null && alpn.isNotEmpty) map['alpn'] = alpn.split(',');
+      if (fp != null && fp.isNotEmpty) map['client-fingerprint'] = fp;
+    } else if (net == 'ws') {
       map['network'] = 'ws';
       final wsOpts = <String, dynamic>{};
       if (path != null && path.isNotEmpty) {
@@ -407,53 +476,42 @@ class ManualProxyHelper {
   static Map<String, dynamic>? _parseSS(String rawUri) {
     var uriStr = rawUri.replaceFirst('ss://', '');
     String name = '';
-    if (uriStr.contains('#')) {
-      final parts = uriStr.split('#');
-      uriStr = parts[0];
-      name = Uri.decodeComponent(parts[1]);
+    final fragmentIndex = uriStr.indexOf('#');
+    if (fragmentIndex >= 0) {
+      name = Uri.decodeComponent(uriStr.substring(fragmentIndex + 1));
+      uriStr = uriStr.substring(0, fragmentIndex);
     }
 
-    String method = '';
-    String password = '';
-    String server = '';
-    int port = 8388;
-
-    if (uriStr.contains('@')) {
-      final atParts = uriStr.split('@');
-      final userPart = atParts[0];
-      final hostPart = atParts[1];
-
-      if (userPart.contains(':')) {
-        final up = userPart.split(':');
-        method = up[0];
-        password = up[1];
-      } else {
-        final decodedUser = safeBase64Decode(userPart);
-        final up = decodedUser.split(':');
-        if (up.length >= 2) {
-          method = up[0];
-          password = up.sublist(1).join(':');
-        }
-      }
-
-      final hostPort = hostPart.split('/')[0].split('?')[0].split(':');
-      if (hostPort.length >= 2) {
-        server = hostPort[0];
-        port = int.tryParse(hostPort[1]) ?? 8388;
-      }
+    final authority = uriStr.split('?').first;
+    final atIndex = authority.lastIndexOf('@');
+    String credentials;
+    String hostPart;
+    bool encodedCredentials = false;
+    if (atIndex >= 0) {
+      final userPart = authority.substring(0, atIndex);
+      encodedCredentials = userPart.contains(':');
+      credentials = encodedCredentials ? userPart : safeBase64Decode(userPart);
+      hostPart = authority.substring(atIndex + 1);
     } else {
-      final decoded = safeBase64Decode(uriStr.split('?')[0]);
-      final atIdx = decoded.indexOf('@');
-      if (atIdx != -1) {
-        final up = decoded.substring(0, atIdx).split(':');
-        method = up[0];
-        password = up.sublist(1).join(':');
-        final hp = decoded.substring(atIdx + 1).split(':');
-        server = hp[0];
-        port = int.tryParse(hp[1]) ?? 8388;
-      }
+      final decoded = safeBase64Decode(authority);
+      final decodedAt = decoded.lastIndexOf('@');
+      if (decodedAt < 0) return null;
+      credentials = decoded.substring(0, decodedAt);
+      hostPart = decoded.substring(decodedAt + 1);
     }
-
+    final separator = credentials.indexOf(':');
+    if (separator < 0) return null;
+    final rawMethod = credentials.substring(0, separator);
+    final rawPassword = credentials.substring(separator + 1);
+    final method = encodedCredentials
+        ? Uri.decodeComponent(rawMethod)
+        : rawMethod;
+    final password = encodedCredentials
+        ? Uri.decodeComponent(rawPassword)
+        : rawPassword;
+    final hostUri = Uri.parse('ss://$hostPart');
+    final server = hostUri.host;
+    final port = hostUri.hasPort ? hostUri.port : 8388;
     if (server.isEmpty) return null;
     if (name.isEmpty) name = 'SS_${server}_$port';
 
@@ -475,12 +533,14 @@ class ManualProxyHelper {
     final mainParts = slashParts[0].split(':');
     if (mainParts.length < 6) return null;
 
-    final server = mainParts[0];
-    final port = int.tryParse(mainParts[1]) ?? 8388;
-    final protocol = mainParts[2];
-    final method = mainParts[3];
-    final obfs = mainParts[4];
-    final password = safeBase64Decode(mainParts[5]);
+    // The host may be an IPv6 literal; only the last five fields are fixed.
+    final offset = mainParts.length - 5;
+    final server = mainParts.take(offset).join(':');
+    final port = int.tryParse(mainParts[offset]) ?? 8388;
+    final protocol = mainParts[offset + 1];
+    final method = mainParts[offset + 2];
+    final obfs = mainParts[offset + 3];
+    final password = safeBase64Decode(mainParts[offset + 4]);
 
     String name = 'SSR_${server}_$port';
     String obfsParam = '';
@@ -522,9 +582,9 @@ class ManualProxyHelper {
 
   static Map<String, dynamic>? _parseTrojan(String rawUri) {
     final parsedUri = Uri.parse(rawUri);
-    final password = parsedUri.userInfo;
+    final password = Uri.decodeComponent(parsedUri.userInfo);
     final server = parsedUri.host;
-    final port = parsedUri.port == 0 ? 443 : parsedUri.port;
+    final port = parsedUri.hasPort ? parsedUri.port : 443;
     final name = parsedUri.fragment.isNotEmpty
         ? Uri.decodeComponent(parsedUri.fragment)
         : 'Trojan_${server}_$port';
@@ -542,7 +602,7 @@ class ManualProxyHelper {
       'port': port,
       'password': password,
       'udp': true,
-      'skip-cert-verify': true,
+      'skip-cert-verify': _allowsInsecure(query),
     };
 
     if (sni != null && sni.isNotEmpty) {
@@ -571,53 +631,17 @@ class ManualProxyHelper {
     return map;
   }
 
-  static Map<String, dynamic>? _parseTrojanGo(String rawUri) {
-    final parsedUri = Uri.parse(rawUri.replaceFirst('trojan-go://', 'http://'));
-    final password = parsedUri.userInfo;
-    final server = parsedUri.host;
-    final port = parsedUri.port == 0 ? 443 : parsedUri.port;
-    final name = parsedUri.fragment.isNotEmpty
-        ? Uri.decodeComponent(parsedUri.fragment)
-        : 'TrojanGo_${server}_$port';
-    final query = parsedUri.queryParameters;
-
-    final sni = query['sni'] ?? query['peer'];
-    final type = query['type']?.toLowerCase() ?? 'ws';
-    final host = query['host'];
-    final path = query['path'] ?? '/';
-
-    final map = <String, dynamic>{
-      'name': name,
-      'type': 'trojan',
-      'server': server,
-      'port': port,
-      'password': password,
-      'udp': true,
-      'skip-cert-verify': true,
-    };
-
-    if (sni != null && sni.isNotEmpty) map['sni'] = sni;
-    if (type == 'ws') {
-      map['network'] = 'ws';
-      map['ws-opts'] = {
-        'path': path,
-        if (host != null && host.isNotEmpty) 'headers': {'Host': host},
-      };
-    }
-    return map;
-  }
-
   static Map<String, dynamic>? _parseHysteria(String rawUri) {
-    final parsedUri = Uri.parse(rawUri.replaceFirst('hysteria://', 'http://'));
+    final parsedUri = Uri.parse(rawUri);
     final server = parsedUri.host;
-    final port = parsedUri.port == 0 ? 443 : parsedUri.port;
+    final port = parsedUri.hasPort ? parsedUri.port : 443;
     final name = parsedUri.fragment.isNotEmpty
         ? Uri.decodeComponent(parsedUri.fragment)
         : 'Hysteria_${server}_$port';
     final query = parsedUri.queryParameters;
 
     final auth = parsedUri.userInfo.isNotEmpty
-        ? parsedUri.userInfo
+        ? Uri.decodeComponent(parsedUri.userInfo)
         : (query['auth'] ?? query['auth_str'] ?? '');
     final up = query['up'] ?? '30 Mbps';
     final down = query['down'] ?? '100 Mbps';
@@ -638,18 +662,15 @@ class ManualProxyHelper {
       if (obfs != null && obfs.isNotEmpty) 'obfs': obfs,
       if (alpn != null && alpn.isNotEmpty) 'alpn': alpn.split(','),
       'protocol': protocol,
-      'skip-cert-verify': true,
+      'skip-cert-verify': _allowsInsecure(query),
     };
   }
 
   static Map<String, dynamic>? _parseHysteria2(String rawUri) {
-    final prefix = rawUri.startsWith('hysteria2://')
-        ? 'hysteria2://'
-        : 'hy2://';
-    final parsedUri = Uri.parse(rawUri.replaceFirst(prefix, 'http://'));
-    final password = parsedUri.userInfo;
+    final parsedUri = Uri.parse(rawUri);
+    final password = Uri.decodeComponent(parsedUri.userInfo);
     final server = parsedUri.host;
-    final port = parsedUri.port == 0 ? 443 : parsedUri.port;
+    final port = parsedUri.hasPort ? parsedUri.port : 443;
     final name = parsedUri.fragment.isNotEmpty
         ? Uri.decodeComponent(parsedUri.fragment)
         : 'Hysteria2_${server}_$port';
@@ -665,7 +686,7 @@ class ManualProxyHelper {
       'server': server,
       'port': port,
       'password': password,
-      'skip-cert-verify': true,
+      'skip-cert-verify': _allowsInsecure(query),
     };
 
     if (sni != null && sni.isNotEmpty) {
@@ -682,19 +703,19 @@ class ManualProxyHelper {
   }
 
   static Map<String, dynamic>? _parseTUIC(String rawUri) {
-    final parsedUri = Uri.parse(rawUri.replaceFirst('tuic://', 'http://'));
+    final parsedUri = Uri.parse(rawUri);
     final userInfo = parsedUri.userInfo;
     String uuid = '';
     String password = '';
     if (userInfo.contains(':')) {
-      final parts = userInfo.split(':');
-      uuid = parts[0];
-      password = parts[1];
+      final colon = userInfo.indexOf(':');
+      uuid = Uri.decodeComponent(userInfo.substring(0, colon));
+      password = Uri.decodeComponent(userInfo.substring(colon + 1));
     } else {
       uuid = userInfo;
     }
     final server = parsedUri.host;
-    final port = parsedUri.port == 0 ? 8443 : parsedUri.port;
+    final port = parsedUri.hasPort ? parsedUri.port : 8443;
     final name = parsedUri.fragment.isNotEmpty
         ? Uri.decodeComponent(parsedUri.fragment)
         : 'TUIC_${server}_$port';
@@ -715,7 +736,7 @@ class ManualProxyHelper {
       'congestion-controller': cc,
       'udp-relay-mode': udpRelay,
       'reduce-rtt': true,
-      'skip-cert-verify': true,
+      'skip-cert-verify': _allowsInsecure(query),
     };
 
     if (sni != null && sni.isNotEmpty) map['sni'] = sni;
@@ -726,58 +747,11 @@ class ManualProxyHelper {
     return map;
   }
 
-  static Map<String, dynamic>? _parseAmneziaWG(String rawUri) {
-    final prefix = rawUri.startsWith('awg://')
-        ? 'awg://'
-        : (rawUri.startsWith('amneziawg://') ? 'amneziawg://' : 'amnezia://');
-    final parsedUri = Uri.parse(rawUri.replaceFirst(prefix, 'http://'));
-    final privateKey = parsedUri.userInfo;
-    final server = parsedUri.host;
-    final port = parsedUri.port == 0 ? 51820 : parsedUri.port;
-    final name = parsedUri.fragment.isNotEmpty
-        ? Uri.decodeComponent(parsedUri.fragment)
-        : 'AmneziaWG_${server}_$port';
-    final query = parsedUri.queryParameters;
-
-    final publicKey = query['public_key'] ?? query['public-key'] ?? '';
-    final ip = query['ip'] ?? '10.0.0.2';
-    final jc = int.tryParse(query['jc'] ?? '4') ?? 4;
-    final jmin = int.tryParse(query['jmin'] ?? '40') ?? 40;
-    final jmax = int.tryParse(query['jmax'] ?? '70') ?? 70;
-    final s1 = int.tryParse(query['s1'] ?? '0') ?? 0;
-    final s2 = int.tryParse(query['s2'] ?? '0') ?? 0;
-    final h1 = int.tryParse(query['h1'] ?? '1') ?? 1;
-    final h2 = int.tryParse(query['h2'] ?? '2') ?? 2;
-    final h3 = int.tryParse(query['h3'] ?? '3') ?? 3;
-    final h4 = int.tryParse(query['h4'] ?? '4') ?? 4;
-
-    return <String, dynamic>{
-      'name': name,
-      'type': 'wireguard',
-      'server': server,
-      'port': port,
-      'ip': ip,
-      'public-key': publicKey,
-      'private-key': privateKey,
-      'udp': true,
-      'remote-dns-resolve': true,
-      'jc': jc,
-      'jmin': jmin,
-      'jmax': jmax,
-      's1': s1,
-      's2': s2,
-      'h1': h1,
-      'h2': h2,
-      'h3': h3,
-      'h4': h4,
-    };
-  }
-
   static Map<String, dynamic>? _parseWireGuard(String rawUri) {
-    final parsedUri = Uri.parse(rawUri.replaceFirst('wireguard://', 'http://'));
-    final privateKey = parsedUri.userInfo;
+    final parsedUri = Uri.parse(rawUri);
+    final privateKey = Uri.decodeComponent(parsedUri.userInfo);
     final server = parsedUri.host;
-    final port = parsedUri.port == 0 ? 51820 : parsedUri.port;
+    final port = parsedUri.hasPort ? parsedUri.port : 51820;
     final name = parsedUri.fragment.isNotEmpty
         ? Uri.decodeComponent(parsedUri.fragment)
         : 'WireGuard_${server}_$port';
@@ -815,20 +789,47 @@ class ManualProxyHelper {
   }
 
   static Map<String, dynamic>? _parseSnell(String rawUri) {
-    final parsedUri = Uri.parse(rawUri.replaceFirst('snell://', 'http://'));
+    final parsedUri = Uri.parse(rawUri);
     final server = parsedUri.host;
-    final port = parsedUri.port == 0 ? 443 : parsedUri.port;
+    final port = parsedUri.hasPort ? parsedUri.port : 443;
     final name = parsedUri.fragment.isNotEmpty
         ? Uri.decodeComponent(parsedUri.fragment)
         : 'Snell_${server}_$port';
     final query = parsedUri.queryParameters;
 
     final psk = parsedUri.userInfo.isNotEmpty
-        ? parsedUri.userInfo
+        ? Uri.decodeComponent(parsedUri.userInfo)
         : (query['psk'] ?? '');
-    final version = int.tryParse(query['version'] ?? '4') ?? 4;
-    final obfsMode = query['obfs'] ?? query['mode'];
+    final version = int.tryParse(query['version'] ?? '4');
+    final mode = query['mode'];
+    final obfsMode = query['obfs'] ?? (version == 6 ? null : mode);
     final obfsHost = query['host'];
+    if (server.isEmpty ||
+        psk.isEmpty ||
+        port < 1 ||
+        port > 65535 ||
+        version == null ||
+        version < 1 ||
+        version > 6 ||
+        (version < 3 && query['udp'] == 'true')) {
+      return null;
+    }
+    if (version == 6) {
+      final length = utf8.encode(psk).length;
+      if (length < 12 ||
+          length > 255 ||
+          obfsMode == 'http' ||
+          obfsMode == 'tls' ||
+          (mode != null &&
+              !const {
+                '',
+                'default',
+                'unshaped',
+                'unsafe-raw',
+              }.contains(mode))) {
+        return null;
+      }
+    }
 
     final map = <String, dynamic>{
       'name': name,
@@ -837,9 +838,14 @@ class ManualProxyHelper {
       'port': port,
       'psk': psk,
       'version': version,
+      if (version == 6 && mode != null && mode.isNotEmpty) 'mode': mode,
+      if (query['udp'] == 'true' || query['udp'] == 'false')
+        'udp': query['udp'] == 'true',
+      if (query['reuse'] == 'true' || query['reuse'] == 'false')
+        'reuse': query['reuse'] == 'true',
     };
 
-    if (obfsMode != null && obfsMode.isNotEmpty && obfsMode != 'off') {
+    if (obfsMode != null && !const {'', 'off', 'none'}.contains(obfsMode)) {
       map['obfs-opts'] = {
         'mode': obfsMode,
         if (obfsHost != null && obfsHost.isNotEmpty) 'host': obfsHost,
@@ -848,10 +854,56 @@ class ManualProxyHelper {
     return map;
   }
 
+  static Map<String, dynamic>? _parseMieru(String raw) {
+    final uri = Uri.parse(raw);
+    final credentials = uri.userInfo.indexOf(':');
+    final ports = uri.queryParametersAll['port'];
+    final protocols = uri.queryParametersAll['protocol'];
+    if (uri.host.isEmpty ||
+        credentials <= 0 ||
+        ports?.length != 1 ||
+        protocols?.length != 1) {
+      return null;
+    }
+    final query = uri.queryParameters;
+    final transport = protocols!.single.toUpperCase();
+    final port = ports!.single;
+    final name = query['profile'];
+    final password = Uri.decodeComponent(
+      uri.userInfo.substring(credentials + 1),
+    );
+    if (name == null ||
+        name.isEmpty ||
+        password.isEmpty ||
+        !validMieruPort(port) ||
+        (transport != 'TCP' && transport != 'UDP')) {
+      return null;
+    }
+    return {
+      'name': name,
+      'type': 'mieru',
+      'server': uri.host,
+      if (port.contains('-')) 'port-range': port else 'port': int.parse(port),
+      'transport': transport,
+      'username': Uri.decodeComponent(uri.userInfo.substring(0, credentials)),
+      'password': password,
+      'udp': query['udp'] != 'false',
+      for (final key in ['multiplexing', 'handshake-mode', 'traffic-pattern'])
+        if (query[key] case final String value) key: value,
+    };
+  }
+
+  static bool validMieruPort(String value) {
+    final ports = value.split('-').map(int.tryParse).toList();
+    return ports.length <= 2 &&
+        ports.every((port) => port != null && port >= 1 && port <= 65535) &&
+        ports.first! <= ports.last!;
+  }
+
   static Map<String, dynamic>? _parseSSH(String rawUri) {
-    final parsedUri = Uri.parse(rawUri.replaceFirst('ssh://', 'http://'));
+    final parsedUri = Uri.parse(rawUri);
     final server = parsedUri.host;
-    final port = parsedUri.port == 0 ? 22 : parsedUri.port;
+    final port = parsedUri.hasPort ? parsedUri.port : 22;
     final name = parsedUri.fragment.isNotEmpty
         ? Uri.decodeComponent(parsedUri.fragment)
         : 'SSH_${server}_$port';
@@ -859,12 +911,12 @@ class ManualProxyHelper {
 
     String user = 'root';
     String password = '';
-    if (userInfo.contains(':')) {
-      final parts = userInfo.split(':');
-      user = parts[0];
-      password = parts.sublist(1).join(':');
+    final separator = userInfo.indexOf(':');
+    if (separator >= 0) {
+      user = Uri.decodeComponent(userInfo.substring(0, separator));
+      password = Uri.decodeComponent(userInfo.substring(separator + 1));
     } else if (userInfo.isNotEmpty) {
-      user = userInfo;
+      user = Uri.decodeComponent(userInfo);
     }
 
     return <String, dynamic>{
@@ -878,19 +930,16 @@ class ManualProxyHelper {
   }
 
   static Map<String, dynamic>? _parseShadowTLS(String rawUri) {
-    final prefix = rawUri.startsWith('shadow-tls://')
-        ? 'shadow-tls://'
-        : 'shadowtls://';
-    final parsedUri = Uri.parse(rawUri.replaceFirst(prefix, 'http://'));
+    final parsedUri = Uri.parse(rawUri);
     final server = parsedUri.host;
-    final port = parsedUri.port == 0 ? 443 : parsedUri.port;
+    final port = parsedUri.hasPort ? parsedUri.port : 443;
     final name = parsedUri.fragment.isNotEmpty
         ? Uri.decodeComponent(parsedUri.fragment)
         : 'ShadowTLS_${server}_$port';
     final query = parsedUri.queryParameters;
 
     final password = parsedUri.userInfo.isNotEmpty
-        ? parsedUri.userInfo
+        ? Uri.decodeComponent(parsedUri.userInfo)
         : (query['password'] ?? '');
     final sni = query['sni'] ?? query['host'] ?? '';
     final version = int.tryParse(query['version'] ?? '3') ?? 3;
@@ -906,80 +955,6 @@ class ManualProxyHelper {
     };
   }
 
-  static Map<String, dynamic>? _parseJuicity(String rawUri) {
-    final parsedUri = Uri.parse(rawUri.replaceFirst('juicity://', 'http://'));
-    final server = parsedUri.host;
-    final port = parsedUri.port == 0 ? 443 : parsedUri.port;
-    final name = parsedUri.fragment.isNotEmpty
-        ? Uri.decodeComponent(parsedUri.fragment)
-        : 'Juicity_${server}_$port';
-    final query = parsedUri.queryParameters;
-
-    final userInfo = parsedUri.userInfo;
-    String uuid = '';
-    String password = '';
-    if (userInfo.contains(':')) {
-      final parts = userInfo.split(':');
-      uuid = parts[0];
-      password = parts[1];
-    } else {
-      uuid = userInfo;
-    }
-
-    final sni = query['sni'] ?? '';
-    final cc = query['congestion_control'] ?? 'bbr';
-    final allowInsecure =
-        query['allow_insecure'] == '1' || query['allow_insecure'] == 'true';
-
-    return <String, dynamic>{
-      'name': name,
-      'type': 'juicity',
-      'server': server,
-      'port': port,
-      'uuid': uuid,
-      'password': password,
-      if (sni.isNotEmpty) 'sni': sni,
-      'congestion-control': cc,
-      'allow-insecure': allowInsecure,
-    };
-  }
-
-  static Map<String, dynamic>? _parseNaive(String rawUri) {
-    final prefix = rawUri.startsWith('naive+https://')
-        ? 'naive+https://'
-        : 'naive://';
-    final parsedUri = Uri.parse(rawUri.replaceFirst(prefix, 'http://'));
-    final server = parsedUri.host;
-    final port = parsedUri.port == 0 ? 443 : parsedUri.port;
-    final name = parsedUri.fragment.isNotEmpty
-        ? Uri.decodeComponent(parsedUri.fragment)
-        : 'Naive_${server}_$port';
-    final userInfo = parsedUri.userInfo;
-
-    String user = '';
-    String password = '';
-    if (userInfo.contains(':')) {
-      final parts = userInfo.split(':');
-      user = parts[0];
-      password = parts[1];
-    } else {
-      user = userInfo;
-    }
-
-    return <String, dynamic>{
-      'name': name,
-      'type': 'http',
-      'server': server,
-      'port': port,
-      'username': user,
-      'password': password,
-      'tls': true,
-      'sni': server,
-      'skip-cert-verify': true,
-    };
-  }
-
-  /// anytls://password@host:port?sni=example.com&insecure=1#备注
   static Map<String, dynamic>? _parseAnyTls(String rawUri) {
     final uri = Uri.tryParse(rawUri);
     if (uri == null || uri.host.isEmpty) return null;
@@ -991,24 +966,21 @@ class ManualProxyHelper {
       'type': 'anytls',
       'server': uri.host,
       'port': uri.hasPort ? uri.port : 443,
-      'password': uri.userInfo,
+      'password': Uri.decodeComponent(uri.userInfo),
       'udp': true,
     };
     final sni = query['sni'] ?? query['peer'];
     if (sni != null && sni.isNotEmpty) result['sni'] = sni;
-    if (query['insecure'] == '1' || query['allowInsecure'] == '1') {
+    if (_allowsInsecure(query)) {
       result['skip-cert-verify'] = true;
     }
     return result;
   }
 
   static Map<String, dynamic>? _parseSocks5(String rawUri) {
-    final prefix = rawUri.startsWith('socks5://')
-        ? 'socks5://'
-        : (rawUri.startsWith('socks4://') ? 'socks4://' : 'socks://');
-    final parsedUri = Uri.parse(rawUri.replaceFirst(prefix, 'http://'));
+    final parsedUri = Uri.parse(rawUri);
     final server = parsedUri.host;
-    final port = parsedUri.port == 0 ? 1080 : parsedUri.port;
+    final port = parsedUri.hasPort ? parsedUri.port : 1080;
     final name = parsedUri.fragment.isNotEmpty
         ? Uri.decodeComponent(parsedUri.fragment)
         : 'SOCKS5_${server}_$port';
@@ -1021,15 +993,7 @@ class ManualProxyHelper {
       'port': port,
     };
 
-    if (userInfo.isNotEmpty) {
-      if (userInfo.contains(':')) {
-        final parts = userInfo.split(':');
-        map['username'] = parts[0];
-        map['password'] = parts[1];
-      } else {
-        map['username'] = userInfo;
-      }
-    }
+    _addUserInfo(map, userInfo);
 
     return map;
   }
@@ -1052,17 +1016,20 @@ class ManualProxyHelper {
       if (isHttps) 'tls': true,
     };
 
-    if (userInfo.isNotEmpty) {
-      if (userInfo.contains(':')) {
-        final parts = userInfo.split(':');
-        map['username'] = parts[0];
-        map['password'] = parts[1];
-      } else {
-        map['username'] = userInfo;
-      }
-    }
+    _addUserInfo(map, userInfo);
 
     return map;
+  }
+
+  static void _addUserInfo(Map<String, dynamic> map, String userInfo) {
+    if (userInfo.isEmpty) return;
+    final colon = userInfo.indexOf(':');
+    map['username'] = Uri.decodeComponent(
+      colon < 0 ? userInfo : userInfo.substring(0, colon),
+    );
+    if (colon >= 0) {
+      map['password'] = Uri.decodeComponent(userInfo.substring(colon + 1));
+    }
   }
 
   static Map<String, dynamic>? _parseDirect(String rawUri) {
@@ -1088,54 +1055,144 @@ class ManualProxyHelper {
 
   // --- Profile YAML Helpers ---
 
-  /// Reads profile YAML and extracts existing proxies as a List of Maps.
+  /// Reads source nodes without applying scripts or changing the running Core.
   static Future<List<Map<String, dynamic>>> getProfileProxies(
     Profile profile,
-  ) async {
-    try {
-      final file = await profile.getFile();
-      if (!await file.exists()) return [];
-      final content = await file.readAsString();
-      if (content.trim().isEmpty) return [];
+  ) async =>
+      (await getProfileNodes(profile)).map((node) => node.config).toList();
 
-      // 订阅 YAML 可能几百 KB 到几 MB，`loadYaml` 是同步 CPU 活；放在主
-      // isolate 上解析会让「打开节点管理」掉帧。丢到后台 isolate，只把
-      // 纯 Map/List 传回来。
-      final proxies = await compute(_parseProxiesYaml, content);
-      if (proxies.isNotEmpty) return proxies;
-    } catch (e) {
-      commonPrint.log('ManualProxyHelper.getProfileProxies error: $e');
+  static Future<List<ProfileNode>> getProfileNodes(
+    Profile profile, {
+    void Function(Set<String> names)? onReferences,
+  }) async {
+    final file = await profile.getFile();
+    final content = await file.readAsString();
+    if (content.trim().isEmpty) return [];
+    final Map config;
+    if (profile.ageSecretKey?.isNotEmpty == true) {
+      config = await clashCore.getConfig(
+        profile.id,
+        ageSecretKey: profile.ageSecretKey,
+      );
+      if (onReferences != null) {
+        onReferences(await compute(nodeReferences, config));
+      }
+    } else {
+      // Parse rule targets off the UI isolate along with the original YAML.
+      final parsed = await compute(_parseProfileNodeConfig, (
+        content,
+        onReferences != null,
+      ));
+      config = parsed.$1;
+      onReferences?.call(parsed.$2);
     }
-    return [];
+    final nodes = [
+      for (final node
+          in (config['proxies'] as List? ?? const []).whereType<Map>())
+        ProfileNode(Map<String, dynamic>.from(node)),
+    ];
+    // A refresh replaces the subscription YAML. Retired manual nodes remain
+    // available for deletion, but never re-enter the running configuration.
+    final retired = {
+      for (final node in nodes)
+        if (node.retired)
+          (node.name, node.config['type'].toString().toLowerCase()),
+    };
+    for (final entry in await _readManualStore(profile)) {
+      if (!_isRetired(entry)) continue;
+      final name = entry['name']?.toString() ?? '';
+      final type = entry['type'].toString().toLowerCase();
+      if (name.isNotEmpty && retired.add((name, type))) {
+        nodes.add(ProfileNode({'name': name, 'type': type}, storedOnly: true));
+      }
+    }
+    final providers = (config['proxy-providers'] as Map? ?? const {}).entries
+        .toList();
+    for (var start = 0; start < providers.length; start += 4) {
+      final batch = await Future.wait(
+        providers.skip(start).take(4).map((entry) async {
+          if (entry.value is! Map) {
+            throw FormatException(appLocalizations.uiProviderInvalid);
+          }
+          final loaded = await ClashCore.readProfileProviderNodes(
+            entry.value,
+            profile.id,
+            preferCache: true,
+          );
+          return [
+            for (final node in loaded)
+              ProfileNode(node, provider: entry.key.toString()),
+          ];
+        }),
+        eagerError: true,
+      );
+      nodes.addAll(batch.expand((nodes) => nodes));
+    }
+    return nodes;
   }
 
   /// Appends or updates proxies in a Profile's YAML file.
   static Future<Profile> addOrUpdateProxiesToProfile(
     Profile profile,
     List<Map<String, dynamic>> newProxies,
-  ) => profileFilesLock.synchronized(() async {
-    final file = File(await appPath.getProfilePath(profile.id));
-    final content = await file.exists() ? await file.readAsString() : '';
-    final merged = await _mergeProxies(content, newProxies);
-    final store = await _readManualStore(profile);
-    for (final proxy in newProxies) {
-      final name = proxy['name']?.toString() ?? '';
-      if (name.isEmpty) continue;
-      store.removeWhere((item) => item['name']?.toString() == name);
-      store.add(proxy);
-    }
-    return profile.saveFileWithString(merged, manualNodes: store);
-  });
+  ) => _editLock.synchronized(
+    () => _mergeProxies(profile, newProxies, remember: true),
+  );
 
-  static Future<String> _mergeProxies(
+  static Future<Profile> _mergeProxies(
+    Profile profile,
+    List<Map<String, dynamic>> newProxies, {
+    required bool remember,
+  }) async {
+    final file = await profile.getFile();
+    final content = await file.exists() ? await file.readAsString() : '';
+    final newYaml = await _mergeProxiesIntoYaml(content, newProxies);
+    List<Map<String, dynamic>>? nextStore;
+    if (remember) {
+      final store = await _readManualStore(profile);
+      for (final proxy in newProxies) {
+        final name = proxy['name']?.toString() ?? '';
+        if (name.isEmpty) continue;
+        store.removeWhere(
+          (e) => e['name']?.toString() == name && !_isRetired(e),
+        );
+        store.add(proxy);
+      }
+      nextStore = store;
+    }
+    return profile.saveFileWithString(
+      newYaml,
+      manualNodes: nextStore,
+      beforeWrite: () async {
+        if (await file.exists() && await file.readAsString() != content) {
+          throw StateError(
+            appLocalizations.domainConfigSaveFailed(appLocalizations.proxies),
+          );
+        }
+      },
+    );
+  }
+
+  static Future<String> _mergeProxiesIntoYaml(
     String content,
     List<Map<String, dynamic>> newProxies,
   ) async {
     Map<String, dynamic> configMap = {};
     if (content.trim().isNotEmpty) {
-      final loaded = loadYaml(content);
-      if (loaded is! Map) throw const FormatException('Invalid profile YAML');
-      configMap = deepConvertYamlMap(loaded);
+      try {
+        final loaded = loadYaml(content);
+        if (loaded is Map) {
+          configMap = deepConvertYamlMap(loaded);
+        } else {
+          throw const FormatException(
+            'Existing profile must be a configuration map',
+          );
+        }
+      } catch (_) {
+        throw const FormatException(
+          'Existing profile is not valid YAML; no nodes were saved',
+        );
+      }
     }
 
     // Ensure proxies list
@@ -1190,6 +1247,14 @@ class ManualProxyHelper {
     if (configMap['rules'] is! List && configMap['rule'] is! List) {
       configMap['rules'] = ['MATCH,PROXY'];
     }
+    ensureDefaultProxyTarget(configMap);
+    if (configMap['proxy-providers'] case final Map providers) {
+      separateProviderGroupNames(
+        configMap['proxy-groups'] as List,
+        providers,
+        currentProxies.whereType<Map>().map((node) => node['name'].toString()),
+      );
+    }
 
     return encodeYamlTask(configMap);
   }
@@ -1200,21 +1265,72 @@ class ManualProxyHelper {
   // 手动添加的节点以前直接写进订阅文件，而更新订阅是用下载内容**整体覆盖**
   // 那个文件，于是手动节点会静默消失。这里把它们另存一份，更新后再合并回去。
 
+  static Future<String> _manualStorePath(Profile profile) async {
+    final home = await appPath.homeDirPath;
+    checkedDataPathSegment(profile.id);
+    return '$home/manual_proxies_${profile.id}.json';
+  }
+
   static Future<List<Map<String, dynamic>>> _readManualStore(
     Profile profile,
   ) async {
-    final file = File(await appPath.getManualProxiesPath(profile.id));
-    if (!await file.exists()) return [];
-    final raw = jsonDecode(await file.readAsString()) as List;
-    return raw.cast<Map<String, dynamic>>().toList();
+    try {
+      final path = await _manualStorePath(profile);
+      final file = File(path);
+      if (!await file.exists()) return <Map<String, dynamic>>[];
+      final raw = jsonDecode(await file.readAsString());
+      if (raw is! List) return <Map<String, dynamic>>[];
+      return raw
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+    } catch (_) {
+      return <Map<String, dynamic>>[];
+    }
   }
 
   /// Merge into the pending download so the existing file survives a failure.
-  static Future<String> mergeSavedProxies(Profile profile, String content) async {
-    final store = await _readManualStore(profile);
+  static Future<String> mergeSavedProxies(
+    Profile profile,
+    String content,
+  ) async {
+    final store = await _readManualStore(profile)
+      ..removeWhere(_isRetired);
     if (store.isEmpty) return content;
-    return _mergeProxies(content, store);
+    return _mergeProxiesIntoYaml(content, store);
   }
+
+  /// 订阅更新后把手动节点补回去。没有手动节点时是空操作。
+  static Future<Profile> restoreManualProxies(Profile profile) =>
+      _editLock.synchronized(() async {
+        final store = await _readManualStore(profile)
+          ..removeWhere(_isRetired);
+        if (store.isEmpty) return profile;
+        return _mergeProxies(profile, store, remember: false);
+      });
+
+  static Future<int> deleteStoredLegacyNode(
+    Profile profile,
+    ProfileNode node,
+  ) => _editLock.synchronized(() async {
+    if (!node.storedOnly || !node.retired || !node.isEditable) return 0;
+    final store = await _readManualStore(profile);
+    final before = store.length;
+    store.removeWhere(
+      (entry) =>
+          entry['name'] == node.name &&
+          entry['type']?.toString().toLowerCase() == node.config['type'],
+    );
+    if (store.length == before) return 0;
+    // This is the only copy. A failed write must not claim success or
+    // truncate unrelated, still-supported entries in the same store.
+    await writeTextAtomically(
+      File(await _manualStorePath(profile)),
+      jsonEncode(store),
+      ownerOnly: true,
+    );
+    return before - store.length;
+  });
 
   static Future<Profile> deleteProxyFromProfile(
     Profile profile,
@@ -1231,10 +1347,12 @@ class ManualProxyHelper {
   /// 「已删除 N 个」——用户看到的就是"点了没反应，但提示说删了"。
   static Future<({Profile profile, int removed})> deleteProxiesFromProfile(
     Profile profile,
-    Set<String> proxyNames,
-  ) => profileFilesLock.synchronized(() async {
+    Set<String> proxyNames, {
+    String? expectedType,
+    Future<bool> Function()? stillCurrent,
+  }) => _editLock.synchronized(() async {
     if (proxyNames.isEmpty) return (profile: profile, removed: 0);
-    final file = File(await appPath.getProfilePath(profile.id));
+    final file = await profile.getFile();
     String content = await file.exists() ? await file.readAsString() : '';
     if (content.trim().isEmpty) return (profile: profile, removed: 0);
 
@@ -1248,23 +1366,147 @@ class ManualProxyHelper {
       return (profile: profile, removed: 0);
     }
 
-    final removed = removeProxiesFromConfig(configMap, proxyNames);
+    final original = configMap['proxies'];
+    if (original is! List) return (profile: profile, removed: 0);
+    // A refresh can replace a stale row while confirmation is open. A same
+    // name with another type is valid, though, and must survive a targeted
+    // deletion of the retired node.
+    if (expectedType != null &&
+        !original.whereType<Map>().any(
+          (proxy) =>
+              proxyNames.contains(proxy['name']) &&
+              proxy['type']?.toString().toLowerCase() ==
+                  expectedType.toLowerCase(),
+        )) {
+      return (profile: profile, removed: 0);
+    }
+    final storeFile = File(await _manualStorePath(profile));
+    final storeBefore = await storeFile.exists()
+        ? await storeFile.readAsString()
+        : null;
+    final removedLegacyNodes = <String>{};
+    final removed = removeProxiesFromConfig(
+      configMap,
+      proxyNames,
+      expectedType: expectedType,
+      removedLegacyNodes: removedLegacyNodes,
+    );
 
     // 一个都没删掉就别重写文件：写回去是同样的内容，只会让"没反应"更像没反应，
     // 还白白触发一次文件监听。
-    if (removed == 0) return (profile: profile, removed: 0);
+    if (removed == 0 ||
+        (stillCurrent != null && removed != proxyNames.length)) {
+      return (profile: profile, removed: 0);
+    }
+
+    String? storeAfter;
+    if (storeBefore != null) {
+      final deleted = {
+        for (final proxy in original.whereType<Map>())
+          if (proxyNames.contains(proxy['name']) &&
+              (expectedType == null ||
+                  proxy['type']?.toString().toLowerCase() ==
+                      expectedType.toLowerCase()))
+            proxy['name']: proxy,
+      };
+      try {
+        final store = jsonDecode(storeBefore);
+        if (store is! List) throw const FormatException();
+        final before = store.length;
+        final seen = <String>{};
+        store.removeWhere((entry) {
+          if (entry is! Map || entry['name'] is! String) return false;
+          final name = entry['name'] as String;
+          final source = deleted[name];
+          if (source == null) return false;
+          if (_isRetired(source) || _isRetired(entry)) {
+            return source['type'].toString().toLowerCase() ==
+                entry['type'].toString().toLowerCase();
+          }
+          if (stillCurrent != null &&
+              (!seen.add(name) || !nodeConfigEquality.equals(entry, source))) {
+            throw StateError(appLocalizations.nodeDeleteNoChange);
+          }
+          return true;
+        });
+        if (store.length != before) storeAfter = jsonEncode(store);
+      } on FormatException {
+        // Keep legacy single-item repair available without touching a damaged store.
+        if (stillCurrent != null) return (profile: profile, removed: 0);
+      }
+    }
 
     final newYaml = await encodeYamlTask(configMap);
-    final store = await _readManualStore(profile);
-    final initialLength = store.length;
-    store.removeWhere((item) => proxyNames.contains(item['name']?.toString()));
-    return (
-      profile: await profile.saveFileWithString(
+    final remaining = configMap['proxies'] as List;
+    final partialRepair =
+        removedLegacyNodes.length == removed &&
+        remaining.whereType<Map>().any(_isRetired);
+    if (partialRepair) {
+      // Core rejects retired protocols. Validate the rest of the profile,
+      // preserving all references; the stand-ins are never saved or applied.
+      final candidate = await encodeYamlTask({
+        ...configMap,
+        'proxies': [
+          for (final proxy in remaining)
+            if (proxy is Map && _isRetired(proxy))
+              {'name': proxy['name'], 'type': 'reject'}
+            else
+              proxy,
+        ],
+      });
+      final error = await clashCore.validateConfig(
+        candidate,
+        ageSecretKey: profile.ageSecretKey,
+      );
+      if (error.isNotEmpty) throw error;
+    }
+    final Profile updated;
+    var stagedManual = false;
+    try {
+      updated = await profile.saveFileWithString(
         newYaml,
-        manualNodes: initialLength == store.length ? null : store,
-      ),
-      removed: removed,
-    );
+        validate: !partialRepair,
+        beforeWrite: () async {
+          // Core validation can outlive a refresh or a changed chain binding.
+          if (stillCurrent != null) {
+            if (!await stillCurrent()) {
+              throw StateError(appLocalizations.nodeDeleteNoChange);
+            }
+            final currentStore = await storeFile.exists()
+                ? await storeFile.readAsString()
+                : null;
+            if (currentStore != storeBefore) {
+              throw StateError(appLocalizations.nodeDeleteNoChange);
+            }
+          }
+          if (await file.readAsString() != content) {
+            throw StateError(appLocalizations.nodeDeleteNoChange);
+          }
+          if (storeAfter != null) {
+            await writeTextAtomically(storeFile, storeAfter, ownerOnly: true);
+            stagedManual = true;
+          }
+        },
+      );
+    } catch (_) {
+      if (stagedManual) {
+        await writeTextAtomically(storeFile, storeBefore!, ownerOnly: true);
+      }
+      rethrow;
+    }
+    if (removedLegacyNodes.isNotEmpty) {
+      final overrides = NodeOverrideStore.instance;
+      await overrides.ensureLoaded();
+      for (final name in removedLegacyNodes) {
+        final nameStillExists = remaining.whereType<Map>().any(
+          (proxy) => proxy['name']?.toString() == name,
+        );
+        if (!nameStillExists && overrides.hasOverride(profile.id, name)) {
+          await overrides.clear(profile.id, name);
+        }
+      }
+    }
+    return (profile: updated, removed: removed);
   });
 
   /// 从一份 config map 里删掉这些节点，返回**真正删掉的数量**。
@@ -1275,29 +1517,61 @@ class ManualProxyHelper {
   @visibleForTesting
   static int removeProxiesFromConfig(
     Map<String, dynamic> configMap,
-    Set<String> proxyNames,
-  ) {
+    Set<String> proxyNames, {
+    String? expectedType,
+    Set<String>? removedLegacyNodes,
+  }) {
     if (proxyNames.isEmpty) return 0;
     var removed = 0;
+    final deletedLegacyNodes = <String>{};
     if (configMap['proxies'] is List) {
       final list = List<dynamic>.from(configMap['proxies'] as List);
       final before = list.length;
-      list.removeWhere(
-        (item) =>
-            item is Map && proxyNames.contains(item['name']?.toString()),
-      );
+      list.removeWhere((item) {
+        if (item is! Map || !proxyNames.contains(item['name']?.toString())) {
+          return false;
+        }
+        if (expectedType != null &&
+            item['type']?.toString().toLowerCase() !=
+                expectedType.toLowerCase()) {
+          return false;
+        }
+        if (_isRetired(item)) {
+          deletedLegacyNodes.add(item['name'].toString());
+        }
+        return true;
+      });
       removed = before - list.length;
       configMap['proxies'] = list;
     }
     if (removed == 0) return 0;
+    removedLegacyNodes?.addAll(deletedLegacyNodes);
 
+    final remainingNames = {
+      for (final item in configMap['proxies'] as List)
+        if (item is Map) item['name']?.toString(),
+    };
+    final removedReferences = proxyNames.difference(remainingNames);
     if (configMap['proxy-groups'] is List) {
       for (final g in configMap['proxy-groups']) {
         if (g is Map && g['proxies'] is List) {
           final pList = List<dynamic>.from(g['proxies'] as List);
-          pList.removeWhere(
-            (name) => proxyNames.contains(name?.toString()),
+          final hadLegacyNode = pList.any(
+            (name) =>
+                deletedLegacyNodes.contains(name?.toString()) &&
+                removedReferences.contains(name?.toString()),
           );
+          pList.removeWhere(
+            (name) => removedReferences.contains(name?.toString()),
+          );
+          if (hadLegacyNode &&
+              pList.isEmpty &&
+              g['include-all'] != true &&
+              g['include-all-proxies'] != true &&
+              g['include-all-providers'] != true &&
+              !(g['use'] is List && (g['use'] as List).isNotEmpty)) {
+            pList.add('REJECT');
+          }
           g['proxies'] = pList;
         }
       }
@@ -1325,34 +1599,19 @@ class ManualProxyHelper {
   }
 }
 
-/// 在后台 isolate 里解析订阅 YAML，只返回纯 Map/List。
-///
-/// `compute` 只接受顶层或静态函数，且入参出参必须能跨 isolate 传递——
-/// `YamlMap` / `YamlList` 不行，所以这里递归转成普通容器再返回。
-List<Map<String, dynamic>> _parseProxiesYaml(String content) {
-  final yaml = loadYaml(content);
-  if (yaml is! Map) return const <Map<String, dynamic>>[];
-  final raw = yaml['proxies'];
-  if (raw is! List) return const <Map<String, dynamic>>[];
-  final proxies = <Map<String, dynamic>>[];
-  for (final entry in raw) {
-    if (entry is Map) {
-      proxies.add(_toPlainMap(entry));
+(Map, Set<String>) _parseProfileNodeConfig((String, bool) input) {
+  final (content, collectReferences) = input;
+  try {
+    final yaml = loadYaml(content);
+    if (yaml is Map) {
+      final config = ManualProxyHelper.deepConvertYamlMap(yaml);
+      return (
+        config,
+        collectReferences ? nodeReferences(config) : const <String>{},
+      );
     }
+  } catch (_) {
+    // YAML parser exceptions include source lines, which may contain credentials.
   }
-  return proxies;
-}
-
-Map<String, dynamic> _toPlainMap(Map source) {
-  final result = <String, dynamic>{};
-  source.forEach((key, value) {
-    result[key.toString()] = _toPlainValue(value);
-  });
-  return result;
-}
-
-dynamic _toPlainValue(dynamic value) {
-  if (value is Map) return _toPlainMap(value);
-  if (value is List) return value.map(_toPlainValue).toList();
-  return value;
+  throw const FormatException('Existing profile must be a configuration map');
 }

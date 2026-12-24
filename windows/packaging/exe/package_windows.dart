@@ -7,6 +7,9 @@ import 'package:liquid_engine/liquid_engine.dart';
 import 'package:path/path.dart' as path;
 import 'package:yaml/yaml.dart';
 
+import 'portable_zip.dart';
+import 'installer_localizations.dart';
+
 void main(List<String> arguments) async {
   final parser = ArgParser()
     ..addOption('arch', allowed: ['amd64', 'arm64'], mandatory: true)
@@ -72,20 +75,6 @@ void main(List<String> arguments) async {
   final helperServiceName = isDev ? 'FluxoraDevHelperService' : 'FluxoraHelperService';
   final taskName = isDev ? 'Fluxora Dev' : 'Fluxora';
   
-  // Format locales - resolve file paths to absolute to avoid Inno Setup relative path issues
-  final packagingDir = path.absolute('windows/packaging/exe');
-  final locales = [];
-  if (makeConfig['locales'] != null) {
-    for (var locale in makeConfig['locales']) {
-      final fileVal = locale['file'] as String?;
-      locales.add({
-        'lang': locale['lang'],
-        // Extract just the filename and resolve against the packaging directory
-        'file': fileVal != null ? path.join(packagingDir, path.basename(fileVal)) : null,
-      });
-    }
-  }
-
   final variables = {
     'APP_ID': makeConfig['app_id'],
     'APP_NAME': makeConfig['app_name'],
@@ -100,7 +89,11 @@ void main(List<String> arguments) async {
     'INSTALL_DIR_NAME': '{autopf64}\\${makeConfig['display_name'] ?? 'Fluxora'}',
     'SOURCE_DIR': sourceDir,
     'OUTPUT_BASE_FILENAME': outputBaseName,
-    'LOCALES': locales,
+    ...installerLocaleVariables(
+      Directory.current,
+      makeConfig,
+      helperServiceName: helperServiceName,
+    ),
     'SETUP_ICON_FILE': path.absolute('windows/runner/resources/app_icon.ico'),
     'PRIVILEGES_REQUIRED': makeConfig['privileges_required'] ?? 'admin',
     'CORE_EXECUTABLE_NAME': coreExecutableName,
@@ -196,34 +189,8 @@ void main(List<String> arguments) async {
   }
 
   try {
-    final zipFile = File(targetZipPath);
-    if (zipFile.existsSync()) {
-      zipFile.deleteSync();
-    }
-
-    final tarResult = await Process.run('tar', [
-      '-a',
-      '-c',
-      '-f',
-      path.absolute(targetZipPath),
-      '*',
-    ], workingDirectory: sourceDir);
-
-    if (tarResult.exitCode == 0 && File(targetZipPath).existsSync()) {
-      print('Successfully generated portable ZIP using tar: $targetZipPath');
-    } else {
-      print('tar command failed, falling back to PowerShell Compress-Archive...');
-      final psCommand =
-          "Compress-Archive -Path '${path.join(sourceDir, '*')}' -DestinationPath '${path.absolute(targetZipPath)}' -Force";
-      final psResult = await Process.run('powershell', ['-NoProfile', '-Command', psCommand]);
-      if (psResult.exitCode == 0 && File(targetZipPath).existsSync()) {
-        print('Successfully generated portable ZIP using PowerShell: $targetZipPath');
-      } else {
-        print('Error generating portable ZIP: ${psResult.stderr}');
-      }
-    }
-  } catch (e) {
-    print('Error creating portable ZIP: $e');
+    await createPortableZip(Directory(sourceDir), File(targetZipPath));
+    print('Successfully generated portable ZIP: $targetZipPath');
   } finally {
     if (File(portableMarkerPath).existsSync()) {
       try {

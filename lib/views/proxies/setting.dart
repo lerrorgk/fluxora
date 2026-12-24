@@ -1,4 +1,5 @@
 import 'package:fluxora/common/common.dart';
+import 'package:fluxora/common/proxy_icon_sets.dart';
 import 'package:fluxora/enum/enum.dart';
 import 'package:fluxora/models/config.dart';
 import 'package:fluxora/providers/app.dart';
@@ -15,16 +16,16 @@ class ProxiesSetting extends StatelessWidget {
 
   IconData _getIconWithProxiesType(ProxiesType type) {
     return switch (type) {
-      ProxiesType.tab => Icons.view_carousel,
-      ProxiesType.list => Icons.view_list,
+      ProxiesType.tab => Icons.view_carousel_rounded,
+      ProxiesType.list => Icons.view_list_rounded,
     };
   }
 
   IconData _getIconWithProxiesSortType(ProxiesSortType type) {
     return switch (type) {
-      ProxiesSortType.none => Icons.sort,
-      ProxiesSortType.delay => Icons.network_ping,
-      ProxiesSortType.name => Icons.sort_by_alpha,
+      ProxiesSortType.none => Icons.sort_rounded,
+      ProxiesSortType.delay => Icons.network_ping_rounded,
+      ProxiesSortType.name => Icons.sort_by_alpha_rounded,
     };
   }
 
@@ -269,6 +270,71 @@ class ProxiesSetting extends StatelessWidget {
     );
   }
 
+  List<Widget> _buildIconSetSetting(BuildContext context) {
+    final title = context.l10n.uiBuiltInIconSets;
+    final servicesLabel = context.l10n.uiServiceIcons;
+    final clearLabel = context.l10n.uiClearCustomIcons;
+    bool sameMap(Map<String, String> a, Map<String, String> b) {
+      if (a.length != b.length) return false;
+      for (final entry in a.entries) {
+        if (b[entry.key] != entry.value) return false;
+      }
+      return true;
+    }
+
+    return generateSection(
+      plain: true,
+      title: title,
+      items: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Consumer(
+            builder: (_, ref, _) {
+              final iconMap = ref.watch(
+                proxiesStyleSettingProvider.select((state) => state.iconMap),
+              );
+              return Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                children: [
+                  SettingTextCard(
+                    servicesLabel,
+                    isSelected: sameMap(iconMap, ProxyIconSets.services),
+                    onPressed: () {
+                      ref
+                          .read(proxiesStyleSettingProvider.notifier)
+                          .updateState(
+                            (state) => state.copyWith(
+                              iconStyle: ProxiesIconStyle.standard,
+                              iconMap: ProxyIconSets.services,
+                              hasCustomizedStyle: true,
+                            ),
+                          );
+                    },
+                  ),
+                  SettingTextCard(
+                    clearLabel,
+                    isSelected: iconMap.isEmpty,
+                    onPressed: () {
+                      ref
+                          .read(proxiesStyleSettingProvider.notifier)
+                          .updateState(
+                            (state) => state.copyWith(
+                              iconMap: const {},
+                              hasCustomizedStyle: true,
+                            ),
+                          );
+                    },
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return SingleChildScrollView(
@@ -286,9 +352,7 @@ class ProxiesSetting extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      Localizations.localeOf(context).languageCode == 'zh'
-                          ? '卡片预览'
-                          : 'Card preview',
+                      context.l10n.uiCardPreview,
                       style: context.textTheme.labelLarge,
                     ),
                     const SizedBox(height: 12),
@@ -307,13 +371,7 @@ class ProxiesSetting extends StatelessWidget {
                                 child: SizedBox(
                                   height: getItemHeight(style.cardType),
                                   child: FluxoraProxyTile(
-                                    name:
-                                        Localizations.localeOf(
-                                              context,
-                                            ).languageCode ==
-                                            'zh'
-                                        ? '节点名称 · 0${index + 1}'
-                                        : 'Node · 0${index + 1}',
+                                    name: context.l10n.uiNode(index + 1),
                                     protocol: 'VLESS',
                                     compact: true,
                                     padding: const EdgeInsets.symmetric(
@@ -360,6 +418,21 @@ class ProxiesSetting extends StatelessWidget {
               children: [..._buildGroupStyleSetting()],
             ),
           ),
+          Consumer(
+            builder: (_, ref, child) {
+              final isList = ref.watch(
+                proxiesStyleSettingProvider.select(
+                  (state) => state.type == ProxiesType.list,
+                ),
+              );
+              return isList ? child! : const SizedBox.shrink();
+            },
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [..._buildIconSetSetting(context)],
+            ),
+          ),
           // One tap back to the default style. An imported backup can carry a
           // style the user does not recognise (the minimal grid reads as a
           // broken page), and hunting the individual switches is the wrong kind
@@ -371,7 +444,7 @@ class ProxiesSetting extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: generateSection(
                   plain: true,
-                  title: appLocalizations.reset,
+                  title: context.l10n.reset,
                   items: [
                     Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -379,12 +452,10 @@ class ProxiesSetting extends StatelessWidget {
                         alignment: Alignment.centerLeft,
                         child: TextButton.icon(
                           icon: const Icon(Icons.restart_alt_rounded, size: 18),
-                          label: Text(appLocalizations.reset),
+                          label: Text(context.l10n.reset),
                           onPressed: () async {
                             final res = await globalState.showMessage(
-                              message: TextSpan(
-                                text: appLocalizations.resetTip,
-                              ),
+                              message: TextSpan(text: context.l10n.resetTip),
                             );
                             if (res != true) return;
                             final iconMap =

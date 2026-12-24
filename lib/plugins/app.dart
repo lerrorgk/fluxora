@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:fluxora/common/app_localizations.dart';
 import 'package:fluxora/common/system.dart';
+import 'package:fluxora/l10n/intl/messages_all.dart' show initializeMessages;
+import 'package:fluxora/l10n/l10n.dart';
 import 'package:fluxora/models/models.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
@@ -9,14 +11,16 @@ import 'package:intl/intl.dart';
 class App {
   static App? _instance;
   late MethodChannel methodChannel;
-  Function()? onExit;
+  Future<void> Function(bool activityFinishing)? onExit;
+  Future<bool?>? _recentTaskUpdate;
+  bool? _recentTaskValue;
 
   App._internal() {
     methodChannel = const MethodChannel('app');
     methodChannel.setMethodCallHandler((call) async {
       switch (call.method) {
         case 'exit':
-          await onExit?.call();
+          await onExit?.call(call.arguments == true);
         case 'getText':
           try {
             return Intl.message(call.arguments as String);
@@ -39,6 +43,13 @@ class App {
         'style': style,
       }) ??
       false;
+
+  Future<void> setAppLocale(String? locale) async {
+    if (!system.isAndroid) return;
+    await methodChannel.invokeMethod<bool>('setAppLocale', {
+      'locale': locale ?? 'system',
+    });
+  }
 
   Future<bool?> moveTaskToBack() async {
     return await methodChannel.invokeMethod<bool>('moveTaskToBack');
@@ -78,6 +89,9 @@ class App {
     await methodChannel.invokeMethod<void>('openAppSettings');
   }
 
+  Future<String?> installApk(String path) async =>
+      await methodChannel.invokeMethod<String>('installApk', {'path': path});
+
   Future<bool> openFcmDiagnostics() async {
     if (!system.isAndroid) return false;
     return await methodChannel.invokeMethod<bool>('openFcmDiagnostics') ??
@@ -94,10 +108,12 @@ class App {
   Future<Uint8List?> getPackageIcon(
     String packageName, {
     bool forceRefresh = false,
+    bool defaultIfMissing = true,
   }) async {
     return await methodChannel.invokeMethod<Uint8List>('getPackageIcon', {
       'packageName': packageName,
       'forceRefresh': forceRefresh,
+      'defaultIfMissing': defaultIfMissing,
     });
   }
 
@@ -106,18 +122,52 @@ class App {
     return await methodChannel.invokeMethod<bool>('tip', {'message': message});
   }
 
+  /// A running service isolate can outlive a language change in the UI.
+  /// Resolve the shared native selection at display time, without changing
+  /// this isolate's default locale or the stored user setting.
+  Future<bool?> tipLocalized(String Function(AppLocalizations) message) async {
+    if (!system.isAndroid) return tip(message(appLocalizations));
+    final tag = await methodChannel.invokeMethod<String>('getAppLocale');
+    final canonical = Intl.canonicalizedLocale(tag ?? 'en');
+    final locale = canonical == 'zh_TW' ? 'zh_TC' : canonical;
+    await initializeMessages(locale);
+    return tip(Intl.withLocale(locale, () => message(appLocalizations)));
+  }
+
   Future<bool?> initShortcuts() async {
     return await methodChannel.invokeMethod<bool>('initShortcuts', {
-      'toggle': appLocalizations.toggle,
+      'toggle': appLocalizations.switchProxy,
       'start': appLocalizations.start,
       'stop': appLocalizations.stop,
     });
   }
 
   Future<bool?> updateExcludeFromRecents(bool value) async {
-    return await methodChannel.invokeMethod<bool>('updateExcludeFromRecents', {
-      'value': value,
-    });
+    final inFlight = _recentTaskUpdate;
+    if (inFlight != null && _recentTaskValue == value) return inFlight;
+
+    late final Future<bool?> request;
+    request = methodChannel
+        .invokeMethod<bool>('updateExcludeFromRecents', {'value': value})
+        .then(
+          (result) {
+            if (identical(_recentTaskUpdate, request)) {
+              _recentTaskUpdate = null;
+              _recentTaskValue = null;
+            }
+            return result;
+          },
+          onError: (Object error, StackTrace stackTrace) {
+            if (identical(_recentTaskUpdate, request)) {
+              _recentTaskUpdate = null;
+              _recentTaskValue = null;
+            }
+            Error.throwWithStackTrace(error, stackTrace);
+          },
+        );
+    _recentTaskUpdate = request;
+    _recentTaskValue = value;
+    return request;
   }
 
   Future<int> getSelfLastUpdateTime() async {

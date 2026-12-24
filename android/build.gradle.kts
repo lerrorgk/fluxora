@@ -10,6 +10,14 @@ val useAliyunMirror = System.getenv("CI") != "true"
 
 allprojects {
     repositories {
+        // Flutter engine artifacts live here; probing Maven Central first can
+        // abort resolution on HTTP 429 before Gradle reaches Flutter's repo.
+        exclusiveContent {
+            forRepository {
+                maven("${System.getenv("FLUTTER_STORAGE_BASE_URL") ?: "https://storage.googleapis.com"}/download.flutter.io")
+            }
+            filter { includeGroup("io.flutter") }
+        }
         if (useAliyunMirror) {
             maven("https://maven.aliyun.com/repository/google")
             maven("https://maven.aliyun.com/repository/public")
@@ -30,6 +38,14 @@ subprojects {
     }
 }
 subprojects {
+    if (name == "file_picker") {
+        pluginManager.withPlugin("com.android.library") {
+            // file_picker 8.3.7 pins API 34, while its lifecycle plugin requires API 36.
+            extensions.getByType<com.android.build.api.variant.LibraryAndroidComponentsExtension>().finalizeDsl {
+                it.compileSdk = 36
+            }
+        }
+    }
     project.evaluationDependsOn(":app")
 }
 

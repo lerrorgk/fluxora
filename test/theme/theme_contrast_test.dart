@@ -17,7 +17,9 @@ import 'package:fluxora/common/tokens/fluxora_colors.dart';
 /// Ratios are printed for the record; the assertions are the contract.
 double _channel(double v) {
   final c = v / 255.0;
-  return c <= 0.03928 ? c / 12.92 : math.pow((c + 0.055) / 1.055, 2.4).toDouble();
+  return c <= 0.03928
+      ? c / 12.92
+      : math.pow((c + 0.055) / 1.055, 2.4).toDouble();
 }
 
 double luminance(Color c) =>
@@ -50,10 +52,29 @@ String hex(Color c) =>
 void main() {
   final rows = <String>[];
 
+  test('Fluxora keeps the indigo brand and its light and dark surfaces', () {
+    expect(FluxoraColors.brandSeed, const Color(0xFF6366F1));
+    for (final brightness in Brightness.values) {
+      final fluxora = fluxoraSchemeFromSeed(
+        brightness: brightness,
+        seed: FluxoraColors.brandSeed,
+        variant: DynamicSchemeVariant.tonalSpot,
+      );
+      expect(fluxora.primary, FluxoraColorSet.of(brightness).primary);
+      expect(fluxora.secondary, FluxoraColorSet.of(brightness).secondary);
+    }
+    expect(FluxoraColors.dark.success, const Color(0xFF63D9A2));
+    expect(FluxoraColors.light.background, const Color(0xFFEAF0F9));
+    expect(FluxoraColors.light.surface, const Color(0xFFF4F7FF));
+    expect(FluxoraColors.dark.background, const Color(0xFF0A0C16));
+    expect(FluxoraColors.dark.surface, const Color(0xFF111422));
+    expect(FluxoraColors.dark.surfaceContainer, const Color(0xFF1A1E31));
+  });
+
   for (final brightness in Brightness.values) {
     final scheme = fluxoraSchemeFromSeed(
       brightness: brightness,
-      seed: FluxoraColors.fluxCyan,
+      seed: FluxoraColors.brandSeed,
       variant: DynamicSchemeVariant.tonalSpot,
     );
     final fluxora = FluxoraColorSet.of(brightness);
@@ -87,12 +108,24 @@ void main() {
         4.5,
       ),
       ('onPrimary / primary', scheme.onPrimary, scheme.primary, 4.5),
+      (
+        'onPrimaryContainer / primaryContainer',
+        scheme.onPrimaryContainer,
+        scheme.primaryContainer,
+        4.5,
+      ),
       ('error / surface', scheme.error, scheme.surface, 4.5),
       ('onError / error', scheme.onError, scheme.error, 4.5),
       ('success / surface', fluxora.success, scheme.surface, 4.5),
       ('warning / surface', fluxora.warning, scheme.surface, 4.5),
       ('info / surface', fluxora.info, scheme.surface, 4.5),
     ];
+    if (brightness == Brightness.dark) {
+      pairs.addAll([
+        ('secondary / surface', scheme.secondary, scheme.surface, 4.5),
+        ('tertiary / surface', scheme.tertiary, scheme.surface, 4.5),
+      ]);
+    }
 
     for (final (label, fg, bg, min) in pairs) {
       final ratio = contrast(fg, bg);
@@ -130,7 +163,10 @@ void main() {
 
     // A field edge is a *necessary* boundary: 3:1 after compositing. Computed at
     // registration time so the printed table contains it.
-    final borderComposite = alphaOver(fluxoraFieldBorder(scheme), scheme.surface);
+    final borderComposite = alphaOver(
+      fluxoraFieldBorder(scheme),
+      scheme.surface,
+    );
     final borderRatio = contrast(borderComposite, scheme.surface);
     rows.add(
       '${brightness.name.padRight(5)} ${'field border (composited)'.padRight(34)} '

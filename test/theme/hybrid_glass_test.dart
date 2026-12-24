@@ -22,7 +22,7 @@ ThemeData glassTestTheme(Brightness brightness, FluxoraSurfaceStyle style) =>
         fontFamily: 'HarmonyOS_Sans',
         colorScheme: fluxoraSchemeFromSeed(
           brightness: brightness,
-          seed: FluxoraColors.fluxCyan,
+          seed: FluxoraColors.brandSeed,
           variant: DynamicSchemeVariant.tonalSpot,
         ),
       ),
@@ -55,6 +55,39 @@ void main() {
   test('Classic returns the original theme with custom component settings', () {
     final base = ThemeData(dialogTheme: const DialogThemeData(elevation: 17));
     expect(fluxoraMaterialTheme(base, FluxoraSurfaceStyle.classic), same(base));
+  });
+
+  test('dark glass edges keep the brand tint and subtle opacity', () {
+    final scheme = glassTestTheme(
+      Brightness.dark,
+      FluxoraSurfaceStyle.classic,
+    ).colorScheme;
+    const strength = .55;
+    final fluxora = const FluxoraMaterial(
+      style: FluxoraSurfaceStyle.hybrid,
+      glassIntensity: strength,
+    ).border(scheme);
+    expect(fluxora.withValues(alpha: 1), scheme.primary.withValues(alpha: 1));
+    expect(fluxora.a, closeTo(.05925, 1e-12));
+    expect(fluxora.a, lessThan(.09));
+  });
+
+  test('Fluxora dark glass uses indigo light without a white rim', () {
+    final scheme = glassTestTheme(
+      Brightness.dark,
+      FluxoraSurfaceStyle.classic,
+    ).colorScheme;
+    const material = FluxoraMaterial(style: FluxoraSurfaceStyle.hybrid);
+    final sheen = material.sheen(scheme);
+    final topLight = sheen.colors.first;
+    final selection = material.selectionFill(scheme);
+
+    expect(topLight, scheme.primary.withValues(alpha: .06425));
+    expect(selection, scheme.primary.withValues(alpha: .20));
+    expect(
+      material.panelLight(scheme).colors.first,
+      scheme.primary.withValues(alpha: .14),
+    );
   });
 
   test(
@@ -291,15 +324,15 @@ void main() {
     );
     expect(builds, lessThan(30));
     expect(find.byType(BackdropFilter), findsNothing);
-    final context = tester.element(find.byType(OutlinedButton).first);
-    final button = tester.widget<OutlinedButton>(
-      find.byType(OutlinedButton).first,
+    final surface = find.descendant(
+      of: find.byType(CommonCard).first,
+      matching: find.byType(Material),
     );
-    expect(
-      button.style!.backgroundColor!.resolve({}),
-      Theme.of(context).colorScheme.surfaceContainer,
-    );
-    expect(button.style!.backgroundColor!.resolve({})!.a, 1);
+    final context = tester.element(surface);
+    final material = tester.widget<Material>(surface);
+    expect(find.byType(OutlinedButton), findsNothing);
+    expect(material.color, Theme.of(context).colorScheme.surfaceContainer);
+    expect(material.color!.a, 1);
     await tester.fling(find.byType(ListView), const Offset(0, -2200), 3000);
     await tester.pumpAndSettle();
     expect(builds, lessThan(180));

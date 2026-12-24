@@ -41,7 +41,7 @@ final class AppSettingProvider
   }
 }
 
-String _$appSettingHash() => r'2a3e6c9e8f289fa07bc8d6205b0994a59aa09ad3';
+String _$appSettingHash() => r'a2dfaed37881bbc5520b43480a834f953b181ddd';
 
 abstract class _$AppSetting extends $Notifier<AppSettingProps> {
   AppSettingProps build();
@@ -248,7 +248,7 @@ final class ThemeSettingProvider
   }
 }
 
-String _$themeSettingHash() => r'0b5620b696d73260d94f63cbfb65857acd2000f0';
+String _$themeSettingHash() => r'b4f35cc47a7e87083de68a6c32623d87f6c4d051';
 
 abstract class _$ThemeSetting extends $Notifier<ThemeProps> {
   ThemeProps build();
@@ -300,7 +300,7 @@ final class ProfilesProvider
   }
 }
 
-String _$profilesHash() => r'3203cc7de88b91fff86b79c75c2cacd8116fffb7';
+String _$profilesHash() => r'ddec17a7cc03705c317232b2e1dd9e40e264d5cf';
 
 abstract class _$Profiles extends $Notifier<List<Profile>> {
   List<Profile> build();
@@ -352,7 +352,7 @@ final class CurrentProfileIdProvider
   }
 }
 
-String _$currentProfileIdHash() => r'0c3e324e751aac1164da479e1796e826615bdcbe';
+String _$currentProfileIdHash() => r'7e9d394c3a5fea16d86c03d508fa8b9378b1ec0d';
 
 abstract class _$CurrentProfileId extends $Notifier<String?> {
   String? build();
@@ -872,7 +872,7 @@ final class ScriptStateProvider
   }
 }
 
-String _$scriptStateHash() => r'90c47887c733c81f90b00de4d7fc2b332e6e099b';
+String _$scriptStateHash() => r'034d41fd113b87e8ffd847795fff9f6e72b20977';
 
 abstract class _$ScriptState extends $Notifier<ScriptProps> {
   ScriptProps build();
@@ -924,7 +924,7 @@ final class PatchClashConfigProvider
   }
 }
 
-String _$patchClashConfigHash() => r'd9acdd0ace673fc1c1460b63d7a27c5787713c14';
+String _$patchClashConfigHash() => r'227d883982ce00cc1d311aeafbfe68c5af2c33cd';
 
 abstract class _$PatchClashConfig extends $Notifier<ClashConfig> {
   ClashConfig build();

@@ -5,6 +5,7 @@ import (
 	"context"
 	"core/state"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -26,6 +27,7 @@ import (
 	"github.com/metacubex/mihomo/component/age"
 	"github.com/metacubex/mihomo/component/geodata"
 	"github.com/metacubex/mihomo/component/mmdb"
+	"github.com/metacubex/mihomo/component/profile/cachefile"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/updater"
 	"github.com/metacubex/mihomo/config"
@@ -110,6 +112,7 @@ func handleInitClash(paramsString string) bool {
 	version = params.Version
 	if !isInit {
 		constant.SetHomeDir(params.HomeDir)
+		initTrafficHistory(params.HomeDir)
 		isInit = true
 	}
 	return isInit
@@ -121,8 +124,14 @@ func handleStartListener() bool {
 	if currentConfig == nil {
 		return false
 	}
+	wasRunning := isRunning
 	isRunning = true
-	updateListeners()
+	if err := updateListeners(); err != nil {
+		log.Errorln("[APP] failed to start listeners: %s", err)
+		isRunning = false
+		listener.StopListener()
+		return false
+	}
 	general := currentConfig.General
 	if (general.MixedPort > 0 && listener.GetPorts().MixedPort != general.MixedPort) ||
 		(!features.Android && general.Tun.Enable && !listener.GetTunConf().Enable) {
@@ -135,14 +144,28 @@ func handleStartListener() bool {
 
 	listener.SetTunnelListeners(true, currentConfig.Tunnels, tunnel.Tunnel)
 	resolver.ResetConnection()
+	if err := setMeshRunning(currentConfig, meshServiceReady()); err != nil {
+		isRunning = false
+		listener.StopListener()
+		return false
+	}
+	if !wasRunning {
+		trafficSessionBoundary()
+	}
 	return true
 }
 
 func handleStopListener() bool {
 	runLock.Lock()
 	defer runLock.Unlock()
+	retireDelayProbes()
+	isRunning = false
+	if !features.Android {
+		dns.SetServerEnabled(false)
+	}
 	stopListeners()
-	return true
+	checkpointTrafficHistory()
+	return setMeshRunning(currentConfig, false) == nil
 }
 
 func handleGetIsInit() bool {
@@ -152,20 +175,29 @@ func handleGetIsInit() bool {
 func handleForceGc(forceFreeOSMemory bool) {
 	go func() {
 		log.Infoln("[APP] Request force GC, forceFreeOSMemory=%t", forceFreeOSMemory)
-		runtime.GC()
 		if forceFreeOSMemory {
 			debug.FreeOSMemory()
+		} else {
+			runtime.GC()
 		}
 	}()
 }
 
 func handleShutdown() bool {
-	handleStopListener()
+	runLock.Lock()
+	defer runLock.Unlock()
+	isRunning = false
+	meshErr := setMeshRunning(currentConfig, false)
+	retireDelayProbes()
+	if !features.Android {
+		dns.SetServerEnabled(false)
+	}
+	stopListeners()
 	executor.Shutdown()
-	runtime.GC()
+	stopTrafficHistory()
 	debug.FreeOSMemory()
 	isInit = false
-	return true
+	return meshErr == nil
 }
 
 var shortIDRegexp = regexp.MustCompile(`(?m)(short-id\s*:\s*)([0-9a-fA-F]+)(\s*(?:$|[,\s#\}]))`)
@@ -211,10 +243,11 @@ func handleValidateConfig(params *ValidateConfigParams) string {
 	if err := doc.Decode(raw); err != nil {
 		return err.Error()
 	}
-	_, err = config.ParseRawConfig(raw)
+	candidate, err := config.ParseRawConfig(raw)
 	if err != nil {
 		return err.Error()
 	}
+	candidate.CloseMeshCandidates()
 	return ""
 }
 
@@ -252,6 +285,10 @@ func handleChangeProxy(data string, fn func(string string)) {
 			fn(err.Error())
 			return
 		}
+		if params == nil || params.GroupName == nil || params.ProxyName == nil {
+			fn("Missing group or node")
+			return
+		}
 		groupName := *params.GroupName
 		proxyName := *params.ProxyName
 		group, ok := tunnel.Proxies()[groupName]
@@ -273,6 +310,9 @@ func handleChangeProxy(data string, fn func(string string)) {
 		if err != nil {
 			fn(err.Error())
 			return
+		}
+		if params.Persist {
+			cachefile.Cache().SetSelected(groupName, proxyName)
 		}
 
 		fn("")
@@ -296,9 +336,10 @@ func handleGetTraffic() string {
 
 func handleGetTotalTraffic() string {
 	up, down := statistic.DefaultManager.TotalTraffic(state.CurrentState.OnlyStatisticsProxy)
-	traffic := map[string]int64{
-		"up":   up,
-		"down": down,
+	traffic := map[string]interface{}{
+		"up":             up,
+		"down":           down,
+		"historySession": trafficSessionBytes(),
 	}
 	data, err := json.Marshal(traffic)
 	if err != nil {
@@ -309,43 +350,113 @@ func handleGetTotalTraffic() string {
 }
 
 func handleResetTraffic() {
-	statistic.DefaultManager.ResetStatistic()
+	trafficCounterReset()
+}
+
+var delayTestSlots = make(chan struct{}, 50)
+
+func delayGroupMembers(groupName string) []constant.Proxy {
+	group, ok := tunnel.Proxies()[groupName].(*adapter.Proxy)
+	if !ok {
+		return nil
+	}
+	members, ok := group.ProxyAdapter.(interface{ GetProxies(bool) []constant.Proxy })
+	if !ok {
+		return nil
+	}
+	return members.GetProxies(false)
+}
+
+func findDelayProxy(name, groupName string) constant.Proxy {
+	if groupName != "" {
+		for _, proxy := range delayGroupMembers(groupName) {
+			if proxy.Name() == name {
+				return proxy
+			}
+		}
+		return nil
+	}
+	if proxy := tunnel.Proxies()[name]; proxy != nil {
+		return proxy
+	}
+	for _, provider := range tunnel.Providers() {
+		for _, proxy := range provider.Proxies() {
+			if proxy.Name() == name {
+				return proxy
+			}
+		}
+	}
+	return nil
+}
+
+func findDelayHop(hop DelayHop) constant.Proxy {
+	if hop.Name == "" {
+		return nil
+	}
+	if hop.Provider == "" {
+		return tunnel.Proxies()[hop.Name]
+	}
+	source := tunnel.Providers()[hop.Provider]
+	// Mihomo can reuse a removed provider's name for a group member list.
+	if source == nil || source.VehicleType() == cp.Compatible {
+		return nil
+	}
+	var target constant.Proxy
+	for _, proxy := range source.Proxies() {
+		if proxy.Name() == hop.Name {
+			if target != nil {
+				return nil // Ambiguous within this provider.
+			}
+			target = proxy
+		}
+	}
+	return target
 }
 
 func handleAsyncTestDelay(paramsString string, fn func(string)) {
-	mBatch.Go(paramsString, func() (bool, error) {
+	batch := currentDelayContext()
+	go func() {
+		select {
+		case delayTestSlots <- struct{}{}:
+		case <-batch.Done():
+			fn("")
+			return
+		}
+		defer func() { <-delayTestSlots }()
+
 		var params = &TestDelayParams{}
 		err := json.Unmarshal([]byte(paramsString), params)
 		if err != nil {
 			fn("")
-			return false, nil
+			return
 		}
 
 		expectedStatus, err := utils.NewUnsignedRanges[uint16]("")
 		if err != nil {
 			fn("")
-			return false, nil
+			return
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(params.Timeout))
+		ctx, cancel := context.WithTimeout(batch, time.Millisecond*time.Duration(params.Timeout))
 		defer cancel()
 
-		var proxy constant.Proxy
-		var exist bool
-		if proxy, exist = tunnel.Proxies()[params.ProxyName]; !exist {
-			for _, provider := range tunnel.Providers() {
-				for _, p := range provider.Proxies() {
-					if p.Name() == params.ProxyName {
-						proxy = p
-						exist = true
-						break
-					}
-				}
-				if exist {
-					break
-				}
-			}
+		// Read the selected configuration atomically with reload/stop. The batch
+		// is captured before queueing so queued work cannot probe a new profile.
+		runLock.Lock()
+		if ctx.Err() != nil {
+			runLock.Unlock()
+			fn("")
+			return
 		}
+		var proxy constant.Proxy
+		if params.Hop != nil {
+			proxy = findDelayHop(*params.Hop)
+			params.ProxyName = params.Hop.Name
+		} else {
+			proxy = findDelayProxy(params.ProxyName, params.GroupName)
+		}
+		defaultTestURL := constant.DefaultTestURL
+		runLock.Unlock()
 
 		delayData := &Delay{
 			Name: params.ProxyName,
@@ -355,29 +466,34 @@ func handleAsyncTestDelay(paramsString string, fn func(string)) {
 			delayData.Value = -1
 			data, _ := json.Marshal(delayData)
 			fn(string(data))
-			return false, nil
+			return
 		}
 
-		testUrl := constant.DefaultTestURL
+		testUrl := defaultTestURL
 
 		if params.TestUrl != "" {
 			testUrl = params.TestUrl
 		}
 		delayData.Url = testUrl
 
-		delay, err := proxy.URLTest(ctx, testUrl, expectedStatus)
+		var delay uint16
+		if params.Hop != nil {
+			delay, _, err = adapter.ProbeURL(ctx, proxy, testUrl, expectedStatus)
+		} else {
+			delay, err = proxy.URLTest(ctx, testUrl, expectedStatus)
+		}
 		if err != nil || delay == 0 {
 			delayData.Value = -1
+			delayData.TimedOut = errors.Is(err, context.DeadlineExceeded)
 			data, _ := json.Marshal(delayData)
 			fn(string(data))
-			return false, nil
+			return
 		}
 
 		delayData.Value = int32(delay)
 		data, _ := json.Marshal(delayData)
 		fn(string(data))
-		return false, nil
-	})
+	}()
 }
 
 func handleGetConnections() string {
@@ -392,21 +508,29 @@ func handleGetConnections() string {
 	return string(data)
 }
 
-func handleCloseConnections() bool {
+func handleGetConnectionCount() int {
 	runLock.Lock()
 	defer runLock.Unlock()
+	return statistic.DefaultManager.ConnectionCount()
+}
+
+func handleCloseConnections() bool {
 	closeConnections()
 	return true
 }
 
 func closeConnections() {
+	// Trackers own their connection lifecycle. Closing a transport can wait for
+	// a protocol worker; it must not hold the Core's configuration/start-stop lock.
+	// Snapshot first so a delayed cleanup does not also retire new connections.
+	var connections []statistic.Tracker
 	statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
-		err := c.Close()
-		if err != nil {
-			return false
-		}
+		connections = append(connections, c)
 		return true
 	})
+	for _, c := range connections {
+		_ = c.Close()
+	}
 }
 
 func handleResetConnections() bool {
@@ -417,8 +541,6 @@ func handleResetConnections() bool {
 }
 
 func handleCloseConnection(connectionId string) bool {
-	runLock.Lock()
-	defer runLock.Unlock()
 	c := statistic.DefaultManager.Get(connectionId)
 	if c == nil {
 		return false
@@ -927,17 +1049,14 @@ func init() {
 			Url:  url,
 			Name: name,
 		}
-		if delay == 0 {
-			delayData.Value = -1
-		} else {
-			delayData.Value = int32(delay)
-		}
+		delayData.Value = uiDelayValue(delay)
 		sendMessage(Message{
 			Type: DelayMessage,
 			Data: delayData,
 		})
 	}
 	statistic.DefaultRequestNotify = func(c statistic.Tracker) {
+		recordClosedTraffic(c)
 		sendMessage(Message{
 			Type: RequestMessage,
 			Data: c.Info(),
@@ -949,4 +1068,11 @@ func init() {
 			Data: providerName,
 		})
 	}
+}
+
+func uiDelayValue(delay uint16) int32 {
+	if delay == 0 || delay == ^uint16(0) {
+		return -1
+	}
+	return int32(delay)
 }

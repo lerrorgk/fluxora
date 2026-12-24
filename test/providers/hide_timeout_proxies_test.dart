@@ -1,7 +1,13 @@
 import 'package:fluxora/enum/enum.dart';
 import 'package:fluxora/models/models.dart';
+import 'package:fluxora/common/common.dart';
+import 'package:fluxora/providers/app.dart';
+import 'package:fluxora/providers/config.dart';
 import 'package:fluxora/providers/state.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fluxora/state.dart';
 
 /// RC.9 — `computeHideTimeout` unit tests.
 ///
@@ -32,15 +38,47 @@ void main() {
     SelectedMap selectedMap = const {},
     List<Group>? allGroups,
     String defaultTestUrl = defaultUrl,
+    bool overrideTestUrl = false,
   }) => computeHideTimeout(
     groups: groups,
     allGroups: allGroups ?? groups,
     delayMap: delayMap,
     selectedMap: selectedMap,
     defaultTestUrl: defaultTestUrl,
+    overrideTestUrl: overrideTestUrl,
   );
 
   group('RC.9 computeHideTimeout', () {
+    for (final ownDelay in [-1, 80]) {
+      test('policy filtering follows its own result $ownDelay', () {
+        final parent = mkGroup('Parent', [
+          mkProxy('keep'),
+          mkProxy('Balance', type: 'LoadBalance'),
+        ]);
+        final child = Group(
+          name: 'Balance',
+          type: GroupType.LoadBalance,
+          now: 'leaf',
+          all: [mkProxy('leaf')],
+        );
+        expect(
+          visibleNames(
+            run(
+              groups: [parent],
+              allGroups: [parent, child],
+              delayMap: {
+                defaultUrl: {
+                  'Balance': ownDelay,
+                  'leaf': ownDelay < 0 ? 40 : -1,
+                },
+              },
+            ),
+          ),
+          ownDelay < 0 ? ['keep'] : ['keep', 'Balance'],
+        );
+      });
+    }
+
     test('drops the proxies whose last probe timed out (negative)', () {
       final groups = [
         mkGroup('G', [mkProxy('ok'), mkProxy('dead')]),
@@ -149,6 +187,25 @@ void main() {
       );
     });
 
+    test('filters using the override URL when the group has its own URL', () {
+      final groups = [
+        mkGroup('G', [mkProxy('a'), mkProxy('b')], testUrl: otherUrl),
+      ];
+      expect(
+        visibleNames(
+          run(
+            groups: groups,
+            overrideTestUrl: true,
+            delayMap: {
+              otherUrl: {'a': -1, 'b': 80},
+              defaultUrl: {'a': 100, 'b': -1},
+            },
+          ),
+        ),
+        ['a'],
+      );
+    });
+
     test('falls back to the full member list instead of an empty group', () {
       final groups = [
         mkGroup('G', [mkProxy('a'), mkProxy('b')]),
@@ -207,5 +264,116 @@ void main() {
         ['first'],
       );
     });
+
+    test(
+      'visible group filtering tracks delay changes on an indexed config',
+      () {
+        globalState.config = const Config(themeProps: ThemeProps());
+        globalState.appState = AppState(
+          viewSize: Size.zero,
+          brightness: Brightness.dark,
+          version: 1,
+          requests: FixedList(10),
+          logs: FixedList(10),
+          traffics: FixedList(10),
+          totalTraffic: Traffic(),
+          systemUiOverlayStyle: const SystemUiOverlayStyle(),
+        );
+        final group = mkGroup('G', [mkProxy('selected'), mkProxy('candidate')]);
+        globalState.appState = globalState.appState.copyWith(groups: [group]);
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        container
+            .read(proxiesStyleSettingProvider.notifier)
+            .updateState((state) => state.copyWith(hideTimeoutProxies: true));
+        var visibleUpdates = 0;
+        final keepAlive = container.listen(
+          visibleGroupsStateProvider,
+          (_, _) => visibleUpdates++,
+        );
+        addTearDown(keepAlive.close);
+
+        final originalGroup = container
+            .read(visibleGroupsStateProvider)
+            .value
+            .single;
+        expect(originalGroup.all.map((proxy) => proxy.name), [
+          'selected',
+          'candidate',
+        ]);
+        final testUrl = globalState.config.appSetting.testUrl;
+        container
+            .read(delayDataSourceProvider.notifier)
+            .setDelay(Delay(url: testUrl, name: 'candidate', value: 50));
+        expect(
+          visibleUpdates,
+          0,
+          reason: 'successful probes do not change the timeout filter',
+        );
+        expect(
+          identical(
+            container.read(visibleGroupsStateProvider).value.single,
+            originalGroup,
+          ),
+          isTrue,
+          reason: 'successful probes should keep the visible group cacheable',
+        );
+        container
+            .read(delayDataSourceProvider.notifier)
+            .setDelay(Delay(url: testUrl, name: 'candidate', value: -1));
+        expect(
+          container
+              .read(visibleGroupsStateProvider)
+              .value
+              .single
+              .all
+              .map((proxy) => proxy.name),
+          ['selected'],
+        );
+        expect(visibleUpdates, 1);
+        container
+            .read(delayDataSourceProvider.notifier)
+            .setDelay(Delay(url: testUrl, name: 'candidate', value: 50));
+        expect(
+          container
+              .read(visibleGroupsStateProvider)
+              .value
+              .single
+              .all
+              .map((proxy) => proxy.name),
+          ['selected', 'candidate'],
+        );
+        expect(
+          visibleUpdates,
+          2,
+          reason: 'a timeout becoming reachable restores the filtered node',
+        );
+        container.read(delayDataSourceProvider.notifier).value = {
+          testUrl: {'candidate': -1},
+        };
+        expect(
+          container
+              .read(visibleGroupsStateProvider)
+              .value
+              .single
+              .all
+              .map((proxy) => proxy.name),
+          ['selected'],
+        );
+        expect(visibleUpdates, 3);
+        container.read(groupsProvider.notifier).value = [
+          mkGroup('G', [mkProxy('selected'), mkProxy('candidate')]),
+        ];
+        expect(
+          container
+              .read(visibleGroupsStateProvider)
+              .value
+              .single
+              .all
+              .map((proxy) => proxy.name),
+          ['selected'],
+        );
+      },
+    );
   });
 }

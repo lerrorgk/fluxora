@@ -1,7 +1,9 @@
 package executor
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -21,6 +23,7 @@ import (
 	mihomoHttp "github.com/metacubex/mihomo/component/http"
 	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/keepalive"
+	"github.com/metacubex/mihomo/component/mesh"
 	"github.com/metacubex/mihomo/component/profile"
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -80,19 +83,84 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 }
 
 // ApplyConfig dispatch configure to all parts without ExternalController
-func ApplyConfig(cfg *config.Config, force bool) {
+func ApplyConfig(cfg *config.Config, force bool) error {
+	return ApplyConfigWithCommit(cfg, force, nil)
+}
+
+// The owner drains identity runtimes only after all fallible configuration
+// acceptance, immediately before the committed proxy table is replaced.
+func ApplyConfigWithCommit(cfg *config.Config, force bool, beforeCommit func() error) error {
+	return ApplyConfigWithController(cfg, nil, force, beforeCommit, nil)
+}
+
+// Keep lifecycle acceptance, controller changes and rollback in the same
+// transaction so an external reload cannot displace an app-owned identity.
+func ApplyConfigWithController(cfg, previous *config.Config, force bool, beforeCommit func() error, applyController func(*config.Config) error) error {
 	mux.Lock()
 	defer mux.Unlock()
-	log.SetLevel(cfg.General.LogLevel)
-
-	tunnel.OnSuspend()
-
-	ca.ResetCertificate()
-	for _, c := range cfg.TLS.CustomTrustCert {
-		if err := ca.AddCertificate(c); err != nil {
-			log.Warnln("%s\nadd error: %s", c, err.Error())
+	if beforeCommit == nil {
+		requiresOwner := tunnel.RequiresAppLifecycle()
+		for _, p := range cfg.Proxies {
+			if node, ok := p.Adapter().(mesh.Managed); ok && node.MeshID() != "" {
+				requiresOwner = true
+				break
+			}
+		}
+		if requiresOwner {
+			return errors.New("managed node configuration requires the Fluxora lifecycle transaction; apply it in the app")
 		}
 	}
+	if applyController != nil {
+		if err := applyController(cfg); err != nil {
+			return err
+		}
+	}
+	finishReload := tunnel.BeginConfigReload()
+	defer finishReload()
+	err := applyConfig(cfg, force, beforeCommit)
+	if err != nil && applyController != nil {
+		controllerErr := applyController(previous)
+		var dnsErr error
+		if previous != nil {
+			dnsErr = updateDNS(previous.DNS, previous.General.IPv6)
+		} else {
+			dnsErr = updateDNS(&config.DNS{}, false)
+		}
+		if dnsErr == nil {
+			resolver.ResetConnection()
+		}
+		return errors.Join(err, controllerErr, dnsErr)
+	}
+	return err
+}
+
+func applyConfig(cfg *config.Config, force bool, beforeCommit func() error) error {
+	// Binding can fail. Keep the previous routes/resolvers until DNS accepts
+	// the candidate, before publishing the rest of a full configuration.
+	if err := updateDNS(cfg.DNS, cfg.General.IPv6); err != nil {
+		return err
+	}
+	if beforeCommit != nil {
+		previous := GetGeneral()
+		updateGeneral(cfg.General, false)
+		if err := beforeCommit(); err != nil {
+			updateGeneral(previous, false)
+			return err
+		}
+	}
+	log.SetLevel(cfg.General.LogLevel)
+
+	tunnel.OnConfigApplying()
+
+	roots := cfg.TLS.RootCAs
+	if roots == nil {
+		var invalid []error
+		roots, invalid = ca.NewCertPool(cfg.TLS.CustomTrustCert)
+		for _, err := range invalid {
+			log.Warnln("%s", err)
+		}
+	}
+	ca.SetCertPool(roots)
 
 	updateExperimental(cfg.Experimental)
 	updateUsers(cfg.Users)
@@ -102,7 +170,6 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
 	updateGeneral(cfg.General, true)
-	updateDNS(cfg.DNS, cfg.General.IPv6)
 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
 	// updateListeners(cfg.General, cfg.Listeners, force)
 	// updateTun(cfg.General) // tun should not care "force"
@@ -120,6 +187,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
+	return nil
 }
 
 func initInnerTcp() {
@@ -156,7 +224,7 @@ func GetGeneral() *config.General {
 		Mode:         tunnel.Mode(),
 		UnifiedDelay: adapter.UnifiedDelay.Load(),
 		LogLevel:     log.Level(),
-		IPv6:         !resolver.DisableIPv6,
+		IPv6:         !resolver.DisableIPv6.Load(),
 		Interface:    dialer.DefaultInterface.Load(),
 		RoutingMark:  int(dialer.DefaultRoutingMark.Load()),
 		GeoXUrl: config.GeoXUrl{
@@ -235,15 +303,30 @@ func updateNTP(c *config.NTP) {
 	}
 }
 
-func updateDNS(c *config.DNS, generalIPv6 bool) {
+// ReloadDNS installs the parsed resolver configuration with the current routing rules.
+func ReloadDNS(c *config.DNS, generalIPv6 bool) error {
+	mux.Lock()
+	defer mux.Unlock()
+	finishReload := tunnel.BeginConfigReload()
+	defer finishReload()
+	if err := updateDNS(c, generalIPv6); err != nil {
+		return err
+	}
+	resolver.ResetConnection()
+	return nil
+}
+
+func updateDNS(c *config.DNS, generalIPv6 bool) error {
 	if !c.Enable {
+		resolver.AndroidPrivateDNS.Store(false)
+		tunnel.UpdateAndroidPrivateDNS("")
 		resolver.DefaultResolver = nil
 		resolver.DefaultHostMapper = nil
 		resolver.DefaultService = nil
 		resolver.ProxyServerHostResolver = nil
 		resolver.DirectHostResolver = nil
 		dns.ReCreateServer("", nil, nil)
-		return
+		return nil
 	}
 
 	ipv6 := c.IPv6 && generalIPv6
@@ -265,13 +348,14 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 		CacheMaxSize:         c.CacheMaxSize,
 	})
 	m := dns.NewEnhancer(dns.EnhancerConfig{
-		IPv6:          ipv6,
-		EnhancedMode:  c.EnhancedMode,
-		FakeIPPool:    c.FakeIPPool,
-		FakeIPPool6:   c.FakeIPPool6,
-		FakeIPSkipper: c.FakeIPSkipper,
-		FakeIPTTL:     c.FakeIPTTL,
-		UseHosts:      c.UseHosts,
+		IPv6:                 ipv6,
+		EnhancedMode:         c.EnhancedMode,
+		FakeIPPool:           c.FakeIPPool,
+		FakeIPPool6:          c.FakeIPPool6,
+		FakeIPSkipper:        c.FakeIPSkipper,
+		FakeIPTTL:            c.FakeIPTTL,
+		UseHosts:             c.UseHosts,
+		FakeIPDisableMapping: c.FakeIPDisableMapping,
 	})
 
 	// reuse cache of old host mapper
@@ -280,8 +364,19 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 	}
 
 	s := dns.NewService(r, m)
+	lc := inbound.NewListenConfig()
+	lc.SetRouteMark(c.ListenRoutingMark)
+	if err := dns.ReCreateServerChecked(c.Listen, lc, s); err != nil {
+		return err
+	}
 
 	resolver.DefaultResolver = r
+	resolver.AndroidPrivateDNS.Store(c.AndroidPrivateDNS)
+	if c.AndroidPrivateDNS {
+		tunnel.UpdateAndroidPrivateDNS(c.AndroidPrivateDNSHost)
+	} else {
+		tunnel.UpdateAndroidPrivateDNS("")
+	}
 	resolver.DefaultHostMapper = m
 	resolver.DefaultService = s
 	resolver.UseSystemHosts = c.UseSystemHosts
@@ -298,9 +393,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 		resolver.DirectHostResolver = r.Resolver
 	}
 
-	lc := inbound.NewListenConfig()
-	lc.SetRouteMark(c.ListenRoutingMark)
-	dns.ReCreateServer(c.Listen, lc, s)
+	return nil
 }
 
 func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
@@ -312,6 +405,11 @@ func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvi
 }
 
 func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) {
+	for name, old := range tunnel.RuleProviders() {
+		if closer, ok := old.(io.Closer); ok && old != ruleProviders[name] {
+			_ = closer.Close()
+		}
+	}
 	tunnel.UpdateRules(rules, subRules, ruleProviders)
 }
 
@@ -379,17 +477,21 @@ func updateUpdater(cfg *config.Config) {
 
 //go:linkname temporaryUpdateGeneral github.com/metacubex/mihomo/config.temporaryUpdateGeneral
 func temporaryUpdateGeneral(general *config.General) func() {
+	// Candidate parsing temporarily changes shared defaults. Serialize it with
+	// other parses and applications so one rollback cannot undo another apply.
+	mux.Lock()
 	oldGeneral := GetGeneral()
 	updateGeneral(general, false)
 	return func() {
 		updateGeneral(oldGeneral, false)
+		mux.Unlock()
 	}
 }
 
 func updateGeneral(general *config.General, logging bool) {
 	tunnel.SetMode(general.Mode)
 	tunnel.SetFindProcessMode(general.FindProcessMode)
-	resolver.DisableIPv6 = !general.IPv6
+	resolver.DisableIPv6.Store(!general.IPv6)
 
 	dialer.SetTcpConcurrent(general.TCPConcurrent)
 	if logging && general.TCPConcurrent {
@@ -532,6 +634,7 @@ func updateIPTables(cfg *config.Config) {
 }
 
 func Shutdown() {
+	dns.ResetQueryEvents()
 	listener.Cleanup()
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()

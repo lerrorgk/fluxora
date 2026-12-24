@@ -56,12 +56,15 @@ ThemeData fluxoraMaterialTheme(
   double glassIntensity = .55,
   double glassClarity = .5,
   double motionIntensity = .5,
-  FluxoraVisualStyle visualStyle = FluxoraVisualStyle.fluxora,
+  String backgroundImage = '',
+  double backgroundBlur = .25,
+  double backgroundShade = .35,
+  double backgroundCardOpacity = .82,
 }) {
   if (style == FluxoraSurfaceStyle.classic &&
       motionStyle == FluxoraMotionStyle.system &&
       motionIntensity == .5 &&
-      visualStyle == FluxoraVisualStyle.fluxora) {
+      backgroundImage.isEmpty) {
     return base;
   }
   final material = FluxoraMaterial(
@@ -70,7 +73,10 @@ ThemeData fluxoraMaterialTheme(
     glassIntensity: glassIntensity,
     glassClarity: glassClarity,
     motionIntensity: motionIntensity,
-    visualStyle: visualStyle,
+    backgroundImage: backgroundImage,
+    backgroundBlur: backgroundBlur,
+    backgroundShade: backgroundShade,
+    backgroundCardOpacity: backgroundCardOpacity,
   );
   if (style == FluxoraSurfaceStyle.classic) {
     return base.copyWith(
@@ -80,32 +86,46 @@ ThemeData fluxoraMaterialTheme(
       ],
     );
   }
-  final original = base.colorScheme;
-  final scheme = original.surface == Colors.black || material.isObsidian
-      ? original
-      : original.copyWith(
-          surfaceContainerLow: Color.alphaBlend(
-            original.tertiary.withValues(alpha: .035),
-            original.surfaceContainerLow,
-          ),
-          surfaceContainer: Color.alphaBlend(
-            original.tertiary.withValues(alpha: .04),
-            original.surfaceContainer,
-          ),
-          surfaceContainerHigh: Color.alphaBlend(
-            original.primary.withValues(alpha: .025),
-            original.surfaceContainerHigh,
-          ),
-        );
+  final scheme = base.colorScheme;
   final side = BorderSide(color: material.border(scheme));
+  final field = base.inputDecorationTheme.copyWith(
+    filled: true,
+    fillColor: scheme.surfaceContainerLow,
+    border: const OutlineInputBorder(borderRadius: FluxoraRadius.fieldAll),
+    enabledBorder: OutlineInputBorder(
+      borderRadius: FluxoraRadius.fieldAll,
+      borderSide: BorderSide(color: fluxoraFieldBorder(scheme)),
+    ),
+    focusedBorder: OutlineInputBorder(
+      borderRadius: FluxoraRadius.fieldAll,
+      borderSide: BorderSide(color: scheme.primary, width: 2),
+    ),
+    disabledBorder: OutlineInputBorder(
+      borderRadius: FluxoraRadius.fieldAll,
+      borderSide: BorderSide(color: scheme.outlineVariant),
+    ),
+    errorBorder: OutlineInputBorder(
+      borderRadius: FluxoraRadius.fieldAll,
+      borderSide: BorderSide(color: scheme.error),
+    ),
+    focusedErrorBorder: OutlineInputBorder(
+      borderRadius: FluxoraRadius.fieldAll,
+      borderSide: BorderSide(color: scheme.error, width: 2),
+    ),
+  );
+  final menu = MenuStyle(
+    backgroundColor: WidgetStatePropertyAll(scheme.surfaceContainerHigh),
+    surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
+    shadowColor: WidgetStatePropertyAll(scheme.shadow.withValues(alpha: .16)),
+    elevation: const WidgetStatePropertyAll(FluxoraElevation.menu),
+    padding: const WidgetStatePropertyAll(EdgeInsets.all(6)),
+    shape: WidgetStatePropertyAll(
+      RoundedRectangleBorder(borderRadius: FluxoraRadius.menuAll, side: side),
+    ),
+  );
   return base.copyWith(
     colorScheme: scheme,
-    scaffoldBackgroundColor: Color.alphaBlend(
-      scheme.tertiary.withValues(
-        alpha: scheme.surface == Colors.black ? 0 : .035,
-      ),
-      scheme.surface,
-    ),
+    scaffoldBackgroundColor: scheme.surface,
     extensions: [
       ...base.extensions.values.where((e) => e is! FluxoraMaterial),
       material,
@@ -134,45 +154,73 @@ ThemeData fluxoraMaterialTheme(
     popupMenuTheme: base.popupMenuTheme.copyWith(
       color: scheme.surfaceContainerHigh,
       surfaceTintColor: Colors.transparent,
+      menuPadding: const EdgeInsets.all(6),
       shape: RoundedRectangleBorder(
-        borderRadius: FluxoraRadius.mdAll,
+        borderRadius: FluxoraRadius.menuAll,
         side: side,
+      ),
+    ),
+    menuTheme: MenuThemeData(style: menu),
+    dropdownMenuTheme: base.dropdownMenuTheme.copyWith(
+      menuStyle: menu,
+      inputDecorationTheme: field,
+    ),
+    menuButtonTheme: MenuButtonThemeData(
+      style: (base.menuButtonTheme.style ?? const ButtonStyle()).copyWith(
+        minimumSize: const WidgetStatePropertyAll(Size(44, 44)),
+        shape: const WidgetStatePropertyAll(
+          RoundedRectangleBorder(borderRadius: FluxoraRadius.listItemAll),
+        ),
+        side: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.focused)
+              ? BorderSide(color: scheme.primary, width: 2)
+              : BorderSide.none,
+        ),
+      ),
+    ),
+    inputDecorationTheme: field,
+    listTileTheme: base.listTileTheme.copyWith(
+      shape: const RoundedRectangleBorder(
+        borderRadius: FluxoraRadius.listItemAll,
+      ),
+    ),
+    segmentedButtonTheme: SegmentedButtonThemeData(
+      style: (base.segmentedButtonTheme.style ?? const ButtonStyle()).copyWith(
+        backgroundColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.selected)
+              ? scheme.secondaryContainer
+              : scheme.surfaceContainerLow,
+        ),
+        foregroundColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.disabled)
+              ? scheme.onSurface.withValues(alpha: .38)
+              : states.contains(WidgetState.selected)
+              ? scheme.onSecondaryContainer
+              : scheme.onSurfaceVariant,
+        ),
+        side: WidgetStateProperty.resolveWith(
+          (states) => BorderSide(
+            color: states.contains(WidgetState.focused)
+                ? scheme.primary
+                : scheme.outlineVariant,
+            width: states.contains(WidgetState.focused) ? 2 : 1,
+          ),
+        ),
+        minimumSize: const WidgetStatePropertyAll(Size(44, 44)),
       ),
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: (base.filledButtonTheme.style ?? const ButtonStyle()).copyWith(
-        backgroundBuilder: material.isObsidian && material.blurEnabled
-            ? (context, states, child) {
-                if (states.contains(WidgetState.disabled)) {
-                  return child ?? const SizedBox.shrink();
-                }
-                return Builder(
-                  builder: (context) {
-                    final shape = context
-                        .findAncestorWidgetOfExactType<Material>()
-                        ?.shape;
-                    return DecoratedBox(
-                      decoration: ShapeDecoration(
-                        shape: shape is OutlinedBorder
-                            ? shape.copyWith(side: BorderSide.none)
-                            : shape ?? const StadiumBorder(),
-                        gradient: const LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: [
-                            Color(0x2EFFFFFF),
-                            Colors.transparent,
-                            Color(0x14000000),
-                          ],
-                          stops: [0, .45, 1],
-                        ),
-                      ),
-                      child: child,
-                    );
-                  },
-                );
-              }
-            : null,
+        backgroundColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.disabled)
+              ? null
+              : material.actionFill(scheme),
+        ),
+        foregroundColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.disabled)
+              ? null
+              : material.onAction(scheme),
+        ),
         side: WidgetStateProperty.resolveWith(
           (states) => states.contains(WidgetState.disabled)
               ? null
@@ -187,17 +235,19 @@ ThemeData fluxoraMaterialTheme(
     ),
     appBarTheme: base.appBarTheme.copyWith(
       surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      scrolledUnderElevation: 0,
     ),
     snackBarTheme: base.snackBarTheme.copyWith(
       shape: RoundedRectangleBorder(
-        borderRadius: FluxoraRadius.mdAll,
+        borderRadius: FluxoraRadius.compactCardAll,
         side: BorderSide(color: scheme.onInverseSurface.withValues(alpha: .14)),
       ),
     ),
     tooltipTheme: base.tooltipTheme.copyWith(
       decoration: BoxDecoration(
         color: scheme.inverseSurface,
-        borderRadius: FluxoraRadius.smAll,
+        borderRadius: FluxoraRadius.tooltipAll,
         border: Border.all(
           color: scheme.onInverseSurface.withValues(alpha: .14),
         ),
@@ -234,13 +284,10 @@ ColorScheme fluxoraSchemeFromSeed({
   required Color seed,
   required DynamicSchemeVariant variant,
   bool followSeed = false,
-  FluxoraVisualStyle visualStyle = FluxoraVisualStyle.fluxora,
 }) {
   final fluxora = FluxoraColorSet.of(brightness);
   final seeded = ColorScheme.fromSeed(
-    seedColor: visualStyle == FluxoraVisualStyle.obsidian && !followSeed
-        ? const Color(0xFF526AE6)
-        : seed,
+    seedColor: seed,
     brightness: brightness,
     dynamicSchemeVariant: variant,
   );
@@ -252,28 +299,46 @@ ColorScheme fluxoraSchemeFromSeed({
   // roles in *both* modes — a red seed must not turn "failed" into something
   // that reads as the accent colour.
   if (followSeed) {
-    final scheme = seeded.copyWith(
-      error: fluxora.error,
-      onError: fluxora.onError,
-    );
-    return visualStyle == FluxoraVisualStyle.obsidian
-        ? _obsidianScheme(scheme)
-        : scheme;
+    return seeded.copyWith(error: fluxora.error, onError: fluxora.onError);
   }
 
-  final scheme = seeded.copyWith(
+  return seeded.copyWith(
+    primary: seed == FluxoraColors.brandSeed ? fluxora.primary : null,
+    onPrimary: seed == FluxoraColors.brandSeed ? fluxora.onPrimary : null,
+    primaryContainer: seed == FluxoraColors.brandSeed
+        ? fluxora.primaryContainer
+        : null,
+    onPrimaryContainer: seed == FluxoraColors.brandSeed
+        ? fluxora.onPrimaryContainer
+        : null,
+    secondary: seed == FluxoraColors.brandSeed ? fluxora.secondary : null,
+    onSecondary: seed == FluxoraColors.brandSeed ? fluxora.onSecondary : null,
+    secondaryContainer: seed == FluxoraColors.brandSeed
+        ? fluxora.secondaryContainer
+        : null,
+    onSecondaryContainer: seed == FluxoraColors.brandSeed
+        ? fluxora.onSecondaryContainer
+        : null,
+    tertiary: seed == FluxoraColors.brandSeed ? fluxora.tertiary : null,
+    onTertiary: seed == FluxoraColors.brandSeed ? fluxora.onTertiary : null,
+    tertiaryContainer: seed == FluxoraColors.brandSeed
+        ? fluxora.tertiaryContainer
+        : null,
+    onTertiaryContainer: seed == FluxoraColors.brandSeed
+        ? fluxora.onTertiaryContainer
+        : null,
     // Page canvas. The app shell paints `Material(color: colorScheme.surface)`
     // (`lib/pages/home.dart`), and `scaffoldBackgroundColor` also defaults to
-    // `surface` — so D4.2's "Background" (#F6F9FB / #0C1222) belongs here.
+    // `surface`, so the per-brightness Fluxora canvas belongs here.
     surface: fluxora.background,
     // Card / panel surfaces. `CommonCard` reads `surfaceContainerLow` (plain)
-    // and `surfaceContainer` (filled), so D4.2's "Surface" (#FFFFFF / #121A2B)
-    // lands on the container ladder.
+    // and `surfaceContainer` (filled), so both brightness ladders land here.
     surfaceContainerLowest: fluxora.surface,
     surfaceContainerLow: fluxora.surface,
     surfaceContainer: fluxora.surfaceContainer,
     surfaceContainerHigh: fluxora.surfaceContainerHigh,
     surfaceContainerHighest: fluxora.surfaceContainerHighest,
+    onSurface: fluxora.onSurface,
     // Lines.
     outline: fluxora.outline,
     outlineVariant: fluxora.outlineVariant,
@@ -281,27 +346,6 @@ ColorScheme fluxoraSchemeFromSeed({
     // they stay seed-derived (tracked as 01-B2 follow-up).
     error: fluxora.error,
     onError: fluxora.onError,
-  );
-  return visualStyle == FluxoraVisualStyle.obsidian
-      ? _obsidianScheme(scheme)
-      : scheme;
-}
-
-ColorScheme _obsidianScheme(ColorScheme scheme) {
-  final dark = scheme.brightness == Brightness.dark;
-  return scheme.copyWith(
-    surface: Color(dark ? 0xFF08090F : 0xFFF4F6FC),
-    surfaceDim: Color(dark ? 0xFF06070C : 0xFFE4E8F2),
-    surfaceBright: Color(dark ? 0xFF2A2D3D : 0xFFF9FAFE),
-    surfaceContainerLowest: Color(dark ? 0xFF101118 : 0xFFFFFFFF),
-    surfaceContainerLow: Color(dark ? 0xFF14151E : 0xFFFCFDFF),
-    surfaceContainer: Color(dark ? 0xFF1A1C29 : 0xFFF5F7FD),
-    surfaceContainerHigh: Color(dark ? 0xFF232638 : 0xFFEEF2FC),
-    surfaceContainerHighest: Color(dark ? 0xFF30344A : 0xFFE6ECF8),
-    onSurface: Color(dark ? 0xFFF2F3FA : 0xFF181B29),
-    onSurfaceVariant: Color(dark ? 0xFFBFC3D4 : 0xFF535B72),
-    outline: Color(dark ? 0xFF777C92 : 0xFF717A92),
-    outlineVariant: Color(dark ? 0xFF3B3E50 : 0xFFC8CDDE),
   );
 }
 

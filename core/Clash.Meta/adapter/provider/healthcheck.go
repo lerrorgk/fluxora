@@ -48,14 +48,17 @@ type HealthCheck struct {
 }
 
 func (hc *HealthCheck) process() {
-	ticker := time.NewTicker(hc.interval)
+	hc.mu.Lock()
+	interval := hc.interval
+	hc.mu.Unlock()
+	ticker := time.NewTicker(interval)
 	go hc.check()
 	for {
 		select {
 		case <-ticker.C:
 			lastTouch := hc.lastTouch.Load()
 			since := time.Since(lastTouch)
-			if !hc.lazy || since < hc.interval {
+			if !hc.lazy || since < interval {
 				hc.check()
 			} else {
 				log.Debugln("Skip once health check because we are lazy")
@@ -121,6 +124,8 @@ func splitAndAddFiltersToExtra(filter string, option *extraOption) {
 }
 
 func (hc *HealthCheck) auto() bool {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
 	return hc.interval != 0
 }
 
@@ -129,15 +134,25 @@ func (hc *HealthCheck) touch() {
 }
 
 func (hc *HealthCheck) check() {
-	if healthChecksPaused.Load() {
+	if hc.ctx.Err() != nil || healthChecksPaused.Load() {
 		return
 	}
 
 	_, _, _ = hc.singleDo.Do(func() (struct{}, error) {
+		// Updates can replace nodes or register group filters during a check.
+		// Snapshot under the short metadata lock, never hold it across networking.
 		hc.mu.Lock()
-		proxies := hc.proxies
+		proxies := append([]C.Proxy(nil), hc.proxies...)
+		extra := make(map[string]*extraOption, len(hc.extra))
+		for url, option := range hc.extra {
+			filters := make(map[string]struct{}, len(option.filters))
+			for filter := range option.filters {
+				filters[filter] = struct{}{}
+			}
+			extra[url] = &extraOption{expectedStatus: option.expectedStatus, filters: filters}
+		}
 		hc.mu.Unlock()
-		if len(proxies) == 0 || healthChecksPaused.Load() {
+		if len(proxies) == 0 || hc.ctx.Err() != nil || healthChecksPaused.Load() {
 			return struct{}{}, nil
 		}
 		id := utils.NewUUIDV4().String()
@@ -147,12 +162,12 @@ func (hc *HealthCheck) check() {
 
 		// execute default health check
 		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
-		hc.execute(b, proxies, hc.url, id, option)
+		hc.execute(b, hc.url, id, option, proxies)
 
 		// execute extra health check
-		if len(hc.extra) != 0 {
-			for url, option := range hc.extra {
-				hc.execute(b, proxies, url, id, option)
+		if len(extra) != 0 {
+			for url, option := range extra {
+				hc.execute(b, url, id, option, proxies)
 			}
 		}
 		_ = b.Wait()
@@ -161,7 +176,7 @@ func (hc *HealthCheck) check() {
 	})
 }
 
-func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid string, option *extraOption) {
+func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption, proxies []C.Proxy) {
 	url = strings.TrimSpace(url)
 	if len(url) == 0 {
 		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
@@ -178,11 +193,19 @@ func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid st
 				filters = append(filters, filter)
 			}
 
-			filterReg = regexp2.MustCompile(strings.Join(filters, "|"), regexp2.None)
+			var err error
+			filterReg, err = regexp2.Compile(strings.Join(filters, "|"), regexp2.None)
+			if err != nil {
+				log.Warnln("invalid health check filter regex for %s: %s", url, err)
+				return
+			}
 		}
 	}
 
 	for _, proxy := range proxies {
+		if hc.ctx.Err() != nil || healthChecksPaused.Load() {
+			return
+		}
 		// skip proxies that do not require health check
 		if filterReg != nil {
 			if match, _ := filterReg.MatchString(proxy.Name()); !match {
@@ -192,11 +215,31 @@ func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid st
 
 		p := proxy
 		b.Go(func() error {
-			ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
-			defer cancel()
+			if hc.ctx.Err() != nil {
+				return nil
+			}
 			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
-			_, _ = p.URLTest(ctx, url, expectedStatus)
-			log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, p.AliveForTestUrl(url), p.LastDelayForTestUrl(url), uid)
+			observation := runHealthProbe(
+				hc.ctx,
+				p,
+				url,
+				expectedStatus,
+				hc.timeout,
+			)
+			if hc.ctx.Err() != nil {
+				return nil
+			}
+			outcome := "success"
+			if observation.timedOut {
+				outcome = "timeout"
+			} else if observation.errorType != "" {
+				outcome = "error"
+			} else if observation.noDelay {
+				outcome = "no_delay_result"
+			} else if observation.cancelled {
+				outcome = "cancelled"
+			}
+			log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms queue_ms: %d probe_ms: %d wait_ms: %d coalesced: %t outcome: %s error_type: %s uid: {%s}", p.Name(), url, p.AliveForTestUrl(url), p.LastDelayForTestUrl(url), observation.queue.Milliseconds(), observation.probe.Milliseconds(), observation.elapsed.Milliseconds(), observation.coalesced, outcome, observation.errorType, uid)
 			return nil
 		})
 	}

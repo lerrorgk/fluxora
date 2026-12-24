@@ -1,4 +1,6 @@
-const commonDnsList = [
+import 'dart:io' show InternetAddress;
+
+const _publicDnsAddresses = {
   '223.5.5.5',
   '223.6.6.6',
   '119.29.29.29',
@@ -31,35 +33,95 @@ const commonDnsList = [
   '77.88.8.1',
   '156.154.70.1',
   '156.154.71.1',
+};
 
-  'alidns',
+const _publicDnsDomains = [
+  'dns.alidns.com',
   'doh.pub',
   'dot.pub',
   'dns.pub',
-  'dnspod',
-  'dns.baidu',
-
+  'doh.dnspod.cn',
+  'doh.360.cn',
+  'dns.baidu.com',
   'dns.google',
-  'cloudflare',
-  'quad9',
-  'opendns',
-  'nextdns',
-  'adguard',
-
-  'system',
+  'dns.google.com',
+  'cloudflare-dns.com',
+  'quad9.net',
+  'opendns.com',
+  'dns.nextdns.io',
+  'dns1.nextdns.io',
+  'dns2.nextdns.io',
+  'dns.adguard.com',
+  'dns-family.adguard.com',
+  'dns-unfiltered.adguard.com',
+  'adguard-dns.com',
 ];
 
-int hostSpecificity(String pattern) {
-  if (pattern.startsWith('+.')) return 2;
-  if (pattern.startsWith('.')) return 1;
-  if (pattern.contains('*')) return 0;
-  return 3;
+Uri? _dnsEndpoint(String value) {
+  if (value.contains('://')) return Uri.tryParse(value);
+  if (value.contains(':') && InternetAddress.tryParse(value) != null) {
+    return Uri(scheme: 'udp', host: value);
+  }
+  return Uri.tryParse('udp://$value');
+}
+
+String _dnsHost(Uri endpoint) {
+  final host = endpoint.host;
+  return host.endsWith('.') ? host.substring(0, host.length - 1) : host;
+}
+
+bool _isSystemDns(Uri endpoint) {
+  return switch (endpoint.scheme) {
+    'system' => true,
+    'dhcp' ||
+    'udp' ||
+    'tcp' ||
+    'tls' ||
+    'https' ||
+    'http' ||
+    'quic' => _dnsHost(endpoint) == 'system',
+    _ => false,
+  };
+}
+
+bool _isPublicDns(Uri endpoint) {
+  final host = _dnsHost(endpoint);
+  return switch (endpoint.scheme) {
+    'udp' || 'tcp' || 'tls' || 'https' || 'http' || 'quic' =>
+      _publicDnsAddresses.contains(host) ||
+          _publicDnsDomains.any(
+            (domain) => host == domain || host.endsWith('.$domain'),
+          ),
+    _ => false,
+  };
+}
+
+bool _usesDnsListener(Uri? endpoint, Uri? listener) {
+  if (endpoint == null ||
+      listener == null ||
+      !listener.hasPort ||
+      (endpoint.scheme != 'udp' && endpoint.scheme != 'tcp')) {
+    return false;
+  }
+  final port = endpoint.hasPort ? endpoint.port : 53;
+  if (port != listener.port) return false;
+
+  final host = _dnsHost(endpoint);
+  final listenHost = _dnsHost(listener);
+  if (host == listenHost) return true;
+  final address = InternetAddress.tryParse(host);
+  if (listenHost.isEmpty || listenHost == '0.0.0.0' || listenHost == '::') {
+    return host == 'localhost' || (address?.isLoopback ?? false);
+  }
+  return address != null && address == InternetAddress.tryParse(listenHost);
 }
 
 bool matchDomainPattern(String pattern, Iterable<String> domains) {
   pattern = pattern.toLowerCase();
 
-  if (!pattern.contains('*') && !pattern.startsWith('+.') && !pattern.startsWith('.')) {
+  if (!pattern.contains('*') &&
+      !pattern.startsWith('+.') &&
+      !pattern.startsWith('.')) {
     return domains.any((d) => d.toLowerCase() == pattern);
   }
 
@@ -67,12 +129,16 @@ bool matchDomainPattern(String pattern, Iterable<String> domains) {
 
   if (pattern.startsWith('+.')) {
     final suffix = pattern.substring(2);
-    return domainList.any((domain) => domain == suffix || domain.endsWith('.$suffix'));
+    return domainList.any(
+      (domain) => domain == suffix || domain.endsWith('.$suffix'),
+    );
   }
 
   if (pattern.startsWith('.')) {
     final suffix = pattern.substring(1);
-    return domainList.any((domain) => domain != suffix && domain.endsWith('.$suffix'));
+    return domainList.any(
+      (domain) => domain != suffix && domain.endsWith('.$suffix'),
+    );
   }
 
   final patternParts = pattern.split('.');
@@ -85,6 +151,86 @@ bool matchDomainPattern(String pattern, Iterable<String> domains) {
   });
 }
 
+/// Android accepts a provider hostname, never a URL, IP literal or rule syntax.
+String? normalizeAndroidPrivateDnsHost(String? value) {
+  if (value == null) return null;
+  final host = value.trim().toLowerCase().replaceFirst(RegExp(r'\.$'), '');
+  if (host.isEmpty ||
+      host.length > 253 ||
+      !host.contains('.') ||
+      InternetAddress.tryParse(host) != null) {
+    return null;
+  }
+  final label = RegExp(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$');
+  return host.split('.').every(label.hasMatch) ? host : null;
+}
+
+/// Keeps the strict provider out of fake-IP in blacklist, whitelist and rule modes.
+void applyPrivateDnsBypass(
+  Map<String, dynamic> rawConfig, [
+  String? privateDnsServerName,
+]) {
+  final host = normalizeAndroidPrivateDnsHost(privateDnsServerName);
+  if (host == null) return;
+  final dns = (rawConfig['dns'] as Map?)?.cast<String, dynamic>();
+  if (dns == null || dns['enhanced-mode']?.toString() != 'fake-ip') return;
+  final current = dns['fake-ip-filter-bypass'];
+  final bypass = current is List
+      ? current.map((item) => item.toString()).toList()
+      : <String>[];
+  if (!bypass.any((item) => normalizeAndroidPrivateDnsHost(item) == host)) {
+    bypass.add(host);
+  }
+  dns['fake-ip-filter-bypass'] = bypass;
+}
+
+/// Strict means all core queries use the configured authenticated DoT endpoint.
+/// This is a runtime overlay: subscription/script settings remain stored intact.
+/// Only the provider's own hostname uses physical-network DNS for bootstrap.
+void applyAndroidPrivateDnsServer(
+  Map<String, dynamic> rawConfig,
+  String serverName,
+) {
+  final host = normalizeAndroidPrivateDnsHost(serverName);
+  if (host == null) return;
+  final dns = Map<String, dynamic>.from(rawConfig['dns'] as Map? ?? const {});
+  final primary = 'tls://$host:853#DIRECT';
+  dns['enable'] = true;
+  dns['nameserver'] = [primary];
+  // Lazy fallback still sends queries elsewhere after failure, filtering or
+  // NODATA. Strict mode must fail visibly instead of changing DNS providers.
+  dns['fallback'] = <String>[];
+  dns.remove('fallback-filter');
+  dns.remove('fallback-lazy-query');
+  dns['respect-rules'] = false;
+  // A subscription default resolver can point back to this provider/listener
+  // or another proxy. Android's system client uses only physical DNS addresses.
+  dns['default-nameserver'] = ['system'];
+  dns['nameserver-policy'] = <String, dynamic>{
+    host: ['system'],
+  };
+  dns['proxy-server-nameserver'] = [primary];
+  dns['proxy-server-nameserver-policy'] = <String, dynamic>{
+    host: ['system'],
+  };
+  dns['direct-nameserver'] = [primary];
+  dns['direct-nameserver-follow-policy'] = true;
+  rawConfig['dns'] = dns;
+}
+
+/// This hostname rule covers mapped/sniffed DoT, not IP-only system traffic.
+/// Do not broaden it to all TCP/853: that would change unrelated proxy routes.
+void applyAndroidPrivateDnsRules(
+  Map<String, dynamic> config,
+  String? serverName,
+) {
+  final host = normalizeAndroidPrivateDnsHost(serverName);
+  if (host == null) return;
+  final rule = 'AND,((DOMAIN,$host),(NETWORK,TCP),(DST-PORT,853)),DIRECT';
+  final rules = config['rules'] as List? ?? const [];
+  config['rules'] = [rule, ...rules.where((item) => item != rule)];
+}
+
 String stripDnsSuffix(String dns) {
   final hashIndex = dns.indexOf('#');
   if (hashIndex == -1) return dns;
@@ -93,86 +239,31 @@ String stripDnsSuffix(String dns) {
   return dns.substring(0, hashIndex);
 }
 
-List<dynamic> applyHostsToProxies(List<dynamic> proxies, Map<String, dynamic>? hosts) {
-  if (hosts == null || hosts.isEmpty) return proxies;
-
-  final hostEntries = hosts.entries
-      .where((entry) =>
-          (entry.value is String && (entry.value as String).isNotEmpty) ||
-          (entry.value is List && (entry.value as List).isNotEmpty))
-      .toList()
-    ..sort((a, b) => hostSpecificity(b.key) - hostSpecificity(a.key));
-  if (hostEntries.isEmpty) return proxies;
-
-  String? targetOf(dynamic value) {
-    if (value is List) {
-      for (final item in value) {
-        if (item is String && item.isNotEmpty) return item;
-      }
-      return null;
-    }
-    return value is String && value.isNotEmpty ? value : null;
-  }
-
-  final resolveCache = <String, String>{};
-
-  String resolve(String server) {
-    final cached = resolveCache[server];
-    if (cached != null) return cached;
-
-    final seen = <String>{};
-    var current = server.toLowerCase();
-    var result = server;
-    while (seen.add(current)) {
-      MapEntry<String, dynamic>? entry;
-      for (final e in hostEntries) {
-        if (matchDomainPattern(e.key, [current])) {
-          entry = e;
-          break;
-        }
-      }
-      final target = entry == null ? null : targetOf(entry.value);
-      if (target == null) break;
-      result = target;
-      current = target.toLowerCase();
-    }
-    resolveCache[server] = result;
-    return result;
-  }
-
-  return proxies.map((proxy) {
-    if (proxy is! Map) return proxy;
-    final server = proxy['server'];
-    if (server is! String) return proxy;
-    final resolved = resolve(server);
-    return resolved == server ? proxy : {...proxy, 'server': resolved};
-  }).toList();
-}
-
 void applyDnsNodeOverride(
   Map<String, dynamic> rawConfig, {
   Map<String, dynamic>? originalDns,
-  Map<String, dynamic>? originalHosts,
+  bool keepSubscriptionPublicNodeResolvers = false,
+  bool preserveConfiguredResolvers = false,
 }) {
+  // Explicit user configuration takes precedence over subscription defaults.
+  if (preserveConfiguredResolvers) return;
   originalDns ??= {};
 
   final proxyServerNameservers =
       (originalDns['proxy-server-nameserver'] as List?)?.cast<String>() ?? [];
   final listenValue = originalDns['listen'];
-  final shouldRewriteByHosts = proxyServerNameservers.length == 1 &&
-      listenValue is String &&
-      listenValue.isNotEmpty &&
-      proxyServerNameservers.any(
-        (dns) => dns.toLowerCase().contains(listenValue.toLowerCase()),
-      );
-
+  final listener = listenValue is String ? _dnsEndpoint(listenValue) : null;
+  final dns = (rawConfig['dns'] as Map?)?.cast<String, dynamic>();
+  if (dns == null) return;
+  final newListenValue = dns['listen'];
+  final newListener = newListenValue is String
+      ? _dnsEndpoint(newListenValue)
+      : null;
+  bool usesLocalListener(Uri? endpoint) =>
+      _usesDnsListener(endpoint, listener) ||
+      _usesDnsListener(endpoint, newListener);
   final proxies = (rawConfig['proxies'] as List?) ?? const [];
-
-  final mappedProxies =
-      shouldRewriteByHosts ? applyHostsToProxies(proxies, originalHosts) : proxies;
-  if (!identical(mappedProxies, proxies)) {
-    rawConfig['proxies'] = mappedProxies;
-  }
+  // The core resolves hosts while retaining server names for TLS verification.
 
   final proxyDomains = <String>{};
   void collectServers(List<dynamic> list) {
@@ -185,56 +276,58 @@ void applyDnsNodeOverride(
   }
 
   collectServers(proxies);
-  if (shouldRewriteByHosts) {
-    collectServers(mappedProxies);
-  }
 
-  final commonDnsSet = commonDnsList.toSet();
-  if (shouldRewriteByHosts) {
-    commonDnsSet.add(listenValue);
-  }
-  final commonDnsRegex = RegExp(
-    commonDnsSet.map(RegExp.escape).join('|'),
-    caseSensitive: false,
-  );
-  bool isCommonDns(String dns) => commonDnsRegex.hasMatch(dns);
-
-  final privateDNS = <String>{};
-  for (final dns in [...(originalDns['nameserver'] as List? ?? const []), ...proxyServerNameservers]) {
-    final stripped = stripDnsSuffix(dns.toString());
-    if (stripped.isNotEmpty && !isCommonDns(stripped)) {
-      privateDNS.add(stripped);
+  final nodeResolvers = <String>{};
+  void collectResolver(String value, {required bool explicit}) {
+    final stripped = stripDnsSuffix(value.trim());
+    if (stripped.isEmpty) return;
+    final endpoint = _dnsEndpoint(stripped);
+    if (endpoint == null ||
+        _isSystemDns(endpoint) ||
+        (!(explicit && keepSubscriptionPublicNodeResolvers) &&
+            _isPublicDns(endpoint)) ||
+        usesLocalListener(endpoint)) {
+      return;
     }
+    nodeResolvers.add(stripped);
+  }
+
+  for (final dns in originalDns['nameserver'] as List? ?? const []) {
+    collectResolver(dns.toString(), explicit: false);
+  }
+  for (final dns in proxyServerNameservers) {
+    collectResolver(dns, explicit: true);
   }
 
   final originalPolicy = <String, dynamic>{
     ...?((originalDns['nameserver-policy'] as Map?)?.cast<String, dynamic>()),
-    ...?((originalDns['proxy-server-nameserver-policy'] as Map?)?.cast<String, dynamic>()),
+    ...?((originalDns['proxy-server-nameserver-policy'] as Map?)
+        ?.cast<String, dynamic>()),
   };
   final proxyServerPolicy = <String, dynamic>{};
   for (final entry in originalPolicy.entries) {
     if (!matchDomainPattern(entry.key, proxyDomains)) continue;
 
     final value = entry.value;
-    final strippedValue = value is List
-        ? value.map((item) => stripDnsSuffix(item.toString())).where((item) => item.isNotEmpty).toList()
-        : stripDnsSuffix(value.toString());
-    if (strippedValue is List && strippedValue.isEmpty) continue;
-
-    proxyServerPolicy[entry.key] = strippedValue;
+    final servers = (value is List ? value : [value])
+        .map((item) => stripDnsSuffix(item.toString().trim()))
+        .where(
+          (item) => item.isNotEmpty && !usesLocalListener(_dnsEndpoint(item)),
+        )
+        .toList();
+    if (servers.isEmpty) continue;
+    proxyServerPolicy[entry.key] = value is List ? servers : servers.single;
   }
 
-  final originalFakeIpFilter = (originalDns['fake-ip-filter'] as List?) ?? const [];
+  final originalFakeIpFilter =
+      (originalDns['fake-ip-filter'] as List?) ?? const [];
   final proxyFakeIpFilter = originalFakeIpFilter
       .where((pattern) => matchDomainPattern(pattern.toString(), proxyDomains))
       .map((pattern) => pattern.toString())
       .toList();
 
-  final dns = (rawConfig['dns'] as Map?)?.cast<String, dynamic>();
-  if (dns == null) return;
-
-  if (privateDNS.isNotEmpty) {
-    dns['proxy-server-nameserver'] = privateDNS.toList();
+  if (nodeResolvers.isNotEmpty) {
+    dns['proxy-server-nameserver'] = nodeResolvers.toList();
   }
   if (proxyServerPolicy.isNotEmpty) {
     dns['proxy-server-nameserver-policy'] = proxyServerPolicy;

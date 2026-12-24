@@ -1,3 +1,4 @@
+import 'package:fluxora/common/app_localizations.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -124,8 +125,8 @@ class PublicIpService {
       ];
     }
     return const [
-      'http://ip-api.com/json/?lang=zh-CN',
       'https://get.geojs.io/v1/ip/geo.json',
+      'http://ip-api.com/json/?lang=zh-CN',
       'https://api.ip.sb/cdn-cgi/trace',
     ];
   }
@@ -276,7 +277,9 @@ class PublicIpService {
       }
     }
 
-    return Result.error(lastErrorMessage ?? '所有公网 IP 查询源均未响应有效数据');
+    return Result.error(
+      lastErrorMessage ?? appLocalizations.uiIpSourcesUnavailable,
+    );
   }
 }
 

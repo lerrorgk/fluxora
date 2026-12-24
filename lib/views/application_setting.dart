@@ -1,4 +1,5 @@
 import 'package:fluxora/common/common.dart';
+import 'package:fluxora/plugins/app.dart';
 import 'package:fluxora/providers/config.dart';
 import 'package:fluxora/widgets/widgets.dart';
 import 'package:flutter/material.dart';
@@ -13,8 +14,8 @@ class CloseConnectionsItem extends ConsumerWidget {
       appSettingProvider.select((state) => state.closeConnections),
     );
     return ListItem.switchItem(
-      title: Text(appLocalizations.autoCloseConnections),
-      subtitle: Text(appLocalizations.autoCloseConnectionsDesc),
+      title: Text(context.l10n.autoCloseConnections),
+      subtitle: Text(context.l10n.autoCloseConnectionsDesc),
       delegate: SwitchDelegate(
         value: closeConnections,
         onChanged: (value) async {
@@ -36,8 +37,8 @@ class UsageItem extends ConsumerWidget {
       appSettingProvider.select((state) => state.onlyStatisticsProxy),
     );
     return ListItem.switchItem(
-      title: Text(appLocalizations.onlyStatisticsProxy),
-      subtitle: Text(appLocalizations.onlyStatisticsProxyDesc),
+      title: Text(context.l10n.onlyStatisticsProxy),
+      subtitle: Text(context.l10n.onlyStatisticsProxyDesc),
       delegate: SwitchDelegate(
         value: onlyStatisticsProxy,
         onChanged: (bool value) async {
@@ -61,8 +62,8 @@ class AutoLaunchItem extends ConsumerWidget {
       appSettingProvider.select((state) => state.autoLaunch),
     );
     return ListItem.switchItem(
-      title: Text(appLocalizations.autoLaunch),
-      subtitle: Text(appLocalizations.autoLaunchDesc),
+      title: Text(context.l10n.autoLaunch),
+      subtitle: Text(context.l10n.autoLaunchDesc),
       delegate: SwitchDelegate(
         value: autoLaunch,
         onChanged: (bool value) {
@@ -85,8 +86,8 @@ class AutoDelayTestItem extends ConsumerWidget {
       appSettingProvider.select((state) => state.smartDelayLaunch),
     );
     return ListItem.switchItem(
-      title: Text(appLocalizations.autoDelayTest),
-      subtitle: Text(appLocalizations.autoDelayTestDesc),
+      title: Text(context.l10n.autoDelayTest),
+      subtitle: Text(context.l10n.autoDelayTestDesc),
       delegate: SwitchDelegate(
         value: autoDelayTest,
         onChanged: (bool value) {
@@ -108,8 +109,8 @@ class SilentLaunchItem extends ConsumerWidget {
       appSettingProvider.select((state) => state.silentLaunch),
     );
     return ListItem.switchItem(
-      title: Text(appLocalizations.silentLaunch),
-      subtitle: Text(appLocalizations.silentLaunchDesc),
+      title: Text(context.l10n.silentLaunch),
+      subtitle: Text(context.l10n.silentLaunchDesc),
       delegate: SwitchDelegate(
         value: silentLaunch,
         onChanged: (bool value) {
@@ -131,8 +132,8 @@ class AutoRunItem extends ConsumerWidget {
       appSettingProvider.select((state) => state.autoRun),
     );
     return ListItem.switchItem(
-      title: Text(appLocalizations.autoRun),
-      subtitle: Text(appLocalizations.autoRunDesc),
+      title: Text(context.l10n.autoRun),
+      subtitle: Text(context.l10n.autoRunDesc),
       delegate: SwitchDelegate(
         value: autoRun,
         onChanged: (bool value) {
@@ -145,29 +146,61 @@ class AutoRunItem extends ConsumerWidget {
   }
 }
 
-class HiddenItem extends ConsumerWidget {
+class HiddenItem extends ConsumerStatefulWidget {
   const HiddenItem({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<HiddenItem> createState() => _HiddenItemState();
+}
+
+class _HiddenItemState extends ConsumerState<HiddenItem> {
+  bool _isApplying = false;
+
+  Future<void> _updateVisibility(bool value, bool previousValue) async {
+    if (_isApplying) return;
+    setState(() => _isApplying = true);
+    final settings = ref.read(appSettingProvider.notifier);
+    settings.updateState((state) => state.copyWith(hidden: value));
+    void restore() => settings.updateState(
+      (state) =>
+          state.hidden == value ? state.copyWith(hidden: previousValue) : state,
+    );
+    try {
+      final applied = await app.updateExcludeFromRecents(value);
+      if (applied == true) return;
+      restore();
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(appLocalizations.syncFailed)));
+    } catch (_) {
+      restore();
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(appLocalizations.syncFailed)));
+    } finally {
+      if (mounted) setState(() => _isApplying = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final hidden = ref.watch(
       appSettingProvider.select((state) => state.hidden),
     );
     return ListItem.switchItem(
-      title: Text(appLocalizations.exclude),
-      subtitle: Text(appLocalizations.excludeDesc),
+      title: Text(context.l10n.exclude),
+      subtitle: Text(context.l10n.excludeDesc),
       delegate: SwitchDelegate(
         value: hidden,
-        onChanged: (value) {
-          ref
-              .read(appSettingProvider.notifier)
-              .updateState((state) => state.copyWith(hidden: value));
-        },
+        onChanged: _isApplying
+            ? null
+            : (value) => _updateVisibility(value, hidden),
       ),
     );
   }
 }
-
 
 class ShowStartSwitchItem extends ConsumerWidget {
   const ShowStartSwitchItem({super.key});
@@ -178,8 +211,8 @@ class ShowStartSwitchItem extends ConsumerWidget {
       appSettingProvider.select((state) => state.showStartSwitch),
     );
     return ListItem.switchItem(
-      title: Text(appLocalizations.showStartSwitch),
-      subtitle: Text(appLocalizations.showStartSwitchDesc),
+      title: Text(context.l10n.showStartSwitch),
+      subtitle: Text(context.l10n.showStartSwitchDesc),
       delegate: SwitchDelegate(
         value: showStartSwitch,
         onChanged: (value) {
@@ -201,8 +234,8 @@ class AlwaysShowTitleBarItem extends ConsumerWidget {
       vpnSettingProvider.select((state) => state.alwaysShowTitleBar),
     );
     return ListItem.switchItem(
-      title: Text(appLocalizations.alwaysShowTitleBar),
-      subtitle: Text(appLocalizations.alwaysShowTitleBarDesc),
+      title: Text(context.l10n.alwaysShowTitleBar),
+      subtitle: Text(context.l10n.alwaysShowTitleBarDesc),
       delegate: SwitchDelegate(
         value: alwaysShowTitleBar,
         onChanged: (bool value) async {
@@ -226,8 +259,8 @@ class NavBarHapticFeedbackItem extends ConsumerWidget {
       appSettingProvider.select((state) => state.enableNavBarHapticFeedback),
     );
     return ListItem.switchItem(
-      title: Text(appLocalizations.navBarHapticFeedback),
-      subtitle: Text(appLocalizations.navBarHapticFeedbackDesc),
+      title: Text(context.l10n.navBarHapticFeedback),
+      subtitle: Text(context.l10n.navBarHapticFeedbackDesc),
       delegate: SwitchDelegate(
         value: enableNavBarHapticFeedback,
         onChanged: (value) {
@@ -251,8 +284,8 @@ class AutoCheckUpdateItem extends ConsumerWidget {
       appSettingProvider.select((state) => state.autoCheckUpdate),
     );
     return ListItem.switchItem(
-      title: Text(appLocalizations.autoCheckUpdate),
-      subtitle: Text(appLocalizations.autoCheckUpdateDesc),
+      title: Text(context.l10n.autoCheckUpdate),
+      subtitle: Text(context.l10n.autoCheckUpdateDesc),
       delegate: SwitchDelegate(
         value: autoCheckUpdate,
         onChanged: (bool value) {
@@ -277,8 +310,7 @@ class ApplicationSettingView extends StatelessWidget {
       const AutoDelayTestItem(),
       if (system.isAndroid) ...[HiddenItem()],
       if (system.isDesktop) ...[
-        if (system.isWindows || system.isLinux)
-          const AlwaysShowTitleBarItem(),
+        if (system.isWindows || system.isLinux) const AlwaysShowTitleBarItem(),
       ],
       const ShowStartSwitchItem(),
       if (system.isAndroid) ...[NavBarHapticFeedbackItem()],

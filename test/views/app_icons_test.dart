@@ -23,6 +23,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../support/render_capture.dart';
+import '../support/test_localizations.dart';
 
 class _IconPicker extends FilePicker {
   String? path;
@@ -103,6 +104,9 @@ void main() {
       UncontrolledProviderScope(
         container: container,
         child: MaterialApp(
+          locale: testLocale,
+          supportedLocales: testSupportedLocales,
+          localizationsDelegates: testLocalizationsDelegates,
           builder: (_, child) => RepaintBoundary(
             key: const ValueKey('icon-overlay-capture'),
             child: child,
@@ -130,7 +134,20 @@ void main() {
     await tester.ensureVisible(button);
     await tester.runAsync(() async {
       await tester.tap(button);
-      await Future<void>.delayed(Duration.zero);
+      await tester.pump();
+      // Config encoding runs on a real isolate, outside the widget fake clock.
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      final saving = find.descendant(
+        of: button,
+        matching: find.byType(CircularProgressIndicator),
+      );
+      while (saving.evaluate().isNotEmpty) {
+        if (DateTime.now().isAfter(deadline)) {
+          fail('Applying the icon did not finish');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await tester.pump();
+      }
     });
     await tester.pumpAndSettle();
   }
@@ -281,7 +298,20 @@ void main() {
     await tester.ensureVisible(outline);
     await tester.runAsync(() async {
       await tester.tap(outline);
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+      await tester.pump();
+      // Saving encodes on a real isolate; a fixed delay can race that work.
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      final saving = find.descendant(
+        of: outline,
+        matching: find.byType(CircularProgressIndicator),
+      );
+      while (saving.evaluate().isNotEmpty) {
+        if (DateTime.now().isAfter(deadline)) {
+          fail('Saving the notification icon did not finish');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await tester.pump();
+      }
     });
     await tester.pumpAndSettle();
     expect(
@@ -312,8 +342,23 @@ void main() {
     await tester.ensureVisible(outline);
     await tester.tap(outline);
     await tester.pump();
-    expect(tester.widget<ChoiceChip>(outline).selected, isTrue);
+    expect(
+      tester
+          .widget<ChoiceChip>(
+            find.descendant(of: outline, matching: find.byType(ChoiceChip)),
+          )
+          .selected,
+      isTrue,
+    );
     expect(find.byType(LinearProgressIndicator), findsNothing);
+    expect(
+      tester
+          .widget<ChoiceChip>(
+            find.descendant(of: outline, matching: find.byType(ChoiceChip)),
+          )
+          .showCheckmark,
+      isFalse,
+    );
     expect(
       find.descendant(
         of: outline,
@@ -358,7 +403,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(container.read(themeSettingProvider).notificationIconStyle, 'flow');
     expect(
-      find.textContaining('Notification icon update failed'),
+      find.text('Could not update the notification icon.'),
       findsOneWidget,
     );
   });
@@ -366,6 +411,13 @@ void main() {
   testWidgets('About follows the selected app artwork immediately', (
     tester,
   ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final previousPreviewState = globalState.isPre;
+    globalState.isPre = true;
+    addTearDown(() => globalState.isPre = previousPreviewState);
     globalState.packageInfo = PackageInfo(
       appName: 'Fluxora',
       packageName: 'io.fluxora.app',
@@ -376,10 +428,24 @@ void main() {
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
-        child: const MaterialApp(home: Scaffold(body: AboutView())),
+        child: MaterialApp(
+          locale: testLocale,
+          supportedLocales: testSupportedLocales,
+          localizationsDelegates: testLocalizationsDelegates,
+          home: Scaffold(body: AboutView()),
+        ),
       ),
     );
     await tester.pumpAndSettle();
+    final brandName = find.text('Fluxora');
+    final previewBadge = find.text('PRE');
+    expect(brandName, findsOneWidget);
+    expect(previewBadge, findsOneWidget);
+    final brandBounds = tester.getRect(brandName);
+    final badgeBounds = tester.getRect(previewBadge);
+    expect(badgeBounds.left, greaterThan(brandBounds.right));
+    expect(badgeBounds.top, lessThan(brandBounds.center.dy));
+    expect(badgeBounds.bottom, greaterThan(brandBounds.center.dy));
     for (final dark in [true, false]) {
       container
           .read(themeSettingProvider.notifier)
@@ -527,7 +593,10 @@ void main() {
       'official',
     ]);
     expect(container.read(themeSettingProvider).appIconStyle, 'official');
-    expect(find.textContaining('Unable to save'), findsOneWidget);
+    expect(
+      find.textContaining('Could not save the icon settings.'),
+      findsOneWidget,
+    );
   });
 
   testWidgets('unreadable Android selection disables apply and offers retry', (
@@ -575,7 +644,10 @@ void main() {
     await apply(tester);
     expect(container.read(themeSettingProvider).appIconStyle, 'aqua');
     expect(find.text('Current: Aqua · Light'), findsOneWidget);
-    expect(find.textContaining('ROLLBACK_FAILED'), findsOneWidget);
+    expect(
+      find.textContaining('Could not restore the previous icon settings.'),
+      findsOneWidget,
+    );
     expect(store.getString(configKey), isNull);
   });
 

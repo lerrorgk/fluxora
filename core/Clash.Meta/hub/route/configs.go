@@ -343,11 +343,9 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 	if general.AllowLan != nil {
 		listener.SetAllowLan(*general.AllowLan)
 	}
-
 	if general.BindAddress != nil {
 		listener.SetBindAddress(*general.BindAddress)
 	}
-
 	ports := listener.GetPorts()
 	if err := listener.ReCreateMixed(pointerOrDefault(general.MixedPort, ports.MixedPort), tunnel.Tunnel); err != nil {
 		listener.SetAllowLan(oldAllowLan)
@@ -403,7 +401,7 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if general.IPv6 != nil {
-		resolver.DisableIPv6 = !*general.IPv6
+		resolver.DisableIPv6.Store(!*general.IPv6)
 	}
 
 	render.NoContent(w, r)
@@ -456,7 +454,12 @@ func updateConfigs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	executor.ApplyConfig(cfg, force)
+	if err := executor.ApplyConfig(cfg, force); err != nil {
+		cfg.CloseMeshCandidates()
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, newError(err.Error()))
+		return
+	}
 	render.NoContent(w, r)
 }
 

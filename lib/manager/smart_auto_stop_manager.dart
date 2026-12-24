@@ -89,21 +89,22 @@ class _SmartAutoStopManagerState extends ConsumerState<SmartAutoStopManager> {
         }
       } catch (_) {}
     }
+    if (!mounted) return;
     final vpnProps = ref.read(vpnSettingProvider);
     if (!vpnProps.smartAutoStop) return;
     _debouncedCheckCurrentNetwork();
   }
 
   void _initConnectivityListener() {
-    _connectivitySubscription = Connectivity().onConnectivityChanged.listen((
-      results,
-    ) {
-      _onConnectivityChanged(results);
-    },
-    // P2.6-A: the connectivity EventChannel can deliver an error (e.g. no plugin
-    // implementation). Without a handler that becomes an unhandled async error —
-    // the same case `NetworkFingerprintProvider.start()` already guards.
-    onError: (_) {});
+    _connectivitySubscription = Connectivity().onConnectivityChanged.listen(
+      (results) {
+        _onConnectivityChanged(results);
+      },
+      // P2.6-A: the connectivity EventChannel can deliver an error (e.g. no plugin
+      // implementation). Without a handler that becomes an unhandled async error —
+      // the same case `NetworkFingerprintProvider.start()` already guards.
+      onError: (_) {},
+    );
   }
 
   void _onSettingsChanged() {
@@ -112,7 +113,6 @@ class _SmartAutoStopManagerState extends ConsumerState<SmartAutoStopManager> {
       // Feature disabled, if we were smart-stopped, resume.
       final isSmartStopped = ref.read(isSmartStoppedProvider);
       if (isSmartStopped) {
-        ref.read(isSmartStoppedProvider.notifier).set(false);
         _restartVpn();
       }
       return;
@@ -183,7 +183,7 @@ class _SmartAutoStopManagerState extends ConsumerState<SmartAutoStopManager> {
       if (shouldStop == null) return;
 
       commonPrint.log(
-        'SmartAutoStop: IPs=${candidateIps.join(",")}, Gateways=${candidateGateways.join(",")}, RuleMatch=$shouldStop, SmartStopped=$isSmartStopped',
+        'SmartAutoStop: RuleMatch=$shouldStop, SmartStopped=$isSmartStopped',
       );
 
       // Dedup: only act on state transitions
@@ -192,13 +192,11 @@ class _SmartAutoStopManagerState extends ConsumerState<SmartAutoStopManager> {
         final isRunning =
             ref.read(runTimeProvider) != null || globalState.isStart;
         if (isRunning) {
-          ref.read(isSmartStoppedProvider.notifier).set(true);
           commonPrint.log('Smart Auto Stop: Stopping ...');
           await _stopVpn();
         }
       } else if (!shouldStop && isSmartStopped) {
         // Need to resume
-        ref.read(isSmartStoppedProvider.notifier).set(false);
         commonPrint.log('Smart Auto Stop: Restarting ...');
         await _restartVpn();
       }
@@ -213,7 +211,7 @@ class _SmartAutoStopManagerState extends ConsumerState<SmartAutoStopManager> {
         if (ips.isNotEmpty) return ips;
       }
     } catch (e) {
-      commonPrint.log('Smart Auto Stop: Native IP error: $e');
+      commonPrint.log('Smart Auto Stop: Native IP error: ${e.runtimeType}');
     }
     // Fallback to Flutter layer
     final ip = await _getLocalIpAddress();
@@ -228,7 +226,9 @@ class _SmartAutoStopManagerState extends ConsumerState<SmartAutoStopManager> {
         if (gateways.isNotEmpty) return gateways;
       }
     } catch (e) {
-      commonPrint.log('Smart Auto Stop: Native gateway error: $e');
+      commonPrint.log(
+        'Smart Auto Stop: Native gateway error: ${e.runtimeType}',
+      );
     }
     return [];
   }
@@ -237,7 +237,9 @@ class _SmartAutoStopManagerState extends ConsumerState<SmartAutoStopManager> {
     try {
       return await utils.getLocalGateways();
     } catch (e) {
-      commonPrint.log('Smart Auto Stop: Desktop gateway error: $e');
+      commonPrint.log(
+        'Smart Auto Stop: Desktop gateway error: ${e.runtimeType}',
+      );
       return [];
     }
   }
@@ -250,8 +252,11 @@ class _SmartAutoStopManagerState extends ConsumerState<SmartAutoStopManager> {
     if (system.isAndroid) {
       // Android: Enable smart-stop mode (Blank notification)
       // This keeps the service alive but stops the VPN logic
-      await service?.setSmartStopped(true);
       await service?.smartStop();
+      final paused = await service?.isSmartStopped() ?? false;
+      if (!mounted) return;
+      ref.read(isSmartStoppedProvider.notifier).set(paused);
+      if (!paused) return;
 
       // Update Dart state to look "stopped"
       globalState.startTime = null;
@@ -262,21 +267,34 @@ class _SmartAutoStopManagerState extends ConsumerState<SmartAutoStopManager> {
     } else {
       // Desktop: Full stop
       await globalState.appController.updateStatus(false);
+      if (mounted) ref.read(isSmartStoppedProvider.notifier).set(true);
     }
   }
 
   Future<void> _restartVpn() async {
     if (system.isAndroid) {
       // Android: Resume from smart-stop mode
-      await service?.setSmartStopped(false);
-      await service?.smartResume();
-
-      globalState.startTime = DateTime.now();
-      ref.read(runTimeProvider.notifier).value = 0;
+      final native = service;
+      if (native == null) return;
+      final accepted = await native.smartResume();
+      final paused = await native.isSmartStopped();
+      if (!mounted) return;
+      ref.read(isSmartStoppedProvider.notifier).set(paused);
+      if (accepted != true) return;
+      final state = await native.waitForSettledRunState(
+        timeout: const Duration(seconds: 15),
+      );
+      if (!mounted || state != 'START' || !await native.getStatus()) return;
+      if (!mounted) return;
+      globalState.startTime ??= DateTime.now();
+      if (ref.read(runTimeProvider) == null) {
+        ref.read(runTimeProvider.notifier).value = 0;
+      }
       globalState.appController.addCheckIpNumDebounce();
     } else {
       // Desktop: Full start
       await globalState.appController.updateStatus(true);
+      if (mounted) ref.read(isSmartStoppedProvider.notifier).set(false);
     }
   }
 

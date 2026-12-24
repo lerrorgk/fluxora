@@ -156,7 +156,7 @@ enum ResultType {
   error,
 }
 
-enum AppMessageType { log, delay, request, loaded, speedTest }
+enum AppMessageType { log, delay, delayBatch, request, loaded, speedTest }
 
 enum InvokeMessageType { protect, process }
 
@@ -263,6 +263,7 @@ enum ColorSource {
 enum RouteMode { bypassPrivate, config }
 
 enum ActionMethod {
+  meshControl,
   message,
   initClash,
   getIsInit,
@@ -275,8 +276,10 @@ enum ActionMethod {
   changeProxy,
   getTraffic,
   getTotalTraffic,
+  trafficInsights,
   resetTraffic,
   asyncTestDelay,
+  asyncTestDelays,
   checkDefaultRoute,
   getFixedListenerStatus,
   getConnections,
@@ -305,6 +308,8 @@ enum ActionMethod {
   decryptAgeConfig,
   getMode,
   parseExternalProviderContent,
+  readProviderNodes,
+  probeWarp,
   getCoreStatus,
   speedTest,
   speedTestStatus,
@@ -315,6 +320,7 @@ enum ActionMethod {
   stopTun,
   getRunTime,
   updateDns,
+  updateAndroidPrivateDns,
   getAndroidVpnOptions,
   getCurrentProfileName,
 }
@@ -346,6 +352,49 @@ enum FunctionTag {
   autoScrollToEnd,
 }
 
+/// Four logical columns fill a phone row and stay at the connection card's
+/// maximum width on desktop. Height uses the dashboard's fixed row size.
+enum DashboardWidgetLayout {
+  original(0, 0),
+  oneByTwo(1, 2),
+  twoByTwo(2, 2),
+  oneByFour(1, 4),
+  twoByOne(2, 1),
+  fourByOne(4, 1),
+  fourByTwo(4, 2);
+
+  const DashboardWidgetLayout(this.widthUnits, this.heightRows);
+
+  final int widthUnits;
+  final int heightRows;
+
+  int crossAxisCellCount(int columns) {
+    if (this == original) return columns;
+    final widgetColumns = columns.clamp(1, 8);
+    return ((widgetColumns * widthUnits) / 4).round().clamp(1, columns).toInt();
+  }
+
+  String get label => this == original ? '' : '$widthUnits × $heightRows';
+
+  static DashboardWidgetLayout fromName(String? name) => values.firstWhere(
+    (layout) => layout.name == name,
+    orElse: () => original,
+  );
+
+  static DashboardWidgetLayout defaultPreviewFor(DashboardWidget widget) =>
+      switch (widget) {
+        DashboardWidget.networkSpeed ||
+        DashboardWidget.mediaUnlock ||
+        DashboardWidget.startButton => fourByTwo,
+        DashboardWidget.outboundMode ||
+        DashboardWidget.trafficUsage ||
+        DashboardWidget.mediaUnlockSmall ||
+        DashboardWidget.profileConfig => twoByTwo,
+        DashboardWidget.outboundModeV2 => fourByOne,
+        _ => twoByOne,
+      };
+}
+
 enum DashboardWidget {
   networkSpeed(GridItem(crossAxisCellCount: 8, child: NetworkSpeed())),
   networkSpeedSmall(
@@ -354,7 +403,11 @@ enum DashboardWidget {
   outboundModeV2(GridItem(crossAxisCellCount: 8, child: OutboundModeV2())),
   outboundMode(GridItem(crossAxisCellCount: 4, child: OutboundMode())),
   trafficUsage(GridItem(crossAxisCellCount: 4, child: TrafficUsage())),
-  networkDetection(GridItem(crossAxisCellCount: 4, child: NetworkDetection())),
+  // Kept for old backups; all detection tools now live in connection details.
+  networkDetection(
+    GridItem(crossAxisCellCount: 4, child: SizedBox.shrink()),
+    platforms: [],
+  ),
   tunButton(
     GridItem(crossAxisCellCount: 4, child: TUNButton()),
     platforms: desktopPlatforms,
@@ -368,6 +421,13 @@ enum DashboardWidget {
     platforms: desktopPlatforms,
   ),
   intranetIp(GridItem(crossAxisCellCount: 4, child: IntranetIP())),
+  profileConfig(
+    GridItem(
+      crossAxisCellCount: 4,
+      mainAxisCellCount: 2,
+      child: ProfileConfigCard(),
+    ),
+  ),
   memoryInfo(GridItem(crossAxisCellCount: 4, child: MemoryInfo())),
   connectionsCount(GridItem(crossAxisCellCount: 4, child: ConnectionsCount())),
   ipv6Switch(GridItem(crossAxisCellCount: 4, child: Ipv6Switch())),
@@ -393,6 +453,71 @@ enum DashboardWidget {
 
   const DashboardWidget(this.widget, {this.platforms = SupportPlatform.values});
 
+  DashboardWidget get family => switch (this) {
+    networkSpeedSmall => networkSpeed,
+    outboundMode => outboundModeV2,
+    mediaUnlockSmall => mediaUnlock,
+    _ => this,
+  };
+
+  /// Sizes are offered only when the content has a readable layout for them.
+  List<DashboardWidgetLayout> get supportedLayouts => switch (family) {
+    startButton => const [DashboardWidgetLayout.original],
+    networkSpeed || profileConfig => const [
+      DashboardWidgetLayout.original,
+      DashboardWidgetLayout.twoByOne,
+      DashboardWidgetLayout.fourByOne,
+      DashboardWidgetLayout.twoByTwo,
+      DashboardWidgetLayout.fourByTwo,
+    ],
+    outboundModeV2 || trafficUsage => const [
+      DashboardWidgetLayout.original,
+      DashboardWidgetLayout.twoByTwo,
+      DashboardWidgetLayout.fourByOne,
+    ],
+    mediaUnlock => const [
+      DashboardWidgetLayout.original,
+      DashboardWidgetLayout.twoByTwo,
+      DashboardWidgetLayout.fourByTwo,
+    ],
+    _ => const [
+      DashboardWidgetLayout.original,
+      DashboardWidgetLayout.twoByOne,
+      DashboardWidgetLayout.fourByOne,
+    ],
+  };
+
+  DashboardWidgetLayout resolveLayout(DashboardWidgetLayout layout) =>
+      supportedLayouts.contains(layout)
+      ? layout
+      : DashboardWidgetLayout.original;
+
+  DashboardWidget variantFor(DashboardWidgetLayout layout) =>
+      switch ((family, layout)) {
+        (networkSpeed, DashboardWidgetLayout.twoByOne) => networkSpeedSmall,
+        (
+          networkSpeed,
+          DashboardWidgetLayout.fourByOne ||
+              DashboardWidgetLayout.twoByTwo ||
+              DashboardWidgetLayout.fourByTwo,
+        ) =>
+          networkSpeed,
+        (outboundModeV2, DashboardWidgetLayout.twoByTwo) => outboundMode,
+        (outboundModeV2, DashboardWidgetLayout.fourByOne) => outboundModeV2,
+        (mediaUnlock, DashboardWidgetLayout.twoByTwo) => mediaUnlockSmall,
+        (mediaUnlock, DashboardWidgetLayout.fourByTwo) => mediaUnlock,
+        _ => this,
+      };
+
+  static List<DashboardWidget> unique(Iterable<DashboardWidget> widgets) {
+    final seen = <DashboardWidget>{};
+    return widgets
+        .where(
+          (widget) => widget != networkDetection && seen.add(widget.family),
+        )
+        .toList();
+  }
+
   String get title => switch (this) {
     networkSpeed || networkSpeedSmall => appLocalizations.networkSpeed,
     outboundMode || outboundModeV2 => appLocalizations.outboundMode,
@@ -402,6 +527,7 @@ enum DashboardWidget {
     vpnButton => 'VPN',
     systemProxyButton => appLocalizations.systemProxy,
     intranetIp => appLocalizations.intranetIP,
+    profileConfig => appLocalizations.profile,
     memoryInfo => appLocalizations.memoryInfo,
     connectionsCount => appLocalizations.connections,
     ipv6Switch => 'IPv6',
@@ -424,6 +550,7 @@ enum DashboardWidget {
     tunButton || vpnButton => Icons.vpn_key_outlined,
     systemProxyButton => Icons.swap_calls_rounded,
     intranetIp || ipv6Switch => Icons.lan_outlined,
+    profileConfig => Icons.folder_open_rounded,
     memoryInfo => Icons.memory_rounded,
     connectionsCount => Icons.swap_vert_rounded,
     wakelockSwitch => Icons.wb_sunny_outlined,
@@ -446,6 +573,9 @@ enum DashboardWidget {
   /// inside a post-frame callback — which is why "add or reorder the dashboard
   /// widgets, save, and nothing changes".
   static DashboardWidget? getDashboardWidget(GridItem gridItem) {
+    // A resized variant keeps the saved component identity and its position.
+    final key = gridItem.key;
+    if (key is ValueKey<DashboardWidget>) return key.value;
     for (final item in DashboardWidget.values) {
       if (identical(item.widget.child, gridItem.child)) return item;
     }

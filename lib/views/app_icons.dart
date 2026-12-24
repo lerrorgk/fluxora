@@ -1,5 +1,6 @@
 import 'package:fluxora/common/brand_icons.dart';
 import 'package:fluxora/common/common.dart';
+import 'package:fluxora/common/localized_error.dart';
 import 'package:fluxora/plugins/app.dart';
 import 'package:fluxora/providers/config.dart';
 import 'package:fluxora/state.dart';
@@ -10,11 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
-bool _chinese(BuildContext context) =>
-    Localizations.localeOf(context).languageCode == 'zh';
-
-String appIconsTitle(BuildContext context) =>
-    _chinese(context) ? '应用图标' : 'App icons';
+String appIconsTitle(BuildContext context) => context.l10n.uiAppIcons;
 
 class AppIconsItem extends ConsumerWidget {
   const AppIconsItem({super.key});
@@ -27,9 +24,7 @@ class AppIconsItem extends ConsumerWidget {
       leading: const AppBrandIcon(size: 40),
       title: Text(appIconsTitle(context)),
       subtitle: Text(
-        hasCustom
-            ? (_chinese(context) ? '自定义' : 'Custom')
-            : BrandIcons.label(props.appIconStyle, chinese: _chinese(context)),
+        hasCustom ? context.l10n.custom : BrandIcons.label(props.appIconStyle),
       ),
       trailing: const Icon(Icons.chevron_right),
       onTap: () => showExtend(
@@ -57,7 +52,19 @@ class _AppIconsViewState extends ConsumerState<AppIconsView> {
   bool _busy = false;
   bool _customBusy = false;
   bool _systemKnown = !system.isAndroid;
-  String? _error;
+  Object? _error;
+  Object? _rollbackError;
+
+  String? get _errorText {
+    final error = _error;
+    if (error == null) return null;
+    final l10n = context.l10n;
+    final message = localizedOwnedError(error, l10n) ?? error.formatError;
+    final rollback = _rollbackError;
+    return rollback == null
+        ? message
+        : '$message\n${l10n.uiErrorRestoreIconSettings}\n${rollback.formatError}';
+  }
 
   @override
   void initState() {
@@ -96,7 +103,7 @@ class _AppIconsViewState extends ConsumerState<AppIconsView> {
         _error = null;
       });
     } catch (error) {
-      if (mounted) setState(() => _error = error.toString());
+      if (mounted) setState(() => _error = error);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -107,6 +114,7 @@ class _AppIconsViewState extends ConsumerState<AppIconsView> {
     setState(() {
       _busy = true;
       _error = null;
+      _rollbackError = null;
     });
     var changedSystemIcon = false;
     try {
@@ -136,7 +144,7 @@ class _AppIconsViewState extends ConsumerState<AppIconsView> {
         globalState.config = nextConfig;
       }
     } catch (error) {
-      var message = error.toString();
+      Object? rollbackFailure;
       if (changedSystemIcon) {
         try {
           if (!await app.setLauncherIcon(
@@ -146,12 +154,17 @@ class _AppIconsViewState extends ConsumerState<AppIconsView> {
             throw StateError('Icon rollback failed');
           }
         } catch (rollbackError) {
-          message = '$message\n$rollbackError';
+          rollbackFailure = rollbackError;
         }
       }
       // A native failure can include an unsuccessful platform-side rollback.
       if (system.isAndroid && mounted) await _readSystemIcon();
-      if (mounted) setState(() => _error = message);
+      if (mounted) {
+        setState(() {
+          _error = error;
+          _rollbackError = rollbackFailure;
+        });
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -170,11 +183,9 @@ class _AppIconsViewState extends ConsumerState<AppIconsView> {
     } catch (_) {
       if (mounted) {
         context.showNotifier(
-          _chinese(context)
-              ? (remove ? '无法移除图标' : '无法导入图标，请选择 2 MB 以内的图片')
-              : (remove
-                    ? 'Could not remove the icon'
-                    : 'Choose a readable image under 2 MB'),
+          remove
+              ? context.l10n.uiRemoveIconFailed
+              : context.l10n.uiIconImageInvalid,
         );
       }
     } finally {
@@ -183,7 +194,6 @@ class _AppIconsViewState extends ConsumerState<AppIconsView> {
   }
 
   Future<void> _syncCustomShortcut(Uint8List? bytes, {bool pin = false}) async {
-    final chinese = _chinese(context);
     try {
       if (await app.syncCustomShortcut(bytes, pin: pin)) return;
     } catch (_) {
@@ -191,295 +201,298 @@ class _AppIconsViewState extends ConsumerState<AppIconsView> {
     }
     if (mounted) {
       context.showNotifier(
-        chinese
-            ? '桌面启动器未接受快捷方式请求'
-            : 'The launcher declined the shortcut request',
+        context.l10n.uiTheLauncherDeclinedTheShortcutRequest,
       );
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final chinese = _chinese(context);
-    String tr(String zh, String en) => chinese ? zh : en;
     final props = ref.watch(themeSettingProvider);
     final custom = ref.watch(customAppIconProvider);
     final hasCustom = custom.asData?.value != null;
     final scheme = Theme.of(context).colorScheme;
     final currentStyle = BrandIcons.normalize(props.appIconStyle);
     final changed = currentStyle != _style || props.useDarkIcon != _dark;
-    final mode = props.useDarkIcon ? tr('深色', 'Dark') : tr('浅色', 'Light');
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          CommonCard(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      const AppBrandIcon(size: 42),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Text(
-                          tr('自定义图标', 'Custom icon'),
-                          style: context.textTheme.titleMedium,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Text(
-                    system.isAndroid
-                        ? tr(
-                            '应用内显示，也可添加到桌面快捷方式。',
-                            'Shown in the app and available as a home screen shortcut.',
-                          )
-                        : tr(
-                            '用于关于、主题预览及桌面侧栏。',
-                            'Shown in About, theme previews and the desktop sidebar.',
-                          ),
-                  ),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    children: [
-                      OutlinedButton.icon(
-                        key: const ValueKey('import-app-icon'),
-                        onPressed: _customBusy || custom.isLoading
-                            ? null
-                            : _editCustomIcon,
-                        icon: const Icon(Icons.add_photo_alternate_outlined),
-                        label: Text(
-                          hasCustom
-                              ? tr('更换图片', 'Replace image')
-                              : tr('导入图片', 'Import image'),
-                        ),
-                      ),
-                      if (hasCustom)
-                        TextButton(
-                          key: const ValueKey('remove-app-icon'),
-                          onPressed: _customBusy
-                              ? null
-                              : () => _editCustomIcon(remove: true),
-                          child: Text(tr('恢复预设', 'Use preset')),
-                        ),
-                      if (system.isAndroid && hasCustom)
-                        OutlinedButton.icon(
-                          key: const ValueKey('pin-custom-icon'),
-                          onPressed: _customBusy
-                              ? null
-                              : () async {
-                                  setState(() => _customBusy = true);
-                                  await _syncCustomShortcut(
-                                    custom.asData?.value,
-                                    pin: true,
-                                  );
-                                  if (mounted) {
-                                    setState(() => _customBusy = false);
-                                  }
-                                },
-                          icon: const Icon(Icons.add_to_home_screen),
-                          label: Text(
-                            tr('添加桌面快捷方式', 'Add home screen shortcut'),
-                          ),
-                        ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
+    final mode = props.useDarkIcon ? context.l10n.dark : context.l10n.light;
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 840),
+        child: SingleChildScrollView(
+          padding: EdgeInsets.fromLTRB(
+            FluxoraSpacing.lg,
+            FluxoraSpacing.lg,
+            FluxoraSpacing.lg,
+            FluxoraSpacing.lg + MediaQuery.viewPaddingOf(context).bottom,
           ),
-          const SizedBox(height: 20),
-          Text(
-            '${_systemKnown ? tr('当前', 'Current') : tr('上次保存', 'Last saved')}: ${BrandIcons.label(currentStyle, chinese: chinese)} · $mode',
-            style: Theme.of(context).textTheme.titleMedium,
-          ),
-          const SizedBox(height: 16),
-          Wrap(
-            spacing: 16,
-            runSpacing: 12,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              for (final dark in [false, true])
-                Semantics(
-                  selected: _dark == dark,
-                  child: ChoiceChip(
-                    key: ValueKey('icon-mode-$dark'),
-                    selected: _dark == dark,
-                    avatar: Image.asset(
-                      BrandIcons.asset(_style, dark),
-                      cacheWidth: (24 * MediaQuery.devicePixelRatioOf(context))
-                          .ceil(),
-                    ),
-                    label: Text(
-                      dark ? tr('深色图标', 'Dark icon') : tr('浅色图标', 'Light icon'),
-                    ),
-                    onSelected: _busy
-                        ? null
-                        : (_) => setState(() => _dark = dark),
+              CommonCard(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const AppBrandIcon(size: 42),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              context.l10n.uiCustomIcon,
+                              style: context.textTheme.titleMedium,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        system.isAndroid
+                            ? context.l10n.uiShownInTheAppAndAvailableAsA
+                            : context
+                                  .l10n
+                                  .uiShownInAboutThemePreviewsAndTheDesktop,
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        children: [
+                          OutlinedButton.icon(
+                            key: const ValueKey('import-app-icon'),
+                            onPressed: _customBusy || custom.isLoading
+                                ? null
+                                : _editCustomIcon,
+                            icon: const Icon(
+                              Icons.add_photo_alternate_outlined,
+                            ),
+                            label: Text(
+                              hasCustom
+                                  ? context.l10n.uiReplaceImage
+                                  : context.l10n.uiImportImage,
+                            ),
+                          ),
+                          if (hasCustom)
+                            TextButton(
+                              key: const ValueKey('remove-app-icon'),
+                              onPressed: _customBusy
+                                  ? null
+                                  : () => _editCustomIcon(remove: true),
+                              child: Text(context.l10n.uiUsePreset),
+                            ),
+                          if (system.isAndroid && hasCustom)
+                            OutlinedButton.icon(
+                              key: const ValueKey('pin-custom-icon'),
+                              onPressed: _customBusy
+                                  ? null
+                                  : () async {
+                                      setState(() => _customBusy = true);
+                                      await _syncCustomShortcut(
+                                        custom.asData?.value,
+                                        pin: true,
+                                      );
+                                      if (mounted) {
+                                        setState(() => _customBusy = false);
+                                      }
+                                    },
+                              icon: const Icon(Icons.add_to_home_screen),
+                              label: Text(context.l10n.uiAddHomeScreenShortcut),
+                            ),
+                        ],
+                      ),
+                    ],
                   ),
                 ),
-            ],
-          ),
-          const SizedBox(height: 20),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final columns = (constraints.maxWidth / 112).floor().clamp(2, 4);
-              final width =
-                  (constraints.maxWidth - (columns - 1) * 12) / columns;
-              return Wrap(
-                spacing: 12,
+              ),
+              const SizedBox(height: 20),
+              Text(
+                '${_systemKnown ? context.l10n.aggregateCurrent : context.l10n.uiLastSaved}: ${BrandIcons.label(currentStyle)} · $mode',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              const SizedBox(height: 16),
+              Wrap(
+                spacing: 16,
                 runSpacing: 12,
                 children: [
-                  for (final style in BrandIcons.styles.keys)
-                    SizedBox(
-                      width: width,
-                      child: Semantics(
-                        selected: _style == style,
-                        button: true,
-                        label: BrandIcons.label(style, chinese: chinese),
-                        child: CommonCard(
-                          key: ValueKey('icon-style-$style'),
-                          isSelected: _style == style,
-                          onPressed: _busy
-                              ? null
-                              : () => setState(() => _style = style),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 12,
-                            ),
-                            child: Column(
-                              children: [
-                                Image.asset(
-                                  BrandIcons.asset(style, _dark),
-                                  width: 76,
-                                  height: 76,
-                                  cacheWidth:
-                                      (76 *
-                                              MediaQuery.devicePixelRatioOf(
-                                                context,
-                                              ))
-                                          .ceil(),
-                                  excludeFromSemantics: true,
-                                ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  BrandIcons.label(style, chinese: chinese),
-                                  textAlign: TextAlign.center,
-                                ),
-                                const SizedBox(height: 4),
-                                Icon(
-                                  _style == style
-                                      ? Icons.check_circle
-                                      : Icons.circle_outlined,
-                                  size: 18,
-                                  color: _style == style
-                                      ? scheme.primary
-                                      : scheme.outline,
-                                ),
-                              ],
-                            ),
-                          ),
+                  for (final dark in [false, true])
+                    Semantics(
+                      selected: _dark == dark,
+                      child: CategoryFilterChip(
+                        key: ValueKey('icon-mode-$dark'),
+                        selected: _dark == dark,
+                        avatar: Image.asset(
+                          BrandIcons.asset(_style, dark),
+                          cacheWidth:
+                              (24 * MediaQuery.devicePixelRatioOf(context))
+                                  .ceil(),
                         ),
+                        label: dark
+                            ? context.l10n.darkIcon
+                            : context.l10n.uiLightIcon,
+                        onSelected: _busy
+                            ? null
+                            : (_) => setState(() => _dark = dark),
                       ),
                     ),
                 ],
-              );
-            },
-          ),
-          const SizedBox(height: 20),
-          Text(
-            system.isAndroid
-                ? tr(
-                    '应用后更换桌面图标，启动器可能稍后刷新。',
-                    'Apply changes the launcher icon. Your launcher may refresh later.',
-                  )
-                : tr(
-                    '此平台可保存应用内图标；系统安装图标暂不支持动态更换。',
-                    'Saves the in-app icon. Dynamic installed app icons are unavailable on this platform.',
-                  ),
-          ),
-          const SizedBox(height: 12),
-          FilledButton.icon(
-            key: const ValueKey('apply-icon'),
-            onPressed: _busy || !_systemKnown || !changed ? null : _apply,
-            icon: _busy
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.check),
-            label: Text(
-              system.isAndroid
-                  ? tr('应用图标', 'Apply icon')
-                  : tr('保存应用内图标', 'Save in-app icon'),
-            ),
-          ),
-          if (_error != null) ...[
-            const SizedBox(height: 12),
-            Semantics(
-              liveRegion: true,
-              child: Text(
-                '${tr('图标设置失败', 'Icon setting failed')}: $_error',
-                style: TextStyle(color: scheme.error),
               ),
-            ),
-            if (!_systemKnown)
-              TextButton(
-                onPressed: _busy
-                    ? null
-                    : () {
-                        setState(() => _busy = true);
-                        _readSystemIcon();
-                      },
-                child: Text(tr('重新读取系统图标', 'Retry reading system icon')),
-              ),
-          ],
-          const SizedBox(height: 24),
-          if (system.isAndroid) const NotificationIconsItem(),
-          Text(
-            system.isAndroid
-                ? tr('快捷磁贴', 'Quick Settings')
-                : tr('托盘图标', 'Tray icon'),
-            style: Theme.of(context).textTheme.titleSmall,
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: scheme.inverseSurface,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Image.asset(
-                  'assets/images/icon_white.png',
-                  width: 24,
-                  height: 24,
-                  color: scheme.onInverseSurface,
-                  semanticLabel: 'Fluxora F',
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  system.isAndroid
-                      ? tr('单色 F，由系统着色。', 'Monochrome F, tinted by the system.')
-                      : tr(
-                          '专用单色 F，外观由托盘设置控制。',
-                          'Dedicated monochrome F, controlled by tray settings.',
+              const SizedBox(height: 20),
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final minWidth =
+                      112 *
+                      MediaQuery.textScalerOf(context).scale(1).clamp(1, 1.6);
+                  final columns = (constraints.maxWidth / minWidth)
+                      .floor()
+                      .clamp(1, 4);
+                  final width =
+                      (constraints.maxWidth - (columns - 1) * 12) / columns;
+                  return Wrap(
+                    spacing: 12,
+                    runSpacing: 12,
+                    children: [
+                      for (final style in BrandIcons.styles.keys)
+                        SizedBox(
+                          width: width,
+                          child: Semantics(
+                            selected: _style == style,
+                            enabled: !_busy,
+                            button: true,
+                            label: BrandIcons.label(style),
+                            child: CommonCard(
+                              key: ValueKey('icon-style-$style'),
+                              isSelected: _style == style,
+                              onPressed: _busy
+                                  ? null
+                                  : () => setState(() => _style = style),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 12,
+                                ),
+                                child: Column(
+                                  children: [
+                                    Image.asset(
+                                      BrandIcons.asset(style, _dark),
+                                      width: 76,
+                                      height: 76,
+                                      cacheWidth:
+                                          (76 *
+                                                  MediaQuery.devicePixelRatioOf(
+                                                    context,
+                                                  ))
+                                              .ceil(),
+                                      excludeFromSemantics: true,
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      BrandIcons.label(style),
+                                      textAlign: TextAlign.center,
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Icon(
+                                      _style == style
+                                          ? Icons.check_circle
+                                          : Icons.circle_outlined,
+                                      size: 18,
+                                      color: _style == style
+                                          ? scheme.primary
+                                          : scheme.outline,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
                         ),
+                    ],
+                  );
+                },
+              ),
+              const SizedBox(height: 20),
+              Text(
+                system.isAndroid
+                    ? context.l10n.uiApplyChangesTheLauncherIconYourLauncherMay
+                    : context.l10n.uiSavesTheInAppIconDynamicInstalledApp,
+              ),
+              const SizedBox(height: 12),
+              FilledButton.icon(
+                key: const ValueKey('apply-icon'),
+                onPressed: _busy || !_systemKnown || !changed ? null : _apply,
+                icon: _busy
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.check),
+                label: Text(
+                  system.isAndroid
+                      ? context.l10n.uiApplyIcon
+                      : context.l10n.uiSaveInAppIcon,
                 ),
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: 12),
+                Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    '${context.l10n.uiIconSettingFailed}: $_errorText',
+                    style: TextStyle(color: scheme.error),
+                  ),
+                ),
+                if (!_systemKnown)
+                  TextButton(
+                    onPressed: _busy
+                        ? null
+                        : () {
+                            setState(() => _busy = true);
+                            _readSystemIcon();
+                          },
+                    child: Text(context.l10n.uiRetryReadingSystemIcon),
+                  ),
+              ],
+              const SizedBox(height: 24),
+              if (system.isAndroid) const NotificationIconsItem(),
+              Text(
+                system.isAndroid
+                    ? context.l10n.uiQuickSettings
+                    : context.l10n.uiTrayIcon,
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: scheme.inverseSurface,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Image.asset(
+                      'assets/images/icon_white.png',
+                      width: 24,
+                      height: 24,
+                      color: scheme.onInverseSurface,
+                      semanticLabel: 'Fluxora F',
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      system.isAndroid
+                          ? context.l10n.uiMonochromeFTintedByTheSystem
+                          : context
+                                .l10n
+                                .uiDedicatedMonochromeFControlledByTraySettings,
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -495,7 +508,7 @@ class NotificationIconsItem extends ConsumerStatefulWidget {
 class _NotificationIconsItemState extends ConsumerState<NotificationIconsItem> {
   bool _busy = false;
   String? _pendingStyle;
-  String? _error;
+  Object? _error;
 
   Future<void> _select(String style) async {
     final container = ProviderScope.containerOf(context, listen: false);
@@ -527,7 +540,7 @@ class _NotificationIconsItemState extends ConsumerState<NotificationIconsItem> {
       try {
         await app.setNotificationIconStyle(previous);
       } catch (_) {}
-      if (mounted) setState(() => _error = error.toString());
+      if (mounted) setState(() => _error = error);
     } finally {
       if (mounted) {
         setState(() {
@@ -540,7 +553,6 @@ class _NotificationIconsItemState extends ConsumerState<NotificationIconsItem> {
 
   @override
   Widget build(BuildContext context) {
-    final chinese = _chinese(context);
     final scheme = Theme.of(context).colorScheme;
     final style = BrandIcons.normalizeNotification(
       ref.watch(themeSettingProvider).notificationIconStyle,
@@ -551,7 +563,7 @@ class _NotificationIconsItemState extends ConsumerState<NotificationIconsItem> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            chinese ? '通知小图标' : 'Notification small icon',
+            context.l10n.uiNotificationSmallIcon,
             style: Theme.of(context).textTheme.titleMedium,
           ),
           const SizedBox(height: 12),
@@ -560,21 +572,26 @@ class _NotificationIconsItemState extends ConsumerState<NotificationIconsItem> {
             runSpacing: 8,
             children: [
               for (final item in BrandIcons.notificationStyles.entries)
-                ChoiceChip(
+                CategoryFilterChip(
                   key: ValueKey('notification-icon-${item.key}'),
                   selected: (_pendingStyle ?? style) == item.key,
-                  showCheckmark: false,
-                  backgroundColor: scheme.surfaceContainerHigh,
-                  selectedColor: scheme.primaryContainer,
+                  showCheckmark: !_busy,
                   avatar: SizedBox.square(
                     dimension: 24,
                     child: AnimatedSwitcher(
                       duration: FluxoraMotion.ofContext(context).fast,
                       child: _busy && _pendingStyle == item.key
-                          ? const SizedBox.square(
-                              dimension: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
+                          ? FluxoraMotion.ofContext(context).reduceMotion
+                                ? const Icon(
+                                    Icons.hourglass_top_rounded,
+                                    size: 18,
+                                  )
+                                : const SizedBox.square(
+                                    dimension: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
                           : SvgPicture.asset(
                               'assets/images/notification_${item.key}.svg',
                               width: 24,
@@ -586,13 +603,16 @@ class _NotificationIconsItemState extends ConsumerState<NotificationIconsItem> {
                             ),
                     ),
                   ),
-                  label: Text(chinese ? item.value.$1 : item.value.$2),
+                  label: item.value,
                   onSelected: _busy ? null : (_) => _select(item.key),
                 ),
             ],
           ),
           if (_error != null)
-            Text(_error!, style: TextStyle(color: scheme.error)),
+            Text(
+              localizedOwnedError(_error!, context.l10n) ?? _error!.formatError,
+              style: TextStyle(color: scheme.error),
+            ),
         ],
       ),
     );

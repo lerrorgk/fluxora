@@ -1,10 +1,15 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:fluxora/clash/core.dart';
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/common/curve25519.dart';
+import 'package:fluxora/common/localized_error.dart';
+import 'package:fluxora/models/chain_proxy.dart' show updateInjectionGroups;
 import 'package:fluxora/models/warp_config.dart';
+import 'package:fluxora/manager/chain_proxy_manager.dart';
+import 'package:fluxora/manager/profile_chain_manager.dart';
 import 'package:fluxora/services/atomic_config_storage.dart';
 import 'package:fluxora/state.dart';
 import 'package:flutter/foundation.dart';
@@ -14,10 +19,23 @@ class WarpManager extends ChangeNotifier {
   static WarpManager? _instance;
   WarpConfig _config = const WarpConfig();
   bool _initialized = false;
+  Future<void>? _initialization;
+  bool _isApplying = false;
+  bool get isApplying => _isApplying;
   WarpStatusReport? _latestReport;
   bool _isTesting = false;
   bool _isRegistering = false;
   Future<WarpStatusReport>? _statusCheck;
+  Future<bool>? _registration;
+  Future<WarpConfig>? _probeIdentity;
+  Future<void> _endpointQueue = Future.value();
+  Future<void> _configQueue = Future.value();
+  int _configVersion = 0;
+  int _enableRequest = 0;
+  String Function()? _registrationError;
+  String? get registrationError => _registrationError?.call();
+  String Function()? _configError;
+  String? get configError => _configError?.call();
 
   WarpManager._internal();
 
@@ -40,6 +58,9 @@ class WarpManager extends ChangeNotifier {
   @visibleForTesting
   static String? configFilePathOverride;
 
+  @visibleForTesting
+  static Future<void> Function()? coreConfigReloadOverride;
+
   Future<String> _getConfigFilePath() async {
     final override = configFilePathOverride;
     if (override != null && override.isNotEmpty) return override;
@@ -55,8 +76,9 @@ class WarpManager extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> init() async {
-    if (_initialized) return;
+  Future<void> init() => _initialization ??= _initialize();
+
+  Future<void> _initialize() async {
     try {
       final filePath = await _getConfigFilePath();
       // P2.8-B: read through the shared `AtomicConfigStorage`, so a crash
@@ -101,13 +123,16 @@ class WarpManager extends ChangeNotifier {
       await AtomicConfigStorage(filePath).save(config);
     } catch (e) {
       commonPrint.log('WarpManager: Failed to save config: $e');
+      _configError = () => appLocalizations.domainConfigSaveFailed('WARP');
       // Best-effort user notice — it must NEVER mask the real failure.
       // `globalState.showNotifier` goes through `GlobalKey.currentContext`,
       // which itself throws when no widget binding is initialized (unit tests,
       // headless startup), so it is contained here rather than left to replace
       // the save error with a binding error.
       try {
-        globalState.showNotifier('WARP 配置保存失败，更改未生效');
+        globalState.showNotifier(
+          appLocalizations.domainConfigSaveFailed('WARP'),
+        );
       } catch (_) {}
       rethrow;
     }
@@ -116,45 +141,112 @@ class WarpManager extends ChangeNotifier {
   Future<void> updateConfig(
     WarpConfig Function(WarpConfig current) updater, {
     bool reloadCore = true,
-  }) async {
-    final updated = updater(_config);
-    // P2.8-B: persist BEFORE committing to memory (and before notifying the
-    // UI). The old order notified listeners *then* swallowed the write
-    // failure, so the UI showed a new value the disk never received
-    // ("false success"). Saving first means a failure leaves `_config` and the
-    // UI untouched, so there is nothing to roll back.
-    await _saveConfig(updated.toJson());
-    _config = updated;
-    notifyListeners();
-    if (reloadCore) {
-      try {
-        await globalState.appController.setupClashConfig();
-        await globalState.appController.updateGroups();
-      } catch (e) {
-        commonPrint.log('WarpManager: Core reload: $e');
-      }
+  }) {
+    final result = _configQueue.then((_) async {
+      _isApplying = true;
       notifyListeners();
+      try {
+        await _applyConfig(updater, reloadCore: reloadCore);
+      } finally {
+        _isApplying = false;
+        notifyListeners();
+      }
+    });
+    _configQueue = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  Future<void> _reloadRuntimeConfig() async {
+    if (coreConfigReloadOverride case final reload?) {
+      await reload();
+    } else {
+      await globalState.appController.setupClashConfig(strict: true);
     }
   }
 
-  Future<void> setEnable(bool enable) async {
-    await updateConfig((c) => c.copyWith(enable: enable));
-    // Enabling with no keys used to be a silent no-op: applyToClashConfig
-    // returns early when `privateKey` is empty, so the switch appeared to do
-    // nothing. Register on the spot instead — that is what the user meant by
-    // turning WARP on.
-    if (enable && _config.privateKey.trim().isEmpty) {
-      await registerCloudflareAccount();
+  Future<void> _applyConfig(
+    WarpConfig Function(WarpConfig current) updater, {
+    required bool reloadCore,
+  }) async {
+    final previous = _config;
+    final updated = updater(previous);
+    _configError = null;
+    await _saveConfig(updated.toJson());
+    // Runtime generation reads the candidate, but UI success waits for apply.
+    _config = updated;
+    _configVersion++;
+    _latestReport = null;
+    _configError = null;
+    final profileChain = profileChainManager.getChain(
+      globalState.config.currentProfileId ?? '',
+    );
+    final profileUsesWarp =
+        !chainProxyManager.config.enable &&
+        profileChain.hasActiveChains &&
+        [profileChain.preProxy, profileChain.landingProxy].any(
+          (node) =>
+              node == ProfileChainConfig.warpEntry ||
+              node == ProfileChainConfig.warpExit,
+        );
+    final applyRuntime =
+        reloadCore &&
+        (previous.enable || updated.enable || profileUsesWarp) &&
+        clashCore.hasLiveProcess;
+    try {
+      if (applyRuntime) await _reloadRuntimeConfig();
+    } catch (error, stack) {
+      _config = previous;
+      _configVersion++;
+      _latestReport = null;
+      try {
+        await _saveConfig(previous.toJson());
+        if (applyRuntime) await _reloadRuntimeConfig();
+        _configError = () => appLocalizations.domainConfigRestored('WARP');
+      } catch (_) {
+        _configError = () =>
+            appLocalizations.domainConfigRestoreIncomplete('WARP');
+        notifyListeners();
+        throw StateError(configError!);
+      }
+      notifyListeners();
+      Error.throwWithStackTrace(error, stack);
     }
+    notifyListeners();
+  }
+
+  Future<bool> setEnable(bool enable) async {
+    final request = ++_enableRequest;
+    if (enable && !_config.hasRegisteredIdentity) {
+      if (!await registerCloudflareAccount()) return false;
+      if (request != _enableRequest) return false;
+    }
+    await updateConfig((c) => c.copyWith(enable: enable));
+    return true;
   }
 
   Future<void> setMode(WarpMode mode) async {
     await updateConfig((c) => c.copyWith(mode: mode));
   }
 
+  Future<void> setCreateDedicatedGroup(bool value) =>
+      updateConfig((c) => c.copyWith(createDedicatedGroup: value));
+
+  Future<void> setInjectionGroups(String profileId, List<String>? groups) {
+    final selected = groups?.toSet().toList(growable: false);
+    return updateConfig(
+      (c) => c.copyWith(
+        injectionGroupsByProfile: updateInjectionGroups(
+          c.injectionGroupsByProfile,
+          profileId,
+          selected,
+        ),
+      ),
+    );
+  }
+
   /// Replaces the custom routing rules used by [WarpMode.custom].
   ///
-  /// The rules are prepended verbatim, so they must be complete Clash rules
+  /// The stored rules must be complete Clash rules
   /// (`DOMAIN-SUFFIX,example.com,🛡️ WARP 出口`). Blank lines are dropped here
   /// rather than at emit time: a stored blank line would otherwise count as a
   /// rule the user thinks exists.
@@ -211,31 +303,27 @@ class WarpManager extends ChangeNotifier {
   }
 
   Future<void> resetConfig() async {
-    final keyPair = Curve25519.generateKeyPair();
+    // Reset routing without invalidating a registered key and its addresses.
     await updateConfig(
       (c) => WarpConfig(
         enable: c.enable,
-        privateKey: keyPair.privateKey,
-        publicKey: keyPair.publicKey,
-        defaultDialerProxy: '',
-        routingMode: WarpRoutingMode.warpOverProxy,
-        mode: WarpMode.googleAndAi,
-        cleanIp: 'auto',
-        port: 0,
-        licenseKey: '',
+        privateKey: c.privateKey,
+        publicKey: c.publicKey,
+        peerPublicKey: c.peerPublicKey,
+        ip: c.ip,
+        ipv6: c.ipv6,
+        reserved: c.reserved,
+        accountId: c.accountId,
+        accountToken: c.accountToken,
+        accountType: c.accountType,
+        licenseKey: c.licenseKey,
+        server: c.server,
+        port: c.port,
       ),
     );
   }
 
-  Future<void> generateNewKeys() async {
-    final keyPair = Curve25519.generateKeyPair();
-    await updateConfig(
-      (c) => c.copyWith(
-        privateKey: keyPair.privateKey,
-        publicKey: keyPair.publicKey,
-      ),
-    );
-  }
+  Future<bool> generateNewKeys() => registerCloudflareAccount(renewKeys: true);
 
   HttpClient _createHttpClient([int proxyPort = 0]) {
     final client = HttpClient();
@@ -250,7 +338,7 @@ class WarpManager extends ChangeNotifier {
 
   Future<int> _getEffectiveProxyPort() async {
     try {
-      final isCoreRunning = await clashCore.isInit;
+      final isCoreRunning = clashCore.hasLiveProcess;
       if (isCoreRunning) {
         // The effective port, not the configured one: at cold start the
         // configured port may be taken and the core moves to a fallback, and
@@ -262,159 +350,168 @@ class WarpManager extends ChangeNotifier {
     return 0;
   }
 
-  /// Registers a free Cloudflare WARP account via Cloudflare REST API.
-  /// Also binds user's license key if specified.
-  Future<bool> registerCloudflareAccount({String? license}) async {
+  /// Deduplicate registrations; keep the previous identity until a full reply is validated.
+  Future<bool> registerCloudflareAccount({
+    String? license,
+    bool renewKeys = false,
+  }) => _registration ??= Future.microtask(
+    () => _register(license, renewKeys),
+  ).whenComplete(() => _registration = null);
+
+  Future<Map<String, dynamic>> _accountRequest(
+    HttpClient client,
+    String method,
+    Uri uri,
+    Map<String, dynamic> body, {
+    String? token,
+  }) async {
+    return (() async {
+      final request = method == 'POST'
+          ? await client.postUrl(uri)
+          : await client.putUrl(uri);
+      request.followRedirects = false;
+      request.headers.set('Content-Type', 'application/json; charset=UTF-8');
+      request.headers.set('User-Agent', 'WARP for Android');
+      request.headers.set('CF-Client-Version', 'a-6.35-4471');
+      if (token != null) request.headers.set('Authorization', 'Bearer $token');
+      request.write(jsonEncode(body));
+      final response = await request.close();
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw _WarpRegistrationHttpException(response.statusCode);
+      }
+      final bytes = <int>[];
+      await for (final chunk in response) {
+        if (bytes.length + chunk.length > 1024 * 1024) {
+          throw const FormatException('WARP response too large');
+        }
+        bytes.addAll(chunk);
+      }
+      final decoded = jsonDecode(utf8.decode(bytes));
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('Invalid WARP response');
+      }
+      return decoded;
+    })().timeout(const Duration(seconds: 12));
+  }
+
+  Future<(WarpConfig, int)> _requestRegistration(WarpConfig identity) async {
+    final proxyPort = await _getEffectiveProxyPort();
+    final routes = [0, if (proxyPort > 0) proxyPort];
+    Map<String, dynamic>? response;
+    Object? failure;
+    var usedPort = 0;
+    for (final port in routes) {
+      final client = _createHttpClient(port);
+      try {
+        response = await _accountRequest(
+          client,
+          'POST',
+          Uri.parse('https://api.cloudflareclient.com/v0a4471/reg'),
+          {
+            'key': identity.publicKey,
+            'install_id': '',
+            'fcm_token': '',
+            'tos': DateTime.now().toUtc().toIso8601String(),
+            'model': 'PC',
+            'serial_number': utils.id.toString(),
+            'os_version': '',
+            'key_type': 'curve25519',
+            'tunnel_type': 'wireguard',
+            'locale': 'en_US',
+          },
+        );
+        usedPort = port;
+        break;
+      } catch (error) {
+        failure = error;
+      } finally {
+        client.close(force: true);
+      }
+    }
+    if (response == null) {
+      throw failure ?? const HttpException('WARP registration unavailable');
+    }
+    return (identity.withRegistration(response), usedPort);
+  }
+
+  Future<bool> _register(String? license, bool renewKeys) async {
     _isRegistering = true;
+    _registrationError = null;
     notifyListeners();
-    HttpClient? client;
     try {
-      // 1. Ensure valid key pair
-      String priv = _config.privateKey;
-      String pub = _config.publicKey;
-      if (priv.isEmpty || pub.isEmpty) {
+      final previous = _config;
+      var identity = previous;
+      if (renewKeys ||
+          identity.privateKey.isEmpty ||
+          identity.publicKey.isEmpty) {
         final pair = Curve25519.generateKeyPair();
-        priv = pair.privateKey;
-        pub = pair.publicKey;
-      }
-
-      final proxyPort = await _getEffectiveProxyPort();
-      client = _createHttpClient(proxyPort);
-
-      // Cloudflare rotates the API version in the path; an old one starts
-      // answering 404/400 and registration then fails with no usable message.
-      // Try the current version first and fall back to the legacy one, so a
-      // rotation cannot silently disable WARP.
-      final body = {
-        'key': pub,
-        'install_id': '',
-        'fcm_token': '',
-        'tos': DateTime.now().toUtc().toIso8601String(),
-        'model': 'PC',
-        'serial_number': '',
-        'locale': 'en_US',
-      };
-
-      HttpClientResponse? response;
-      String respStr = '';
-      for (final version in const ['v0i190228', 'v0a2158']) {
-        final regUri = Uri.parse(
-          'https://api.cloudflareclient.com/$version/reg',
-        );
-        final request = await client.postUrl(regUri);
-        request.headers.set('Content-Type', 'application/json; charset=UTF-8');
-        request.headers.set('User-Agent', 'okhttp/3.12.1');
-        request.write(jsonEncode(body));
-        final attempt = await request.close();
-        final attemptBody = await attempt.transform(utf8.decoder).join();
-        if (attempt.statusCode >= 200 && attempt.statusCode < 300) {
-          response = attempt;
-          respStr = attemptBody;
-          break;
-        }
-        commonPrint.log(
-          'WarpManager: registration via $version failed: '
-          '${attempt.statusCode} $attemptBody',
+        identity = identity.copyWith(
+          privateKey: pair.privateKey,
+          publicKey: pair.publicKey,
         );
       }
-      if (response == null) {
-        commonPrint.log('WarpManager: every registration endpoint failed');
-        return false;
-      }
-
-      if (response.statusCode >= 200 && response.statusCode < 300) {
-        final resJson = jsonDecode(respStr) as Map<String, dynamic>;
-        final result = resJson['result'] as Map<String, dynamic>? ?? {};
-
-        final accountId = result['id']?.toString() ?? '';
-        final token = result['token']?.toString() ?? '';
-        final account = result['account'] as Map<String, dynamic>? ?? {};
-        final accountType = account['account_type']?.toString() ?? 'free';
-
-        final configObj = result['config'] as Map<String, dynamic>? ?? {};
-        final clientIdB64 = configObj['client_id']?.toString() ?? '';
-        List<int> reserved = [0, 0, 0];
-        if (clientIdB64.isNotEmpty) {
-          try {
-            final decoded = base64Decode(clientIdB64);
-            if (decoded.length >= 3) {
-              reserved = [decoded[0], decoded[1], decoded[2]];
-            }
-          } catch (_) {}
-        }
-
-        final interfaceObj =
-            configObj['interface'] as Map<String, dynamic>? ?? {};
-        final addresses =
-            interfaceObj['addresses'] as Map<String, dynamic>? ?? {};
-        final v4 = addresses['v4']?.toString() ?? WarpConfig.defaultV4;
-        final v6 = addresses['v6']?.toString() ?? WarpConfig.defaultV6;
-
-        String server = _config.server;
-        int port = _config.port;
-        final peers = configObj['peers'] as List<dynamic>? ?? [];
-        if (peers.isNotEmpty) {
-          final peer = peers.first as Map<String, dynamic>? ?? {};
-          final endpoint = peer['endpoint'] as Map<String, dynamic>? ?? {};
-          final v4Host = endpoint['v4']?.toString() ?? '';
-          if (v4Host.isNotEmpty && server.isEmpty) {
-            final parts = v4Host.split(':');
-            server = parts[0];
-            if (parts.length > 1) {
-              port = int.tryParse(parts[1]) ?? port;
-            }
+      final registration = await _requestRegistration(identity);
+      identity = registration.$1;
+      final usedPort = registration.$2;
+      final lic = (license ?? _config.licenseKey).trim();
+      if (lic.isNotEmpty) {
+        final client = _createHttpClient(usedPort);
+        try {
+          final account = await _accountRequest(
+            client,
+            'PUT',
+            Uri(
+              scheme: 'https',
+              host: 'api.cloudflareclient.com',
+              pathSegments: ['v0a4471', 'reg', identity.accountId, 'account'],
+            ),
+            {'license': lic},
+            token: identity.accountToken,
+          );
+          final details = account['result'] is Map
+              ? account['result'] as Map
+              : account;
+          final type = details['account_type'];
+          if (type is! String || type == 'free') {
+            throw const FormatException('WARP license was not activated');
           }
+          identity = identity.copyWith(accountType: type, licenseKey: lic);
+        } finally {
+          client.close(force: true);
         }
-
-        // Check if user has license key to bind
-        final lic = (license ?? _config.licenseKey).trim();
-        String finalAccountType = accountType;
-        if (lic.isNotEmpty && accountId.isNotEmpty && token.isNotEmpty) {
-          try {
-            final licUri = Uri.parse(
-              'https://api.cloudflareclient.com/v0a2158/reg/$accountId/account',
-            );
-            final licReq = await client.putUrl(licUri);
-            licReq.headers.set(
-              'Content-Type',
-              'application/json; charset=UTF-8',
-            );
-            licReq.headers.set('Authorization', 'Bearer $token');
-            licReq.write(jsonEncode({'license': lic}));
-            final licResp = await licReq.close();
-            if (licResp.statusCode >= 200 && licResp.statusCode < 300) {
-              finalAccountType = 'plus';
-            }
-          } catch (_) {}
-        }
-
-        await updateConfig(
-          (c) => c.copyWith(
-            privateKey: priv,
-            publicKey: pub,
-            accountId: accountId,
-            accountToken: token,
-            accountType: finalAccountType,
-            reserved: reserved,
-            ip: v4,
-            ipv6: v6,
-            server: server.isNotEmpty ? server : WarpConfig.defaultEndpoint,
-            port: port,
-            licenseKey: lic,
-          ),
-        );
-        return true;
-      } else {
-        commonPrint.log(
-          'WarpManager: CF API error: ${response.statusCode} $respStr',
-        );
-        return false;
       }
-    } catch (e) {
-      commonPrint.log('WarpManager: Registration failed: $e');
+      final registered = identity;
+      await updateConfig(
+        (c) => c.copyWith(
+          privateKey: registered.privateKey,
+          publicKey: registered.publicKey,
+          accountId: registered.accountId,
+          accountToken: registered.accountToken,
+          accountType: registered.accountType,
+          peerPublicKey: registered.peerPublicKey,
+          reserved: registered.reserved,
+          ip: registered.ip,
+          ipv6: registered.ipv6,
+          server: c.server == previous.server ? registered.server : c.server,
+          port: c.port == previous.port ? registered.port : c.port,
+          licenseKey: lic,
+        ),
+      );
+      return true;
+    } catch (error) {
+      // Response bodies may contain account tokens; never put them in logs or UI.
+      _registrationError = () => error is TimeoutException
+          ? appLocalizations.domainWarpRegistrationTimeout
+          : error is _WarpRegistrationHttpException
+          ? appLocalizations.domainWarpRegistrationHttp(error.statusCode)
+          : error is HttpException
+          ? localizedOwnedError(error, appLocalizations) ?? error.message
+          : error is FormatException
+          ? appLocalizations.domainWarpRegistrationInvalid
+          : appLocalizations.domainWarpApplyFailed;
+      commonPrint.log('WarpManager: $registrationError');
       return false;
     } finally {
-      client?.close(force: true);
       _isRegistering = false;
       notifyListeners();
     }
@@ -426,74 +523,100 @@ class WarpManager extends ChangeNotifier {
         _checkWarpStatus,
       ).whenComplete(() => _statusCheck = null);
 
-  Future<(int, String, String?)> _readDiagnostic(HttpClient client, Uri uri) {
-    return (() async {
-      final request = await client.getUrl(uri);
-      request.followRedirects = false;
-      request.headers.set('User-Agent', 'Mozilla/5.0');
-      final response = await request.close();
-      final body = await response.transform(utf8.decoder).join();
-      return (response.statusCode, body, response.headers.value('location'));
-    })().timeout(const Duration(seconds: 12));
+  Future<WarpStatusReport> probeEndpoint(String server, int port) {
+    // One WireGuard identity must not roam between simultaneous probe sockets.
+    final result = _endpointQueue.then((_) => _probeEndpoint(server, port));
+    _endpointQueue = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  Future<WarpConfig> _getProbeIdentity() =>
+      _probeIdentity ??= _requestRegistration(WarpConfig.generateNew())
+          .then((registration) => registration.$1)
+          .catchError((Object error) {
+            _probeIdentity = null;
+            throw error;
+          });
+
+  Future<void> prepareEndpointScan() async {
+    if (!clashCore.hasLiveProcess) {
+      throw StateError(appLocalizations.domainWarpServiceRequired);
+    }
+    await _getProbeIdentity();
+  }
+
+  Future<WarpStatusReport> _probeEndpoint(String server, int port) async {
+    final c = _config;
+    if (!c.hasRegisteredIdentity) {
+      return WarpStatusReport.failure(
+        '',
+        messageBuilder: () => appLocalizations.domainWarpNeedConfig,
+      );
+    }
+    final hop =
+        c.routingMode != WarpRoutingMode.warpOverProxy ||
+            c.defaultDialerProxy == 'DIRECT'
+        ? ''
+        : c.defaultDialerProxy.isEmpty
+        ? WarpConfig.warpHopGroupName
+        : c.defaultDialerProxy;
+    try {
+      // A separate, memory-only identity keeps endpoint discovery from replacing
+      // the live tunnel's peer session at Cloudflare.
+      final identity = await _getProbeIdentity();
+      final proxy = identity
+          .copyWith(
+            cleanIp: server,
+            port: port,
+            mtu: c.mtu,
+            handshakeCompatibility: c.handshakeCompatibility,
+          )
+          .toMihomoProxyMap(hop);
+      final data = await clashCore.probeWarp(proxy: proxy, probeOnly: true);
+      return WarpStatusReport.fromTrace(
+        traceText: data['trace'] as String,
+        latencyMs: (data['latencyMs'] as num).toInt(),
+        googleOk: false,
+        googleDetail: '未测试',
+      );
+    } catch (_) {
+      return WarpStatusReport.failure(
+        '',
+        messageBuilder: () => appLocalizations.domainWarpTunnelFailed,
+      );
+    }
   }
 
   Future<WarpStatusReport> _checkWarpStatus() async {
+    final version = _configVersion;
+    final config = _config;
     _isTesting = true;
     notifyListeners();
-    final stopwatch = Stopwatch()..start();
-    HttpClient? client;
-    HttpClient? googleClient;
+    final serviceReady = config.enable && clashCore.hasLiveProcess;
     try {
-      final proxyPort = await _getEffectiveProxyPort();
-      client = _createHttpClient(proxyPort);
-      final trace = await _readDiagnostic(
-        client,
-        Uri.parse('https://www.cloudflare.com/cdn-cgi/trace'),
-      );
-      if (trace.$1 != HttpStatus.ok) {
-        throw HttpException('Trace HTTP ${trace.$1}');
+      if (!serviceReady) {
+        throw StateError(appLocalizations.domainWarpStartFirst);
       }
-      stopwatch.stop();
-      bool googleOk = false;
-      String googleDetail = '未测试';
-      try {
-        googleClient = _createHttpClient(proxyPort);
-        final google = await _readDiagnostic(
-          googleClient,
-          Uri.parse('https://www.google.com/generate_204'),
-        );
-        if (google.$1 == HttpStatus.noContent) {
-          googleOk = true;
-          googleDetail = '原生访问正常，无送中与验证码拦截';
-        } else if (google.$1 >= 300 && google.$1 < 400) {
-          final location = google.$3 ?? '';
-          if (location.contains('.hk') || location.contains('.cn')) {
-            googleDetail = '存在送中风险 (重定向至 $location)';
-          } else {
-            googleOk = true;
-            googleDetail = '重定向至正常区域: $location';
-          }
-        } else {
-          googleDetail = 'Google 响应状态码: ${google.$1}';
-        }
-      } catch (error) {
-        googleDetail = 'Google 连接超时或受阻: $error';
-      }
+      // Probe the named WARP outbound, regardless of the current group selection.
+      final data = await clashCore.probeWarp(name: config.proxyName);
       final report = WarpStatusReport.fromTrace(
-        traceText: trace.$2,
-        latencyMs: stopwatch.elapsedMilliseconds,
-        googleOk: googleOk,
-        googleDetail: googleDetail,
+        traceText: data['trace'] as String,
+        latencyMs: (data['latencyMs'] as num).toInt(),
+        googleOk: data['googleOk'] == true,
+        googleDetail: data['googleStatus'] as String? ?? '未测试',
       );
-      _latestReport = report;
+      if (version == _configVersion) _latestReport = report;
       return report;
     } catch (error) {
-      final report = WarpStatusReport.failure('诊断请求超时或连接失败: $error');
-      _latestReport = report;
+      final report = WarpStatusReport.failure(
+        '',
+        messageBuilder: () => !serviceReady
+            ? appLocalizations.domainWarpStartFirst
+            : appLocalizations.domainWarpCheckFailed(error.toString()),
+      );
+      if (version == _configVersion) _latestReport = report;
       return report;
     } finally {
-      client?.close(force: true);
-      googleClient?.close(force: true);
       _isTesting = false;
       notifyListeners();
     }
@@ -501,9 +624,26 @@ class WarpManager extends ChangeNotifier {
 
   /// Injects WARP configuration into runtime Clash config.
   /// Called in `state.dart` within `patchRawConfig`.
-  void applyToClashConfig(Map<String, dynamic> rawConfig) {
-    _config.applyToClashConfig(rawConfig);
+  void applyToClashConfig(
+    Map<String, dynamic> rawConfig, {
+    String? profileId,
+    Map<String, String> injectionLabels = const {},
+    int protectedRuleCount = 0,
+  }) {
+    _config.applyToClashConfig(
+      rawConfig,
+      profileId: profileId,
+      injectionLabels: injectionLabels,
+      protectedRuleCount: protectedRuleCount,
+    );
   }
+}
+
+class _WarpRegistrationHttpException extends HttpException {
+  _WarpRegistrationHttpException(this.statusCode)
+    : super('Cloudflare registration HTTP $statusCode');
+
+  final int statusCode;
 }
 
 final warpManager = WarpManager();

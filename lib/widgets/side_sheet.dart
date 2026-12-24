@@ -6,6 +6,7 @@ import 'package:fluxora/common/tokens/fluxora_motion.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import '../common/tokens/fluxora_material.dart';
+import '../common/tokens/fluxora_radius.dart';
 import 'glass_surface.dart';
 
 // Aurora motion tokens (§10.1) rather than local milliseconds: the sheet used to
@@ -32,6 +33,7 @@ class SideSheet extends StatefulWidget {
     this.shape,
     this.clipBehavior,
     this.constraints,
+    this.maxWidthBuilder,
     required this.onClosing,
     required this.builder,
   }) : assert(elevation == null || elevation >= 0.0);
@@ -66,6 +68,8 @@ class SideSheet extends StatefulWidget {
 
   final BoxConstraints? constraints;
 
+  final double Function(double availableWidth)? maxWidthBuilder;
+
   @override
   State<SideSheet> createState() => _SideSheetState();
 
@@ -94,13 +98,18 @@ class _SideSheetState extends State<SideSheet> {
     final double elevation = widget.elevation ?? 0;
     final ShapeBorder shape =
         widget.shape ??
-        RoundedRectangleBorder(borderRadius: BorderRadius.circular(0));
+        RoundedRectangleBorder(
+          borderRadius: FluxoraRadius.sideSheetLeading,
+          side: material.enabled
+              ? BorderSide(color: material.border(colorScheme))
+              : BorderSide.none,
+        );
 
     final BoxConstraints constraints =
         widget.constraints ??
         const BoxConstraints(maxWidth: 320, minWidth: 320);
 
-    final Clip clipBehavior = widget.clipBehavior ?? Clip.none;
+    final Clip clipBehavior = widget.clipBehavior ?? Clip.antiAlias;
 
     Widget sideSheet = Material(
       key: _childKey,
@@ -114,6 +123,7 @@ class _SideSheetState extends State<SideSheet> {
           ? widget.builder(context)
           : GlassSurface(
               radius: 0,
+              border: false,
               floating: true,
               blur: material.liquid,
               readable: true,
@@ -124,6 +134,18 @@ class _SideSheetState extends State<SideSheet> {
             ),
     );
 
+    if (widget.maxWidthBuilder case final maxWidthBuilder?) {
+      return LayoutBuilder(
+        builder: (context, viewport) => ConstrainedBox(
+          constraints: constraints.copyWith(
+            maxWidth: constraints.constrainWidth(
+              maxWidthBuilder(viewport.maxWidth),
+            ),
+          ),
+          child: sideSheet,
+        ),
+      );
+    }
     return ConstrainedBox(constraints: constraints, child: sideSheet);
   }
 }
@@ -238,49 +260,23 @@ class _RenderSideSheetLayoutWithSizeListener extends RenderShiftedBox {
     return constraints.constrain(constraints.biggest);
   }
 
-  @override
-  double computeMinIntrinsicWidth(double height) {
-    final double width = _getSize(
-      BoxConstraints.tightForFinite(height: height),
-    ).width;
-    if (width.isFinite) {
-      return width;
-    }
-    return 0.0;
-  }
+  double _finite(double value) => value.isFinite ? value : 0.0;
 
   @override
-  double computeMaxIntrinsicWidth(double height) {
-    final double width = _getSize(
-      BoxConstraints.tightForFinite(height: height),
-    ).width;
-    if (width.isFinite) {
-      return width;
-    }
-    return 0.0;
-  }
+  double computeMinIntrinsicWidth(double height) =>
+      _finite(_getSize(BoxConstraints.tightForFinite(height: height)).width);
 
   @override
-  double computeMinIntrinsicHeight(double width) {
-    final double height = _getSize(
-      BoxConstraints.tightForFinite(width: width),
-    ).height;
-    if (height.isFinite) {
-      return height;
-    }
-    return 0.0;
-  }
+  double computeMaxIntrinsicWidth(double height) =>
+      computeMinIntrinsicWidth(height);
 
   @override
-  double computeMaxIntrinsicHeight(double width) {
-    final double height = _getSize(
-      BoxConstraints.tightForFinite(width: width),
-    ).height;
-    if (height.isFinite) {
-      return height;
-    }
-    return 0.0;
-  }
+  double computeMinIntrinsicHeight(double width) =>
+      _finite(_getSize(BoxConstraints.tightForFinite(width: width)).height);
+
+  @override
+  double computeMaxIntrinsicHeight(double width) =>
+      computeMinIntrinsicHeight(width);
 
   @override
   Size computeDryLayout(BoxConstraints constraints) {
@@ -393,6 +389,7 @@ class _ModalSideSheetState<T> extends State<_ModalSideSheet<T>> {
         shape: widget.shape,
         clipBehavior: widget.clipBehavior,
         constraints: widget.constraints,
+        maxWidthBuilder: widget.route.maxWidthBuilder,
         enableDrag: widget.enableDrag,
         showDragHandle: widget.showDragHandle,
       ),
@@ -439,6 +436,7 @@ class ModalSideSheetRoute<T> extends PopupRoute<T> {
     this.shape,
     this.clipBehavior,
     this.constraints,
+    this.maxWidthBuilder,
     this.modalBarrierColor,
     this.isDismissible = true,
     this.isScrollControlled = false,
@@ -469,6 +467,8 @@ class ModalSideSheetRoute<T> extends PopupRoute<T> {
   final Clip? clipBehavior;
 
   final BoxConstraints? constraints;
+
+  final double Function(double availableWidth)? maxWidthBuilder;
 
   final Color? modalBarrierColor;
 
@@ -619,6 +619,7 @@ Future<T?> showModalSideSheet<T>({
   ShapeBorder? shape,
   Clip? clipBehavior,
   BoxConstraints? constraints,
+  double Function(double availableWidth)? maxWidthBuilder,
   Color? barrierColor,
   bool isScrollControlled = false,
   double scrollControlDisabledMaxHeightRatio =
@@ -658,6 +659,7 @@ Future<T?> showModalSideSheet<T>({
       shape: shape,
       clipBehavior: clipBehavior,
       constraints: constraints,
+      maxWidthBuilder: maxWidthBuilder,
       isDismissible: isDismissible,
       modalBarrierColor:
           barrierColor ?? Theme.of(context).bottomSheetTheme.modalBarrierColor,

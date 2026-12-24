@@ -1,7 +1,440 @@
-import 'dart:async';
+import 'package:fluxora/common/app_localizations.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'package:fluxora/common/provider_route_nodes.dart';
+import 'package:fluxora/services/runtime_config_patch.dart';
+
+typedef ChainPolicyAliases =
+    Map<String, ({String source, Map<String, String> members})>;
+
+bool isInformationalProxyName(String name, {bool extended = false}) {
+  final lower = name.toLowerCase();
+  const common = {
+    '剩余',
+    '流量',
+    '到期',
+    '重置',
+    '官网',
+    '网站',
+    '通知',
+    '更新',
+    '维护',
+    '群',
+    '频道',
+    'traffic',
+    'expire',
+    'reset',
+    'notice',
+  };
+  if (common.any(lower.contains)) return true;
+  if (!extended) return false;
+  const extra = {'发布', '提示', 'website', 'info', 'subscribe'};
+  return extra.any(lower.contains);
+}
+
+/// Only subscription-owned, visible manual groups can be explicitly targeted.
+bool isInjectionSelector(Map group) {
+  final name = group['name'];
+  return name is String &&
+      name.trim().isNotEmpty &&
+      !const {
+        'GLOBAL',
+        'DIRECT',
+        'REJECT',
+        'REJECT-DROP',
+        'PASS',
+        'COMPATIBLE',
+      }.contains(name) &&
+      group['type'] == 'select' &&
+      group['hidden'] != true &&
+      group[fixedProviderNodeKey] != true &&
+      group['x-fluxora-warp-default'] == null;
+}
+
+/// Mihomo puts static members before providers and defaults to the first one.
+/// Keep the source selector (including filters and default-selected) intact.
+String preserveProviderDefault(
+  Map group,
+  List<dynamic> groups,
+  Set<String> names, {
+  String? warpProxy,
+}) {
+  final base = '${group['name']} · 订阅默认';
+  var name = base;
+  for (var i = 2; names.contains(name); i++) {
+    name = '$base $i';
+  }
+  names.add(name);
+  groups.add({
+    ...group,
+    'name': name,
+    'hidden': true,
+    if (warpProxy != null)
+      'x-fluxora-warp-default': warpProxy
+    else
+      'x-fluxora-chain-default': true,
+  });
+  return name;
+}
+
+// These keys exist only in the app's JSON. Localized aggregate selectors
+// change their display name with the language or the member alias.
+const aggregateSelectorKey = '\u0000aggregate';
+const memberSelectorPrefix = '\u0000member:';
+
+Set<String>? resolveInjectionGroups(
+  List<String>? selected,
+  Map<String, String> labels,
+) => selected == null
+    ? null
+    : {
+        for (final key in selected)
+          if (key == aggregateSelectorKey ||
+              key.startsWith(memberSelectorPrefix))
+            ?labels[key]
+          else
+            key,
+      };
+
+/// Missing profile = legacy automatic injection. Empty = no ordinary groups.
+Map<String, List<String>> parseInjectionGroups(Object? value) {
+  if (value is! Map) return const {};
+  return {
+    for (final entry in value.entries)
+      if (entry.key case final String id when id.isNotEmpty)
+        id: entry.value is List
+            ? (entry.value as List)
+                  .whereType<String>()
+                  .where((name) => name.trim().isNotEmpty)
+                  .toSet()
+                  .toList()
+            : const [],
+  };
+}
+
+Map<String, List<String>> updateInjectionGroups(
+  Map<String, List<String>> current,
+  String profileId,
+  List<String>? groups,
+) {
+  final next = {...current}..remove(profileId);
+  if (groups != null) next[profileId] = groups;
+  return next;
+}
+
+Set<String> proxyDependencyClosure(
+  Iterable<String> roots,
+  Iterable<dynamic> groups,
+  Iterable<dynamic> proxies, [
+  Map providers = const {},
+]) {
+  final dependencies = <Object, Iterable<Object>>{};
+  for (final group in groups.whereType<Map>()) {
+    final members = group['proxies'];
+    if (group['name'] case final String name) {
+      if (group[fixedProviderNodeKey] == true) {
+        dependencies[name] = [
+          if (group[providerNodeDialerKey] case final String dialer) dialer,
+        ];
+        continue;
+      }
+      dependencies[name] = [
+        if (members is List) ...members.whereType<String>(),
+        for (final provider in (group['use'] as List?) ?? const [])
+          (provider: provider.toString()),
+        if (group['include-all'] == true ||
+            group['include-all-proxies'] == true)
+          for (final p in proxies.whereType<Map>())
+            if (p['name'] is String) p['name'] as String,
+        if (group['include-all'] == true ||
+            group['include-all-providers'] == true)
+          for (final p in providers.keys) (provider: p.toString()),
+      ];
+    }
+  }
+  for (final entry in providers.entries) {
+    final value = entry.value;
+    if (value is! Map) continue;
+    final override = value['override'];
+    final dialer =
+        (override is Map ? override['dialer-proxy'] : null) ??
+        value['dialer-proxy'];
+    dependencies[(provider: entry.key.toString())] = [
+      if (dialer is String)
+        dialer
+      else
+        for (final p
+            in ((value['payload'] as List?) ?? const []).whereType<Map>()) ...[
+          if (p['name'] is String) p['name'] as String,
+          if (p['dialer-proxy'] is String) p['dialer-proxy'] as String,
+        ],
+    ];
+  }
+  for (final proxy in proxies.whereType<Map>()) {
+    if (proxy case {
+      'name': final String name,
+      'dialer-proxy': final String dialer,
+    }) {
+      dependencies[name] = [dialer];
+    }
+  }
+  final visited = <Object>{};
+  final pending = <Object>[...roots];
+  while (pending.isNotEmpty) {
+    final name = pending.removeLast();
+    if (visited.add(name)) pending.addAll(dependencies[name] ?? const []);
+  }
+  return visited.whereType<String>().toSet();
+}
+
+// Mark only the in-memory source snapshots. A provider cloned for a different
+// dialer is a distinct route, even when it carries the same payload.
+final _staticSnapshots = Expando<bool>();
+
+bool isStaticSnapshot(Object? provider) =>
+    provider is Map && _staticSnapshots[provider] == true;
+
+/// Freeze include-all before injecting exits, so an entry group cannot include
+/// its own new exit. An inline provider preserves filters on the original names.
+void freezeProxyGroupIncludes(
+  Map<String, dynamic> config,
+  Iterable<String> roots, {
+  bool rejectEmpty = false,
+}) {
+  // Go orders names by UTF-8, including full-width text and supplementary emoji.
+  int compareNames(String a, String b) {
+    final left = a.runes.iterator;
+    final right = b.runes.iterator;
+    while (left.moveNext()) {
+      if (!right.moveNext()) return 1;
+      final order = left.current.compareTo(right.current);
+      if (order != 0) return order;
+    }
+    return right.moveNext() ? -1 : 0;
+  }
+
+  final groups = (config['proxy-groups'] as List?) ?? const [];
+  final proxies = (config['proxies'] as List?) ?? const [];
+  final providers = Map<String, dynamic>.from(
+    (config['proxy-providers'] as Map?) ?? const {},
+  );
+  final originalProviderNames = providers.keys.toList()..sort(compareNames);
+  final reachable = proxyDependencyClosure(roots, groups, proxies, providers);
+  String? snapshot;
+  for (final group in groups.whereType<Map>().where(
+    (g) => reachable.contains(g['name']),
+  )) {
+    final allProxies =
+        group['include-all'] == true || group['include-all-proxies'] == true;
+    final allProviders =
+        group['include-all'] == true || group['include-all-providers'] == true;
+    if (!allProxies && !allProviders) continue;
+    var use =
+        (allProviders
+                ? originalProviderNames
+                : (group['use'] as List?) ?? const [])
+            .toSet();
+    if (allProxies && proxies.isNotEmpty) {
+      if (snapshot == null) {
+        final base = '🔗快照·${roots.join(' · ')}';
+        snapshot = base;
+        for (var i = 1; providers.containsKey(snapshot); i++) {
+          snapshot = '$base $i';
+        }
+        final provider = {
+          'type': 'inline',
+          'payload':
+              ([
+                for (final p in proxies.whereType<Map>())
+                  Map<String, dynamic>.from(p),
+              ]..sort(
+                (a, b) =>
+                    compareNames(a['name'].toString(), b['name'].toString()),
+              )),
+        };
+        _staticSnapshots[provider] = true;
+        providers[snapshot!] = provider;
+      }
+      // Mihomo sorts include-all nodes and places them before subscriptions.
+      use = {snapshot, ...use};
+      if (group['type'] != 'select' &&
+          (group['interval'] == null || group['interval'] == 0)) {
+        group['interval'] = 300;
+      }
+    }
+    group
+      ..remove('include-all')
+      ..remove('include-all-proxies')
+      ..remove('include-all-providers')
+      ..['use'] = use.toList();
+    // A restricted exit must not silently turn an empty wildcard into DIRECT.
+    if (rejectEmpty) group['empty-fallback'] ??= 'REJECT';
+    if (use.isEmpty && ((group['proxies'] as List?) ?? const []).isEmpty) {
+      group['proxies'] = [group['empty-fallback'] ?? 'COMPATIBLE'];
+    }
+  }
+  if (snapshot != null) config['proxy-providers'] = providers;
+}
+
+/// Makes an isolated outbound (or policy subtree) dial through an earlier hop.
+/// A group itself cannot have `dialer-proxy` in Mihomo.
+String chainProxyWithDialer(
+  Map<String, dynamic> config, {
+  required String name,
+  required String dialer,
+  required String outputName,
+  Map<String, Map<String, dynamic>> extraProxies = const {},
+  Map<String, String> selectedMap = const {},
+  ChainPolicyAliases? policyAliases,
+}) {
+  final proxies = List<dynamic>.from((config['proxies'] as List?) ?? const []);
+  final groups = List<dynamic>.from(
+    (config['proxy-groups'] as List?) ?? const [],
+  );
+  final providers = (config['proxy-providers'] as Map?) ?? const {};
+  final proxyByName = <String, Map>{
+    ...extraProxies,
+    for (final p in proxies.whereType<Map>()) p['name'].toString(): p,
+  };
+  final groupByName = {
+    for (final g in groups.whereType<Map>()) g['name'].toString(): g,
+  };
+  final addedProxies = <Map<String, dynamic>>[];
+  final addedGroups = <Map<String, dynamic>>[];
+  final addedProviders = <String, dynamic>{};
+  final visiting = <String>{};
+  final aliases = <String, String>{};
+  final addedPolicies =
+      <String, ({String source, Map<String, String> members})>{};
+  String copy(String source) {
+    if (source == 'DIRECT' || source == 'COMPATIBLE') return dialer;
+    if (source == 'REJECT' || source == 'REJECT-DROP' || source == 'PASS') {
+      return source;
+    }
+    if (source == 'GLOBAL' || !visiting.add(source)) {
+      throw FormatException(appLocalizations.domainProxyCycle(source));
+    }
+    try {
+      if (aliases[source] case final existing?) return existing;
+      final alias = source == name ? outputName : '$outputName › $source';
+      if (proxyByName.containsKey(alias) || groupByName.containsKey(alias)) {
+        throw FormatException(appLocalizations.domainNameCollision(alias));
+      }
+      final group = groupByName[source];
+      if (group != null) {
+        final clone = Map<String, dynamic>.from(group);
+        final members =
+            (group['proxies'] as List?)?.whereType<String>().toList() ??
+            <String>[];
+        if (members.isNotEmpty &&
+            (group['exclude-filter']?.toString().isNotEmpty ?? false)) {
+          // Renaming explicit members would change anchored exclusion rules.
+          throw FormatException(
+            appLocalizations.domainGroupStaticFilter(source),
+          );
+        }
+        final mapped = {for (final member in members) member: copy(member)};
+        final use =
+            (group['use'] as List?)?.whereType<String>().toList() ?? <String>[];
+        if (group['include-all'] == true ||
+            group['include-all-providers'] == true) {
+          use.addAll(
+            providers.keys.whereType<String>().where(
+              (key) => !use.contains(key),
+            ),
+          );
+        }
+        final clonedUse = <String>[];
+        if (group['include-all'] == true ||
+            group['include-all-proxies'] == true) {
+          final payload = proxies
+              .whereType<Map>()
+              .where(
+                (p) => !ChainProxyConfig.isShadowNodeName(
+                  p['name']?.toString() ?? '',
+                ),
+              )
+              .toList();
+          if (payload.isNotEmpty) {
+            final providerAlias = '$outputName › 全部节点';
+            addedProviders[providerAlias] = {
+              'type': 'inline',
+              'payload': payload,
+              'override': {'dialer-proxy': dialer},
+            };
+            clonedUse.add(providerAlias);
+          }
+        }
+        for (final providerName in use) {
+          final provider = providers[providerName];
+          if (provider is! Map) {
+            throw FormatException(
+              appLocalizations.domainProviderMissing(providerName),
+            );
+          }
+          final providerAlias = '$outputName › $providerName';
+          final clonedProvider = Map<String, dynamic>.from(provider);
+          // Provider nodes keep their names: anchored filters and saved
+          // selections must still match after applying this override.
+          clonedProvider['override'] = {
+            ...?provider['override'] as Map?,
+            'dialer-proxy': dialer,
+            if ((provider['override'] as Map?)?['override-expr']
+                case final List expressions when expressions.isNotEmpty)
+              'override-expr': [
+                ...expressions,
+                '.["dialer-proxy"] = ${jsonEncode(dialer)}',
+              ],
+          };
+          addedProviders[providerAlias] = clonedProvider;
+          clonedUse.add(providerAlias);
+        }
+        clone
+          ..remove('include-all')
+          ..remove('include-all-proxies')
+          ..remove('include-all-providers')
+          ..['name'] = alias
+          ..['proxies'] = mapped.values.toList()
+          ..['use'] = clonedUse;
+        if (clone[fixedProviderNodeKey] == true) {
+          clone[providerNodeDialerKey] = dialer;
+        }
+        final selected = selectedMap[source] ?? group['default-selected'];
+        if (selected is String) {
+          clone['default-selected'] = mapped[selected] ?? selected;
+        }
+        addedGroups.add(clone);
+        addedPolicies[alias] = (source: source, members: mapped);
+      } else {
+        final original = proxyByName[source];
+        if (original == null) {
+          throw FormatException(appLocalizations.domainNodeMissing(source));
+        }
+        final clone = Map<String, dynamic>.from(original)..['name'] = alias;
+        if (dialer == 'DIRECT') {
+          clone.remove('dialer-proxy');
+        } else {
+          clone['dialer-proxy'] = dialer;
+        }
+        addedProxies.add(clone);
+      }
+      aliases[source] = alias;
+      return alias;
+    } finally {
+      visiting.remove(source);
+    }
+  }
+
+  final result = copy(name);
+  policyAliases?.addAll(addedPolicies);
+  config['proxies'] = proxies..addAll(addedProxies);
+  config['proxy-groups'] = groups..addAll(addedGroups);
+  if (addedProviders.isNotEmpty) {
+    config['proxy-providers'] = {...providers, ...addedProviders};
+  }
+  return result;
+}
 
 String _generateUuidV4() {
   final Random random = Random();
@@ -252,13 +685,16 @@ class LandingProxy {
 }
 
 enum ChainHopMode {
-  twoHop('两跳模式', 2),
-  threeHop('三跳模式', 3);
+  twoHop(2),
+  threeHop(3);
 
-  final String label;
+  String get label => switch (this) {
+    twoHop => appLocalizations.domainTwoHop,
+    threeHop => appLocalizations.domainThreeHop,
+  };
   final int hopCount;
 
-  const ChainHopMode(this.label, this.hopCount);
+  const ChainHopMode(this.hopCount);
 
   static ChainHopMode fromString(String? val) {
     if (val == null) return ChainHopMode.twoHop;
@@ -273,30 +709,35 @@ enum ChainHopMode {
 class ValidationResult {
   final bool isValid;
   final String errorCode;
-  final String message;
+  final String _message;
+  final String Function()? messageBuilder;
+  String get message => messageBuilder?.call() ?? _message;
   final int? affectedHop;
 
   const ValidationResult._({
     required this.isValid,
     required this.errorCode,
-    required this.message,
+    String message = '',
+    this.messageBuilder,
     this.affectedHop,
-  });
+  }) : _message = message;
 
-  factory ValidationResult.valid() => const ValidationResult._(
+  factory ValidationResult.valid() => ValidationResult._(
     isValid: true,
     errorCode: 'NONE',
-    message: '链路拓扑有效',
+    messageBuilder: () => appLocalizations.domainTopologyValid,
   );
 
   factory ValidationResult.error({
     required String errorCode,
-    required String message,
+    String message = '',
+    String Function()? messageBuilder,
     int? affectedHop,
   }) => ValidationResult._(
     isValid: false,
     errorCode: errorCode,
     message: message,
+    messageBuilder: messageBuilder,
     affectedHop: affectedHop,
   );
 
@@ -326,6 +767,7 @@ class ChainTopologyValidator {
     List<String>? availableProxyNames,
     Map<String, String>? dialerProxyMap,
     String? dedicatedGroupName,
+    bool generatedEntryGroup = false,
   }) {
     final h1 = hop1.trim();
     final h2 = hop2.trim();
@@ -335,7 +777,9 @@ class ChainTopologyValidator {
     if (h1.isEmpty) {
       return ValidationResult.error(
         errorCode: 'EMPTY_HOP',
-        message: '第一跳节点不能为空',
+        messageBuilder: () => appLocalizations.domainHopRequired(
+          appLocalizations.domainHop1Entry,
+        ),
         affectedHop: 1,
       );
     }
@@ -343,9 +787,13 @@ class ChainTopologyValidator {
     if (h2.isEmpty) {
       return ValidationResult.error(
         errorCode: 'EMPTY_HOP',
-        message: mode == ChainHopMode.threeHop
-            ? '第二跳（中转）节点不能为空'
-            : '第二跳（出口）节点不能为空',
+        messageBuilder: () => mode == ChainHopMode.threeHop
+            ? appLocalizations.domainHopRequired(
+                appLocalizations.domainHop2Relay,
+              )
+            : appLocalizations.domainHopRequired(
+                appLocalizations.domainHop2Exit,
+              ),
         affectedHop: 2,
       );
     }
@@ -353,7 +801,8 @@ class ChainTopologyValidator {
     if (mode == ChainHopMode.threeHop && h3.isEmpty) {
       return ValidationResult.error(
         errorCode: 'EMPTY_HOP',
-        message: '第三跳（出口）节点不能为空',
+        messageBuilder: () =>
+            appLocalizations.domainHopRequired(appLocalizations.domainHop3Exit),
         affectedHop: 3,
       );
     }
@@ -365,24 +814,26 @@ class ChainTopologyValidator {
     }
 
     // Note: DIRECT is allowed as a dialer if user intentionally wants direct connection for hop1
-    if (reserved.contains(h1) && h1 != 'DIRECT') {
+    if (reserved.contains(h1) &&
+        h1 != 'DIRECT' &&
+        !(generatedEntryGroup && h1 == '✈️ 链式跳板')) {
       return ValidationResult.error(
         errorCode: 'SELF_REFERENCE',
-        message: '第一跳不能使用系统保留组名或链式组名 [$h1]',
+        messageBuilder: () => appLocalizations.domainHopReserved(1, h1),
         affectedHop: 1,
       );
     }
     if (reserved.contains(h2)) {
       return ValidationResult.error(
         errorCode: 'SELF_REFERENCE',
-        message: '第二跳不能使用系统保留组名或链式组名 [$h2]',
+        messageBuilder: () => appLocalizations.domainHopReserved(2, h2),
         affectedHop: 2,
       );
     }
     if (mode == ChainHopMode.threeHop && reserved.contains(h3)) {
       return ValidationResult.error(
         errorCode: 'SELF_REFERENCE',
-        message: '第三跳不能使用系统保留组名或链式组名 [$h3]',
+        messageBuilder: () => appLocalizations.domainHopReserved(3, h3),
         affectedHop: 3,
       );
     }
@@ -391,7 +842,7 @@ class ChainTopologyValidator {
     if (h1 == h2) {
       return ValidationResult.error(
         errorCode: 'DUPLICATE_HOP',
-        message: '第一跳与第二跳不能使用同一个节点 [$h1]',
+        messageBuilder: () => appLocalizations.domainHopsDuplicate(1, h1, 2),
         affectedHop: 2,
       );
     }
@@ -400,14 +851,14 @@ class ChainTopologyValidator {
       if (h1 == h3) {
         return ValidationResult.error(
           errorCode: 'DUPLICATE_HOP',
-          message: '第一跳与第三跳不能使用同一个节点 [$h1]',
+          messageBuilder: () => appLocalizations.domainHopsDuplicate(1, h1, 3),
           affectedHop: 3,
         );
       }
       if (h2 == h3) {
         return ValidationResult.error(
           errorCode: 'DUPLICATE_HOP',
-          message: '第二跳与第三跳不能使用同一个节点 [$h2]',
+          messageBuilder: () => appLocalizations.domainHopsDuplicate(2, h2, 3),
           affectedHop: 3,
         );
       }
@@ -419,21 +870,21 @@ class ChainTopologyValidator {
       if (h1 != 'DIRECT' && !availableSet.contains(h1)) {
         return ValidationResult.error(
           errorCode: 'NODE_NOT_FOUND',
-          message: '第一跳节点 [$h1] 不存在于当前可用代理列表中',
+          messageBuilder: () => appLocalizations.domainHopUnavailable(1, h1),
           affectedHop: 1,
         );
       }
       if (!availableSet.contains(h2)) {
         return ValidationResult.error(
           errorCode: 'NODE_NOT_FOUND',
-          message: '第二跳节点 [$h2] 不存在于当前可用代理列表中',
+          messageBuilder: () => appLocalizations.domainHopUnavailable(2, h2),
           affectedHop: 2,
         );
       }
       if (mode == ChainHopMode.threeHop && !availableSet.contains(h3)) {
         return ValidationResult.error(
           errorCode: 'NODE_NOT_FOUND',
-          message: '第三跳节点 [$h3] 不存在于当前可用代理列表中',
+          messageBuilder: () => appLocalizations.domainHopUnavailable(3, h3),
           affectedHop: 3,
         );
       }
@@ -494,7 +945,8 @@ class ChainTopologyValidator {
         if (dfs(node)) {
           return ValidationResult.error(
             errorCode: 'CIRCULAR_DEPENDENCY',
-            message: '检测到循环代理依赖: $cycleReport',
+            messageBuilder: () =>
+                appLocalizations.domainProxyCycle(cycleReport!),
             affectedHop: mode == ChainHopMode.threeHop ? 3 : 2,
           );
         }
@@ -509,6 +961,7 @@ class ChainProxyConfig {
   final bool enable;
   final String defaultDialerProxy;
   final bool autoInjectGroups;
+  final Map<String, List<String>> injectionGroupsByProfile;
   final bool createDedicatedGroup;
   final String dedicatedGroupName;
   final bool preventWebRtcLeak;
@@ -516,6 +969,7 @@ class ChainProxyConfig {
   final List<LandingProxy> landingProxies;
   final ChainHopMode hopMode;
   final String hop1Node;
+
   /// 前置跳板链，第一项即入口。默认空 = 只用 [hop1Node] 一跳，
   /// 与旧配置完全等价；出口始终由落地节点决定，不受跳数影响。
   final List<String> frontHops;
@@ -526,6 +980,7 @@ class ChainProxyConfig {
     this.enable = false,
     this.defaultDialerProxy = '',
     this.autoInjectGroups = true,
+    this.injectionGroupsByProfile = const {},
     this.createDedicatedGroup = true,
     this.dedicatedGroupName = '🔗 链式代理',
     this.preventWebRtcLeak = true,
@@ -595,6 +1050,7 @@ class ChainProxyConfig {
     bool? enable,
     String? defaultDialerProxy,
     bool? autoInjectGroups,
+    Map<String, List<String>>? injectionGroupsByProfile,
     bool? createDedicatedGroup,
     String? dedicatedGroupName,
     bool? preventWebRtcLeak,
@@ -610,6 +1066,8 @@ class ChainProxyConfig {
       enable: enable ?? this.enable,
       defaultDialerProxy: defaultDialerProxy ?? this.defaultDialerProxy,
       autoInjectGroups: autoInjectGroups ?? this.autoInjectGroups,
+      injectionGroupsByProfile:
+          injectionGroupsByProfile ?? this.injectionGroupsByProfile,
       createDedicatedGroup: createDedicatedGroup ?? this.createDedicatedGroup,
       dedicatedGroupName: dedicatedGroupName ?? this.dedicatedGroupName,
       preventWebRtcLeak: preventWebRtcLeak ?? this.preventWebRtcLeak,
@@ -628,6 +1086,8 @@ class ChainProxyConfig {
       'enable': enable,
       'defaultDialerProxy': defaultDialerProxy,
       'autoInjectGroups': autoInjectGroups,
+      if (injectionGroupsByProfile.isNotEmpty)
+        'injectionGroupsByProfile': injectionGroupsByProfile,
       'createDedicatedGroup': createDedicatedGroup,
       'dedicatedGroupName': dedicatedGroupName,
       'preventWebRtcLeak': preventWebRtcLeak,
@@ -650,6 +1110,9 @@ class ChainProxyConfig {
       enable: json['enable'] == true,
       defaultDialerProxy: legacyDialer,
       autoInjectGroups: json['autoInjectGroups'] != false,
+      injectionGroupsByProfile: parseInjectionGroups(
+        json['injectionGroupsByProfile'],
+      ),
       createDedicatedGroup: json['createDedicatedGroup'] != false,
       dedicatedGroupName:
           json['dedicatedGroupName']?.toString().isNotEmpty == true
@@ -684,6 +1147,9 @@ class ChainProxyConfig {
       '🔗第${index + 1}跳·$nodeName';
   static String exitShadowName(String nodeName) => '🔗出口·$nodeName';
 
+  static String exitProbeName(String nodeName) =>
+      exitShadowName(_chainExitLabel(nodeName));
+
   /// 出口变体用的短标签。
   ///
   /// 订阅节点名常带 `|` 和空格（如 `🇺🇸美国05 |公益|1倍`）。出口变体沿用完整
@@ -695,6 +1161,7 @@ class ChainProxyConfig {
         .trim();
     return cleaned.isEmpty ? nodeName : cleaned;
   }
+
   static bool isShadowNodeName(String name) =>
       name.startsWith('🔗中转·') || name.startsWith('🔗出口·');
 
@@ -750,6 +1217,38 @@ class ChainProxyConfig {
     'REMATCH',
   };
 
+  static const Set<String> _webRtcRules = {
+    'DOMAIN-KEYWORD,stun,REJECT',
+    'DOMAIN-KEYWORD,turn,REJECT',
+    'DOMAIN-SUFFIX,stun.cloudflare.com,REJECT',
+    'DOMAIN-SUFFIX,stun.l.google.com,REJECT',
+    'DOMAIN-SUFFIX,stun1.l.google.com,REJECT',
+    'DOMAIN-SUFFIX,stun2.l.google.com,REJECT',
+    'DOMAIN-SUFFIX,stun3.l.google.com,REJECT',
+    'DOMAIN-SUFFIX,stun4.l.google.com,REJECT',
+    'DOMAIN-SUFFIX,stun.services.mozilla.com,REJECT',
+    'DOMAIN-SUFFIX,stun.qq.com,REJECT',
+    'DOMAIN-SUFFIX,stun.miwifi.com,REJECT',
+    'DOMAIN-SUFFIX,stun.chat.bilibili.com,REJECT',
+    'DOMAIN-SUFFIX,stun.hitv.com,REJECT',
+    'DST-PORT,3478,REJECT',
+    'DST-PORT,3479,REJECT',
+    'DST-PORT,5349,REJECT',
+    'DST-PORT,5350,REJECT',
+    'DST-PORT,19302,REJECT',
+    'DST-PORT,19303,REJECT',
+    'DST-PORT,19304,REJECT',
+    'DST-PORT,19305,REJECT',
+    'DST-PORT,19306,REJECT',
+    'DST-PORT,19307,REJECT',
+    'DST-PORT,19308,REJECT',
+    'DST-PORT,19309,REJECT',
+  };
+
+  /// Length of the WebRTC protection prefix written by [applyToClashConfig].
+  int get webRtcProtectionRuleCount =>
+      enable && preventWebRtcLeak ? _webRtcRules.length : 0;
+
   /// [extraProxyConfigs] 是**只用于查找**的节点配置，来自聚合 provider。
   ///
   /// provider 的节点不在 `rawConfig['proxies']` 里，但用户能在代理页看到它们，
@@ -757,42 +1256,36 @@ class ChainProxyConfig {
   /// `proxies`，否则同一个节点会同时以静态和 provider 两种身份出现。
   void applyToClashConfig(
     Map<String, dynamic> rawConfig, {
+    String? profileId,
+    Map<String, String> injectionLabels = const {},
     Map<String, Map<String, dynamic>> extraProxyConfigs = const {},
+    Map<String, String> selectedMap = const {},
+    ChainPolicyAliases? policyAliases,
+  }) => runtimeConfigPatch.apply(
+    rawConfig,
+    owner: 'chain',
+    inject: enable
+        ? (config) => _applyToClashConfig(
+            config,
+            injectionGroups: resolveInjectionGroups(
+              injectionGroupsByProfile[profileId],
+              injectionLabels,
+            ),
+            extraProxyConfigs: extraProxyConfigs,
+            selectedMap: selectedMap,
+            policyAliases: policyAliases,
+          )
+        : null,
+  );
+
+  void _applyToClashConfig(
+    Map<String, dynamic> rawConfig, {
+    required Set<String>? injectionGroups,
+    Map<String, Map<String, dynamic>> extraProxyConfigs = const {},
+    Map<String, String> selectedMap = const {},
+    ChainPolicyAliases? policyAliases,
   }) {
     final rawProxies = rawConfig['proxies'];
-    final rawGroups = rawConfig['proxy-groups'];
-
-    // 1. Clean teardown when disabled. Everything below only runs while the
-    //    feature is on: a disabled feature must not change global routing.
-    if (!enable) {
-      if (rawProxies is List) {
-        rawProxies.removeWhere(
-          (p) =>
-              p is Map &&
-              (p['name']?.toString().startsWith('🔗中转·') == true ||
-                  p['name']?.toString().startsWith('🔗出口·') == true),
-        );
-      }
-      if (rawGroups is List) {
-        rawGroups.removeWhere(
-          (g) =>
-              g is Map &&
-              (g['name'] == dedicatedGroupName || g['name'] == '✈️ 链式跳板'),
-        );
-        for (final g in rawGroups) {
-          if (g is Map && g['proxies'] is List) {
-            (g['proxies'] as List).removeWhere(
-              (p) =>
-                  p == dedicatedGroupName ||
-                  p == '✈️ 链式跳板' ||
-                  (p is String &&
-                      (p.startsWith('🔗中转·') || p.startsWith('🔗出口·'))),
-            );
-          }
-        }
-      }
-      return;
-    }
 
     // 2. WebRTC Leak Prevention: high-priority STUN/TURN blocking rules.
     //    Gated by `enable` above — before that fix these rules were injected
@@ -804,39 +1297,11 @@ class ChainProxyConfig {
           ? List<dynamic>.from(rawRules)
           : <dynamic>[];
 
-      const webRtcRules = [
-        'DOMAIN-KEYWORD,stun,REJECT',
-        'DOMAIN-KEYWORD,turn,REJECT',
-        'DOMAIN-SUFFIX,stun.cloudflare.com,REJECT',
-        'DOMAIN-SUFFIX,stun.l.google.com,REJECT',
-        'DOMAIN-SUFFIX,stun1.l.google.com,REJECT',
-        'DOMAIN-SUFFIX,stun2.l.google.com,REJECT',
-        'DOMAIN-SUFFIX,stun3.l.google.com,REJECT',
-        'DOMAIN-SUFFIX,stun4.l.google.com,REJECT',
-        'DOMAIN-SUFFIX,stun.services.mozilla.com,REJECT',
-        'DOMAIN-SUFFIX,stun.qq.com,REJECT',
-        'DOMAIN-SUFFIX,stun.miwifi.com,REJECT',
-        'DOMAIN-SUFFIX,stun.chat.bilibili.com,REJECT',
-        'DOMAIN-SUFFIX,stun.hitv.com,REJECT',
-        'DST-PORT,3478,REJECT',
-        'DST-PORT,3479,REJECT',
-        'DST-PORT,5349,REJECT',
-        'DST-PORT,5350,REJECT',
-        'DST-PORT,19302,REJECT',
-        'DST-PORT,19303,REJECT',
-        'DST-PORT,19304,REJECT',
-        'DST-PORT,19305,REJECT',
-        'DST-PORT,19306,REJECT',
-        'DST-PORT,19307,REJECT',
-        'DST-PORT,19308,REJECT',
-        'DST-PORT,19309,REJECT',
-      ];
-
-      final existingRuleSet = rulesList.map((e) => e.toString().trim()).toSet();
-      final rulesToInsert = webRtcRules
-          .where((r) => !existingRuleSet.contains(r))
-          .toList();
-      rulesList.insertAll(0, rulesToInsert);
+      // Move existing copies ahead of rules that may allow the same traffic.
+      rulesList.removeWhere(
+        (rule) => rule is String && _webRtcRules.contains(rule.trim()),
+      );
+      rulesList.insertAll(0, _webRtcRules);
       rawConfig['rules'] = rulesList;
     }
 
@@ -852,8 +1317,8 @@ class ChainProxyConfig {
           ? Map<String, dynamic>.from(rawDns)
           : <String, dynamic>{};
 
-      dns['enable'] = true;
-      dns['enhanced-mode'] = 'fake-ip';
+      dns['enable'] = dns['enable'] ?? true;
+      dns['enhanced-mode'] = dns['enhanced-mode'] ?? 'fake-ip';
       dns['ipv6'] = dns['ipv6'] ?? false;
 
       const safeResolvers = <String>[
@@ -861,22 +1326,8 @@ class ChainProxyConfig {
         'https://dns.google/dns-query',
       ];
 
-      bool leaks(String server) {
-        final s = server.trim().toLowerCase();
-        return s.isEmpty ||
-            s.contains('dhcp://') ||
-            s.contains('system') ||
-            s.startsWith('192.168.') ||
-            s.startsWith('10.') ||
-            s.startsWith('172.16.') ||
-            s.startsWith('127.') ||
-            s == 'localhost';
-      }
-
       final nameservers = dns['nameserver'];
-      if (nameservers is! List ||
-          nameservers.isEmpty ||
-          nameservers.any((e) => leaks(e.toString()))) {
+      if (nameservers is! List || nameservers.isEmpty) {
         dns['nameserver'] = List<String>.from(safeResolvers);
       }
       dns['fallback'] = dns['fallback'] ?? List<String>.from(safeResolvers);
@@ -898,30 +1349,18 @@ class ChainProxyConfig {
       return;
     }
 
-    final List<dynamic> proxiesList = (rawProxies is List)
+    List<dynamic> proxiesList = (rawProxies is List)
         ? List<dynamic>.from(rawProxies)
         : <dynamic>[];
     rawConfig['proxies'] = proxiesList;
 
-    // Clean up any stale shadow nodes before re-injecting
-    proxiesList.removeWhere(
-      (p) =>
-          p is Map &&
-          (p['name']?.toString().startsWith('🔗中转·') == true ||
-              p['name']?.toString().startsWith('🔗出口·') == true),
-    );
-
-    final List<dynamic> groupList = (rawGroups is List)
+    final rawGroups = rawConfig['proxy-groups'];
+    List<dynamic> groupList = (rawGroups is List)
         ? List<dynamic>.from(rawGroups)
         : <dynamic>[];
     rawConfig['proxy-groups'] = groupList;
-
-    // Performance, throughput & latency acceleration for multi-hop chain proxies
-    rawConfig['tcp-concurrent'] = true;
-    rawConfig['unified-delay'] = true;
-    rawConfig['keep-alive-idle'] = 600;
-    rawConfig['keep-alive-interval'] = 15;
-
+    final originalProviderNames =
+        ((rawConfig['proxy-providers'] as Map?) ?? const {}).keys.toList();
     final List<String> airportProxyNames = [];
     final Map<String, Map<String, dynamic>> proxyConfigMap = {};
     for (final item in proxiesList) {
@@ -937,13 +1376,33 @@ class ChainProxyConfig {
       airportProxyNames.add(entry.key);
       proxyConfigMap[entry.key] = Map<String, dynamic>.from(entry.value);
     }
-
     for (final landing in activeLandings) {
       proxyConfigMap[landing.name] = landing.toMihomoProxyMap('DIRECT');
     }
 
+    bool hasSource(String name) =>
+        proxyConfigMap.containsKey(name) ||
+        groupList.any((g) => g is Map && g['name'] == name);
+    if (hasTwoHopNodes && !hasSource(hop2Node.trim())) {
+      throw FormatException(
+        appLocalizations.domainNodeMissing(hop2Node.trim()),
+      );
+    }
+    if (hasThreeHopNodes &&
+        (!hasSource(hop2Node.trim()) || !hasSource(hop3Node.trim()))) {
+      throw FormatException(appLocalizations.domainChainNodeMissing);
+    }
+
     const String dedicatedHopGroupName = '✈️ 链式跳板';
     final String hop1 = effectiveHop1.trim();
+    // A wildcard on an unselected group would otherwise pick up new exits
+    // inside Mihomo even when we did not add any explicit members to it.
+    freezeProxyGroupIncludes(rawConfig, [
+      ...effectiveFrontHops,
+      if (injectionGroups != null)
+        for (final group in groupList.whereType<Map>())
+          if (group['name'] case final String name) name,
+    ], rejectEmpty: injectionGroups != null);
 
     final bool isHopSpecificProxy =
         hop1.isNotEmpty &&
@@ -958,10 +1417,27 @@ class ChainProxyConfig {
     final bool isHopGroup =
         hop1.isNotEmpty &&
         hop1.toUpperCase() != 'DIRECT' &&
-        groupList.any((g) => g is Map && g['name']?.toString() == hop1);
+        hop1 != 'GLOBAL' &&
+        hop1 != dedicatedGroupName &&
+        groupList.any((g) => g is Map && g['name']?.toString() == hop1) &&
+        !proxyDependencyClosure(
+          [hop1],
+          groupList,
+          proxiesList,
+          (rawConfig['proxy-providers'] as Map?) ?? const {},
+        ).any(
+          (name) =>
+              name == 'GLOBAL' ||
+              name == dedicatedGroupName ||
+              activeLandings.any((landing) => landing.name == name) ||
+              isShadowNodeName(name),
+        );
 
-    final String fallbackHop =
-        (isHopSpecificProxy || isHopDirect || isHopGroup)
+    if (hop1.isNotEmpty && !(isHopSpecificProxy || isHopDirect || isHopGroup)) {
+      throw FormatException(appLocalizations.domainNodeMissing(hop1));
+    }
+
+    final String fallbackHop = (isHopSpecificProxy || isHopDirect || isHopGroup)
         ? hop1
         : dedicatedHopGroupName;
 
@@ -970,6 +1446,62 @@ class ChainProxyConfig {
     // 不会改变最终出口 —— 落地住宅节点保持原样。
     var chainTerminal = fallbackHop;
     final frontChain = effectiveFrontHops;
+    if (frontChain.toSet().length != frontChain.length) {
+      throw FormatException(appLocalizations.domainDuplicateNode);
+    }
+    final generatedProxyNames = <String>{
+      if (hasTwoHopNodes) exitShadowName(_chainExitLabel(hop2Node.trim())),
+      if (hasThreeHopNodes) ...{
+        transitShadowName(hop2Node.trim()),
+        exitShadowName(_chainExitLabel(hop2Node.trim())),
+        exitShadowName(_chainExitLabel(hop3Node.trim())),
+      },
+      for (var i = 1; i < frontChain.length; i++) ...{
+        frontHopShadowName(i, frontChain[i]),
+        exitShadowName(_chainExitLabel(frontChain[i])),
+      },
+    };
+    generatedProxyNames.addAll(activeLandings.map((landing) => landing.name));
+    final sourceProxyNames = proxiesList
+        .whereType<Map>()
+        .map((proxy) => proxy['name']?.toString())
+        .whereType<String>()
+        .toSet();
+    final collision = generatedProxyNames.intersection(sourceProxyNames);
+    if (collision.isNotEmpty) {
+      throw FormatException(
+        appLocalizations.domainNameCollision(collision.first),
+      );
+    }
+    final generatedGroupNames = <String>{
+      if (createDedicatedGroup) dedicatedGroupName,
+      if (fallbackHop == dedicatedHopGroupName) dedicatedHopGroupName,
+    };
+    final groupNameSet = groupList
+        .whereType<Map>()
+        .map((group) => group['name']?.toString())
+        .whereType<String>()
+        .toSet();
+    final groupCollision = generatedGroupNames.intersection(groupNameSet);
+    if (groupCollision.isNotEmpty) {
+      throw FormatException(
+        appLocalizations.domainNameCollision(groupCollision.first),
+      );
+    }
+    final groupProxyCollision = generatedGroupNames.intersection(
+      sourceProxyNames,
+    );
+    if (groupProxyCollision.isNotEmpty) {
+      throw FormatException(
+        appLocalizations.domainNameCollision(groupProxyCollision.first),
+      );
+    }
+    final sourceHopDependencies = proxyDependencyClosure(
+      frontChain,
+      groupList,
+      proxiesList,
+      (rawConfig['proxy-providers'] as Map?) ?? const {},
+    );
 
     // `fallbackHop` may be the dedicated hop group rather than a node. The
     // group is created further down, but the shadows below already point at it,
@@ -977,9 +1509,7 @@ class ChainProxyConfig {
     // A placeholder is enough here: ensureDedicatedHopGroup() replaces it with
     // the real member list later.
     if (chainTerminal == dedicatedHopGroupName &&
-        !groupList.any(
-          (g) => g is Map && g['name'] == dedicatedHopGroupName,
-        )) {
+        !groupList.any((g) => g is Map && g['name'] == dedicatedHopGroupName)) {
       groupList.insert(0, <String, dynamic>{
         'name': dedicatedHopGroupName,
         'type': 'select',
@@ -989,7 +1519,25 @@ class ChainProxyConfig {
     for (var i = 1; i < frontChain.length; i++) {
       final hopName = frontChain[i];
       final base = proxyConfigMap[hopName];
-      if (base == null) continue;
+      if (base == null) {
+        chainTerminal = chainProxyWithDialer(
+          rawConfig,
+          name: hopName,
+          dialer: chainTerminal,
+          outputName: frontHopShadowName(i, hopName),
+          extraProxies: extraProxyConfigs,
+          selectedMap: selectedMap,
+          policyAliases: policyAliases,
+        );
+        proxiesList = rawConfig['proxies'] as List;
+        groupList = rawConfig['proxy-groups'] as List;
+        groupList.add({
+          'name': exitShadowName(_chainExitLabel(hopName)),
+          'type': 'select',
+          'proxies': [chainTerminal],
+        });
+        continue;
+      }
       final shadowName = frontHopShadowName(i, hopName);
       final clone = Map<String, dynamic>.from(base);
       clone['name'] = shadowName;
@@ -1010,14 +1558,8 @@ class ChainProxyConfig {
       if (!hopExitExists) {
         final hopExit = Map<String, dynamic>.from(base);
         hopExit['name'] = hopExitName;
-        hopExit['dialer-proxy'] = chainTerminal == shadowName
-            ? (frontChain[i - 1] == 'DIRECT'
-                  ? null
-                  : frontChain[i - 1])
-            : chainTerminal;
-        if (hopExit['dialer-proxy'] == null) {
-          hopExit.remove('dialer-proxy');
-        }
+        hopExit['dialer-proxy'] = clone['dialer-proxy'];
+        if (hopExit['dialer-proxy'] == null) hopExit.remove('dialer-proxy');
         proxiesList.add(hopExit);
       }
     }
@@ -1027,44 +1569,25 @@ class ChainProxyConfig {
         (g) => g is Map && g['name'] == dedicatedHopGroupName,
       );
 
-      bool isInformationalName(String name) {
-        final lower = name.toLowerCase();
-        return lower.contains('剩余') ||
-            lower.contains('流量') ||
-            lower.contains('到期') ||
-            lower.contains('重置') ||
-            lower.contains('官网') ||
-            lower.contains('网站') ||
-            lower.contains('通知') ||
-            lower.contains('更新') ||
-            lower.contains('维护') ||
-            lower.contains('群') ||
-            lower.contains('频道') ||
-            lower.contains('发布') ||
-            lower.contains('提示') ||
-            lower.contains('traffic') ||
-            lower.contains('expire') ||
-            lower.contains('reset') ||
-            lower.contains('website') ||
-            lower.contains('notice') ||
-            lower.contains('info') ||
-            lower.contains('subscribe');
-      }
-
       final cleanAirportProxyNames = airportProxyNames
-          .where((name) => !isInformationalName(name))
+          .where((name) => !isInformationalProxyName(name, extended: true))
           .toList();
 
       final hopProxies = cleanAirportProxyNames.isNotEmpty
           ? List<dynamic>.from(cleanAirportProxyNames)
           : (airportProxyNames.isNotEmpty
                 ? List<dynamic>.from(airportProxyNames)
-                : <dynamic>['DIRECT']);
+                : <dynamic>[]);
+      if (hopProxies.isEmpty && originalProviderNames.isEmpty) {
+        throw FormatException(appLocalizations.domainNoEntryDirectFallback);
+      }
 
       final hopGroupMap = <String, dynamic>{
         'name': dedicatedHopGroupName,
         'type': 'select',
         'proxies': hopProxies,
+        if (originalProviderNames.isNotEmpty) 'use': originalProviderNames,
+        'empty-fallback': 'REJECT',
       };
 
       if (existingHopIndex != -1) {
@@ -1079,14 +1602,22 @@ class ChainProxyConfig {
     if (hopMode == ChainHopMode.threeHop && hasThreeHopNodes) {
       final validation = ChainTopologyValidator.validate(
         mode: ChainHopMode.threeHop,
+        generatedEntryGroup:
+            hop1.isEmpty && fallbackHop == dedicatedHopGroupName,
         hop1: fallbackHop,
         hop2: hop2Node.trim(),
         hop3: hop3Node.trim(),
+        availableProxyNames: [
+          ...proxyConfigMap.keys,
+          ...groupList.whereType<Map>().map(
+            (group) => group['name'].toString(),
+          ),
+        ],
         dedicatedGroupName: dedicatedGroupName,
       );
 
       if (!validation.isValid) {
-        return;
+        throw FormatException(validation.message);
       }
 
       if (fallbackHop == dedicatedHopGroupName) {
@@ -1098,17 +1629,33 @@ class ChainProxyConfig {
       final h2Config = proxyConfigMap[h2Name];
       final h3Config = proxyConfigMap[h3Name];
 
-      if (h2Config != null && h3Config != null) {
-        // Shadow Transit Node (Hop 2)
-        final shadowTransitName = transitShadowName(h2Name);
-        final shadowTransit = Map<String, dynamic>.from(h2Config);
-        shadowTransit['name'] = shadowTransitName;
-        if (chainTerminal != 'DIRECT') {
-          shadowTransit['dialer-proxy'] = chainTerminal;
-        } else {
-          shadowTransit.remove('dialer-proxy');
+      if (h2Config != null ||
+          groupList.any((g) => g is Map && g['name'] == h2Name)) {
+        final shadowTransitName = h2Config != null
+            ? transitShadowName(h2Name)
+            : chainProxyWithDialer(
+                rawConfig,
+                name: h2Name,
+                dialer: chainTerminal,
+                outputName: transitShadowName(h2Name),
+                extraProxies: extraProxyConfigs,
+                selectedMap: selectedMap,
+                policyAliases: policyAliases,
+              );
+        proxiesList = rawConfig['proxies'] as List;
+        groupList = rawConfig['proxy-groups'] as List;
+        final transitMap = h2Config == null
+            ? null
+            : Map<String, dynamic>.from(h2Config);
+        if (transitMap != null) {
+          transitMap['name'] = shadowTransitName;
+          if (chainTerminal != 'DIRECT') {
+            transitMap['dialer-proxy'] = chainTerminal;
+          } else {
+            transitMap.remove('dialer-proxy');
+          }
+          proxiesList.add(transitMap);
         }
-        proxiesList.add(shadowTransit);
 
         // 中转自己也能当出口：只经入口拨号，不再往下接落地。
         // 这样"中转"和"住宅 IP"就是同一层概念——都是链式出口，只是跳数不同。
@@ -1117,36 +1664,68 @@ class ChainProxyConfig {
             !proxiesList.any(
               (p) => p is Map && p['name'] == transitAsExitName,
             )) {
-          final transitExit = Map<String, dynamic>.from(h2Config);
-          transitExit['name'] = transitAsExitName;
-          if (chainTerminal != 'DIRECT') {
-            transitExit['dialer-proxy'] = chainTerminal;
+          if (transitMap != null) {
+            final transitExit = Map<String, dynamic>.from(transitMap)
+              ..['name'] = transitAsExitName;
+            proxiesList.add(transitExit);
+            injectedProxyNames.add(transitAsExitName);
           } else {
-            transitExit.remove('dialer-proxy');
+            final transitExit = chainProxyWithDialer(
+              rawConfig,
+              name: h2Name,
+              dialer: chainTerminal,
+              outputName: transitAsExitName,
+              extraProxies: extraProxyConfigs,
+              selectedMap: selectedMap,
+              policyAliases: policyAliases,
+            );
+            proxiesList = rawConfig['proxies'] as List;
+            groupList = rawConfig['proxy-groups'] as List;
+            injectedProxyNames.add(transitExit);
           }
-          proxiesList.add(transitExit);
-          injectedProxyNames.add(transitAsExitName);
         }
 
         // Shadow Exit Node (Hop 3)
-        final shadowExitName = exitShadowName(h3Name);
-        final shadowExit = Map<String, dynamic>.from(h3Config);
-        shadowExit['name'] = shadowExitName;
-        shadowExit['dialer-proxy'] = shadowTransitName;
-        proxiesList.add(shadowExit);
-
-        injectedProxyNames.add(shadowExitName);
+        final shadowExitName = exitProbeName(h3Name);
+        if (h3Config != null) {
+          final shadowExit = Map<String, dynamic>.from(h3Config)
+            ..['name'] = shadowExitName
+            ..['dialer-proxy'] = shadowTransitName;
+          proxiesList.add(shadowExit);
+          injectedProxyNames.add(shadowExitName);
+        } else {
+          final shadowExit = chainProxyWithDialer(
+            rawConfig,
+            name: h3Name,
+            dialer: shadowTransitName,
+            outputName: shadowExitName,
+            extraProxies: extraProxyConfigs,
+            selectedMap: selectedMap,
+            policyAliases: policyAliases,
+          );
+          proxiesList = rawConfig['proxies'] as List;
+          groupList = rawConfig['proxy-groups'] as List;
+          injectedProxyNames.add(shadowExit);
+        }
       }
     } else if (hopMode == ChainHopMode.twoHop && hasTwoHopNodes) {
       final validation = ChainTopologyValidator.validate(
         mode: ChainHopMode.twoHop,
+        generatedEntryGroup:
+            hop1.isEmpty && fallbackHop == dedicatedHopGroupName,
         hop1: fallbackHop,
         hop2: hop2Node.trim(),
+        availableProxyNames: [
+          ...proxyConfigMap.keys,
+          ...groupList.whereType<Map>().map(
+            (group) => group['name'].toString(),
+          ),
+        ],
         dedicatedGroupName: dedicatedGroupName,
       );
 
       if (!validation.isValid) {
-        return;
+        throw FormatException(validation.message);
       }
 
       if (fallbackHop == dedicatedHopGroupName) {
@@ -1164,7 +1743,7 @@ class ChainProxyConfig {
       } else {
         final h2Config = proxyConfigMap[h2Name];
         if (h2Config != null) {
-          final shadowExitName = exitShadowName(h2Name);
+          final shadowExitName = exitProbeName(h2Name);
           final shadowExit = Map<String, dynamic>.from(h2Config);
           shadowExit['name'] = shadowExitName;
           if (chainTerminal != 'DIRECT') {
@@ -1174,6 +1753,19 @@ class ChainProxyConfig {
           }
           proxiesList.add(shadowExit);
           injectedProxyNames.add(shadowExitName);
+        } else {
+          final shadowExit = chainProxyWithDialer(
+            rawConfig,
+            name: h2Name,
+            dialer: chainTerminal,
+            outputName: exitShadowName(_chainExitLabel(h2Name)),
+            extraProxies: extraProxyConfigs,
+            selectedMap: selectedMap,
+            policyAliases: policyAliases,
+          );
+          proxiesList = rawConfig['proxies'] as List;
+          groupList = rawConfig['proxy-groups'] as List;
+          injectedProxyNames.add(shadowExit);
         }
       }
     }
@@ -1188,8 +1780,14 @@ class ChainProxyConfig {
           : chainTerminal;
       if (effectiveHop != 'DIRECT' &&
           effectiveHop != dedicatedHopGroupName &&
-          !airportProxyNames.contains(effectiveHop)) {
-        effectiveHop = chainTerminal;
+          !airportProxyNames.contains(effectiveHop) &&
+          !groupList.any((g) => g is Map && g['name'] == effectiveHop)) {
+        throw FormatException(
+          appLocalizations.domainLandingEntryMissing(
+            effectiveHop,
+            landing.name,
+          ),
+        );
       }
 
       if (effectiveHop == dedicatedHopGroupName) {
@@ -1212,7 +1810,7 @@ class ChainProxyConfig {
       // 出口变体是在 frontChain 循环里直接塞进 proxiesList 的，那时
       // injectedProxyNames 还没声明，加不进去。结果它们成了"有代理、没组"
       // 的孤儿：代理页按组渲染，这些节点既不显示也测不了延迟。
-      for (final proxy in proxiesList) {
+      for (final proxy in [...proxiesList, ...groupList]) {
         if (proxy is! Map) continue;
         final name = proxy['name']?.toString() ?? '';
         if (name.isEmpty) continue;
@@ -1270,6 +1868,12 @@ class ChainProxyConfig {
 
       // 2. Auto-inject into user selector groups without circular loops
       if (autoInjectGroups) {
+        final dialerGroups = proxyDependencyClosure(
+          injectedProxyNames,
+          groupList,
+          proxiesList,
+          (rawConfig['proxy-providers'] as Map?) ?? const {},
+        );
         const excludedGroupKeywords = [
           '直连',
           '拦截',
@@ -1282,17 +1886,35 @@ class ChainProxyConfig {
           '漏网之鱼',
         ];
 
-        for (final g in groupList) {
-          if (g is! Map) continue;
+        late final defaultNames = {
+          for (final item in [...groupList, ...proxiesList].whereType<Map>())
+            item['name'].toString(),
+          ...proxyConfigMap.keys,
+          ...((rawConfig['proxy-providers'] as Map?) ?? const {}).keys
+              .whereType<String>(),
+        };
+        final originalCount = groupList.length;
+        for (var i = 0; i < originalCount; i++) {
+          final g = groupList[i];
+          if (g is! Map || g[fixedProviderNodeKey] == true) continue;
           final groupName = g['name']?.toString() ?? '';
           if (groupName == effectiveDedicatedGroupName ||
               groupName == dedicatedHopGroupName ||
+              dialerGroups.contains(groupName) ||
+              sourceHopDependencies.contains(groupName) ||
               groupName == 'GLOBAL') {
             continue;
           }
 
-          final lower = groupName.toLowerCase();
-          if (excludedGroupKeywords.any((kw) => lower.contains(kw))) {
+          if (injectionGroups != null) {
+            if (!groupNameSet.contains(groupName) ||
+                !injectionGroups.contains(groupName) ||
+                !isInjectionSelector(g)) {
+              continue;
+            }
+          } else if (excludedGroupKeywords.any(
+            groupName.toLowerCase().contains,
+          )) {
             continue;
           }
 
@@ -1301,6 +1923,15 @@ class ChainProxyConfig {
             final groupProxies = g['proxies'] is List
                 ? List<dynamic>.from(g['proxies'] as List)
                 : <dynamic>[];
+
+            if (injectionGroups != null &&
+                groupProxies.isEmpty &&
+                g['use'] is List &&
+                (g['use'] as List).isNotEmpty) {
+              groupProxies.add(
+                preserveProviderDefault(g, groupList, defaultNames),
+              );
+            }
 
             if (createDedicatedGroup &&
                 !groupProxies.contains(effectiveDedicatedGroupName)) {
@@ -1320,6 +1951,12 @@ class ChainProxyConfig {
       rawConfig['proxy-groups'] = groupList;
     }
 
+    separateProviderGroupNames(
+      groupList,
+      (rawConfig['proxy-providers'] as Map?) ?? const {},
+      proxiesList.whereType<Map>().map((p) => p['name'].toString()),
+    );
+
     // DNS resolution & fake-ip-filter for landing proxies
     final dns = rawConfig['dns'];
     if (dns is Map) {
@@ -1327,33 +1964,22 @@ class ChainProxyConfig {
       final List<dynamic> psnList = (psn is List)
           ? List<dynamic>.from(psn)
           : (psn is String ? [psn] : <dynamic>[]);
-      for (final s in [
-        '223.5.5.5',
-        '119.29.29.29',
-        '114.114.114.114',
-        'system://',
-      ]) {
-        if (!psnList.contains(s)) {
-          psnList.add(s);
-        }
+      if (activeLandings.isNotEmpty && psnList.isEmpty) {
+        psnList.addAll([
+          'https://1.1.1.1/dns-query',
+          'https://dns.google/dns-query',
+        ]);
       }
-      dns['proxy-server-nameserver'] = psnList;
+      if (psnList.isNotEmpty) dns['proxy-server-nameserver'] = psnList;
 
       final defNs = dns['default-nameserver'];
       final List<dynamic> defNsList = (defNs is List)
           ? List<dynamic>.from(defNs)
           : (defNs is String ? [defNs] : <dynamic>[]);
-      for (final s in [
-        '223.5.5.5',
-        '119.29.29.29',
-        '114.114.114.114',
-        'system://',
-      ]) {
-        if (!defNsList.contains(s)) {
-          defNsList.add(s);
-        }
+      if (activeLandings.isNotEmpty && defNsList.isEmpty) {
+        defNsList.addAll(['1.1.1.1', '8.8.8.8']);
       }
-      dns['default-nameserver'] = defNsList;
+      if (defNsList.isNotEmpty) dns['default-nameserver'] = defNsList;
 
       final fif = dns['fake-ip-filter'];
       final List<dynamic> fifList = (fif is List)
@@ -1370,9 +1996,7 @@ class ChainProxyConfig {
       }
       dns['fake-ip-filter'] = fifList;
     }
-
   }
-
 }
 
 class LandingProxyParser {
@@ -1524,36 +2148,42 @@ class LandingProxyParser {
 }
 
 enum TargetService {
-  cloudflare(
-    'Cloudflare',
-    'https://cp.cloudflare.com/generate_204',
-    '基础网络与 CDN 连通',
-  ),
-  google('Google', 'https://www.google.com/generate_204', '谷歌搜索与基础生态'),
-  openai('OpenAI / ChatGPT', 'https://chatgpt.com', 'ChatGPT 与大模型交互'),
-  tiktok('TikTok', 'https://www.tiktok.com', '海外短视频与社媒运营'),
-  amazon('Amazon', 'https://www.amazon.com', '跨境电商与海淘支付'),
-  youtube('YouTube', 'https://www.youtube.com/generate_204', '4K 流媒体与音视频传输');
+  cloudflare('Cloudflare', 'https://cp.cloudflare.com/generate_204'),
+  google('Google', 'https://www.google.com/generate_204'),
+  openai('OpenAI / ChatGPT', 'https://chatgpt.com'),
+  tiktok('TikTok', 'https://www.tiktok.com'),
+  amazon('Amazon', 'https://www.amazon.com'),
+  youtube('YouTube', 'https://www.youtube.com/generate_204');
 
   final String label;
   final String testUrl;
-  final String desc;
+  String get desc => switch (this) {
+    cloudflare => appLocalizations.domainTargetCloudflare,
+    google => appLocalizations.domainTargetGoogle,
+    openai => appLocalizations.domainTargetOpenai,
+    tiktok => appLocalizations.domainTargetTiktok,
+    amazon => appLocalizations.domainTargetAmazon,
+    youtube => appLocalizations.domainTargetYoutube,
+  };
 
-  const TargetService(this.label, this.testUrl, this.desc);
+  const TargetService(this.label, this.testUrl);
 }
 
 class TargetHealthResult {
   final TargetService service;
   final int? delay;
   final bool isSuccess;
-  final String? error;
+  final String? _error;
+  final String? Function()? errorBuilder;
+  String? get error => errorBuilder?.call() ?? _error;
 
   const TargetHealthResult({
     required this.service,
     this.delay,
     required this.isSuccess,
-    this.error,
-  });
+    String? error,
+    this.errorBuilder,
+  }) : _error = error;
 
   Map<String, dynamic> toJson() => {
     'service': service.name,
@@ -1576,16 +2206,26 @@ class TargetHealthResult {
 }
 
 enum HealthStatus {
-  healthy('正常', '全项服务连接顺畅'),
-  warning('部分受限', '基础可用，个别目标服务超时'),
-  error('不可用', '无法连通或身份验证失败'),
-  testing('检测中', '正在测试各项服务连通性'),
-  untested('未体检', '尚未进行可用性检测');
+  healthy,
+  warning,
+  error,
+  testing,
+  untested;
 
-  final String label;
-  final String desc;
-
-  const HealthStatus(this.label, this.desc);
+  String get label => switch (this) {
+    healthy => appLocalizations.healthHealthy,
+    warning => appLocalizations.healthWarning,
+    error => appLocalizations.healthError,
+    testing => appLocalizations.testingHealth,
+    untested => appLocalizations.healthUntested,
+  };
+  String get desc => switch (this) {
+    healthy => appLocalizations.domainHealthHealthy,
+    warning => appLocalizations.domainHealthLimited,
+    error => appLocalizations.domainHealthUnavailable,
+    testing => appLocalizations.domainHealthChecking,
+    untested => appLocalizations.domainHealthUntested,
+  };
 }
 
 class ProxyHealthReport {
@@ -1593,7 +2233,9 @@ class ProxyHealthReport {
   final String proxyName;
   final HealthStatus status;
   final List<TargetHealthResult> targets;
-  final String diagnosticTips;
+  final String _diagnosticTips;
+  final String Function()? diagnosticTipsBuilder;
+  String get diagnosticTips => diagnosticTipsBuilder?.call() ?? _diagnosticTips;
   final DateTime testedAt;
   final int? minDelay;
   final int? avgDelay;
@@ -1603,11 +2245,12 @@ class ProxyHealthReport {
     required this.proxyName,
     required this.status,
     this.targets = const [],
-    this.diagnosticTips = '',
+    String diagnosticTips = '',
+    this.diagnosticTipsBuilder,
     required this.testedAt,
     this.minDelay,
     this.avgDelay,
-  });
+  }) : _diagnosticTips = diagnosticTips;
 
   bool get isHealthy => status == HealthStatus.healthy;
   bool get hasError => status == HealthStatus.error;
@@ -1660,269 +2303,5 @@ class ProxyHealthReport {
       minDelay: json['minDelay'] as int?,
       avgDelay: json['avgDelay'] as int?,
     );
-  }
-}
-
-class DirectCheckResult {
-  final bool isSuccess;
-  final int? delay;
-  final String message;
-  final bool isAuthError;
-
-  const DirectCheckResult({
-    required this.isSuccess,
-    this.delay,
-    required this.message,
-    this.isAuthError = false,
-  });
-}
-
-class DirectSocketVerifier {
-  static Future<DirectCheckResult> verify({
-    required String server,
-    required int port,
-    ChainProxyProtocol protocol = ChainProxyProtocol.socks5,
-    String username = '',
-    String password = '',
-    Duration timeout = const Duration(seconds: 4),
-  }) async {
-    final sw = Stopwatch()..start();
-    Socket? socket;
-    try {
-      socket = await Socket.connect(server, port, timeout: timeout);
-      if (protocol == ChainProxyProtocol.socks5) {
-        final res = await _verifySocks5(socket, username, password, timeout);
-        sw.stop();
-        return DirectCheckResult(
-          isSuccess: res.isSuccess,
-          delay: sw.elapsedMilliseconds,
-          message: res.message,
-          isAuthError: res.isAuthError,
-        );
-      } else if (protocol == ChainProxyProtocol.http) {
-        final res = await _verifyHttp(
-          socket,
-          server,
-          port,
-          username,
-          password,
-          timeout,
-        );
-        sw.stop();
-        return DirectCheckResult(
-          isSuccess: res.isSuccess,
-          delay: sw.elapsedMilliseconds,
-          message: res.message,
-          isAuthError: res.isAuthError,
-        );
-      } else {
-        sw.stop();
-        return DirectCheckResult(
-          isSuccess: true,
-          delay: sw.elapsedMilliseconds,
-          message: 'TCP 端口连通正常 (${protocol.displayName})',
-        );
-      }
-    } on SocketException catch (e) {
-      sw.stop();
-      return DirectCheckResult(
-        isSuccess: false,
-        message: '连接失败: ${e.osError?.message ?? e.message}',
-      );
-    } on TimeoutException {
-      sw.stop();
-      return DirectCheckResult(
-        isSuccess: false,
-        message: '连接超时（超过 ${timeout.inSeconds} 秒未响应）',
-      );
-    } catch (e) {
-      sw.stop();
-      return DirectCheckResult(isSuccess: false, message: '测试异常: $e');
-    } finally {
-      try {
-        await socket?.close();
-        socket?.destroy();
-      } catch (_) {}
-    }
-  }
-
-  static Future<({bool isSuccess, String message, bool isAuthError})>
-  _verifySocks5(
-    Socket socket,
-    String username,
-    String password,
-    Duration timeout,
-  ) async {
-    final hasAuth = username.isNotEmpty || password.isNotEmpty;
-    socket.add([0x05, 0x02, 0x00, 0x02]);
-    await socket.flush();
-
-    final resp = await _readExactBytes(socket, 2, timeout);
-    if (resp.length < 2 || resp[0] != 0x05) {
-      return (isSuccess: false, message: '非标准 SOCKS5 协议响应', isAuthError: false);
-    }
-
-    final method = resp[1];
-    if (method == 0xFF) {
-      return (isSuccess: false, message: 'SOCKS5 服务端拒绝认证方法', isAuthError: true);
-    }
-
-    if (method == 0x02) {
-      if (!hasAuth) {
-        return (
-          isSuccess: false,
-          message: '服务端要求账号密码认证，但当前未配置',
-          isAuthError: true,
-        );
-      }
-      final uBytes = utf8.encode(username);
-      final pBytes = utf8.encode(password);
-      final authPacket = <int>[
-        0x01,
-        uBytes.length,
-        ...uBytes,
-        pBytes.length,
-        ...pBytes,
-      ];
-      socket.add(authPacket);
-      await socket.flush();
-
-      final authResp = await _readExactBytes(socket, 2, timeout);
-      if (authResp.length < 2 || authResp[1] != 0x00) {
-        return (
-          isSuccess: false,
-          message: '住宅 IP 账号或密码错误 (认证失败)',
-          isAuthError: true,
-        );
-      }
-    }
-
-    return (
-      isSuccess: true,
-      message: method == 0x02 ? 'SOCKS5 认证成功，连接正常' : 'SOCKS5 握手成功 (免密)',
-      isAuthError: false,
-    );
-  }
-
-  static Future<({bool isSuccess, String message, bool isAuthError})>
-  _verifyHttp(
-    Socket socket,
-    String server,
-    int port,
-    String username,
-    String password,
-    Duration timeout,
-  ) async {
-    final hasAuth = username.isNotEmpty || password.isNotEmpty;
-    final headers = StringBuffer();
-    headers.write('CONNECT 1.1.1.1:80 HTTP/1.1\r\n');
-    headers.write('Host: 1.1.1.1:80\r\n');
-    headers.write('User-Agent: Fluxora/1.0\r\n');
-    if (hasAuth) {
-      final cred = base64Encode(utf8.encode('$username:$password'));
-      headers.write('Proxy-Authorization: Basic $cred\r\n');
-    }
-    headers.write('\r\n');
-
-    socket.write(headers.toString());
-    await socket.flush();
-
-    final respLine = await _readLine(socket, timeout);
-    if (respLine.contains('200')) {
-      return (isSuccess: true, message: 'HTTP 代理握手成功', isAuthError: false);
-    } else if (respLine.contains('407')) {
-      return (
-        isSuccess: false,
-        message: 'HTTP 代理鉴权失败 (407 账号或密码错误)',
-        isAuthError: true,
-      );
-    } else {
-      return (
-        isSuccess: false,
-        message: 'HTTP 代理响应异常: ${respLine.trim()}',
-        isAuthError: false,
-      );
-    }
-  }
-
-  static Future<List<int>> _readExactBytes(
-    Socket socket,
-    int count,
-    Duration timeout,
-  ) async {
-    final completer = Completer<List<int>>();
-    final buffer = <int>[];
-    StreamSubscription? sub;
-
-    final timer = Timer(timeout, () {
-      if (!completer.isCompleted) {
-        completer.complete(buffer);
-      }
-    });
-
-    sub = socket.listen(
-      (data) {
-        buffer.addAll(data);
-        if (buffer.length >= count && !completer.isCompleted) {
-          timer.cancel();
-          completer.complete(buffer.sublist(0, count));
-          sub?.cancel();
-        }
-      },
-      onError: (_) {
-        timer.cancel();
-        if (!completer.isCompleted) completer.complete(buffer);
-      },
-      onDone: () {
-        timer.cancel();
-        if (!completer.isCompleted) completer.complete(buffer);
-      },
-    );
-
-    final res = await completer.future;
-    timer.cancel();
-    sub.cancel();
-    return res;
-  }
-
-  static Future<String> _readLine(Socket socket, Duration timeout) async {
-    final completer = Completer<String>();
-    final buffer = <int>[];
-    late StreamSubscription sub;
-
-    final timer = Timer(timeout, () {
-      if (!completer.isCompleted) {
-        completer.complete(utf8.decode(buffer, allowMalformed: true));
-      }
-    });
-
-    sub = socket.listen(
-      (data) {
-        buffer.addAll(data);
-        final text = utf8.decode(buffer, allowMalformed: true);
-        if (text.contains('\n') && !completer.isCompleted) {
-          timer.cancel();
-          completer.complete(text.split('\n').first);
-          sub.cancel();
-        }
-      },
-      onError: (_) {
-        timer.cancel();
-        if (!completer.isCompleted) {
-          completer.complete(utf8.decode(buffer, allowMalformed: true));
-        }
-      },
-      onDone: () {
-        timer.cancel();
-        if (!completer.isCompleted) {
-          completer.complete(utf8.decode(buffer, allowMalformed: true));
-        }
-      },
-    );
-
-    final res = await completer.future;
-    timer.cancel();
-    sub.cancel();
-    return res;
   }
 }

@@ -313,24 +313,6 @@ std::optional<LRESULT> TrayManagerPlugin::HandleWindowProc(HWND hWnd,
       channel->InvokeMethod("onMenuOpen",
                             std::make_unique<flutter::EncodableValue>());
     }
-  } else if (message == WM_MENUSELECT) {
-    HMENU hmenu = (HMENU)lParam;
-    if (hmenu == hMenu || hmenu == NULL) {
-      UINT flags = (UINT)HIWORD(wParam);
-
-      if (hmenu == NULL && flags == 0xFFFF && is_menu_open_) {
-        is_menu_open_ = false;
-        channel->InvokeMethod("onMenuClose",
-                              std::make_unique<flutter::EncodableValue>());
-      }
-    }
-  } else if (message == WM_COMMAND) {
-    flutter::EncodableMap eventData = flutter::EncodableMap();
-    eventData[flutter::EncodableValue("id")] =
-        flutter::EncodableValue((int)wParam);
-
-    channel->InvokeMethod("onTrayMenuItemClick",
-                          std::make_unique<flutter::EncodableValue>(eventData));
   } else if (message == WM_MYMESSAGE) {
     switch (lParam) {
       case WM_LBUTTONUP:
@@ -482,12 +464,6 @@ void TrayManagerPlugin::SetContextMenu(
 void TrayManagerPlugin::PopUpContextMenu(
     const flutter::MethodCall<flutter::EncodableValue>& method_call,
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
-  const flutter::EncodableMap& args =
-      std::get<flutter::EncodableMap>(*method_call.arguments());
-
-  bool bringAppToFront =
-      std::get<bool>(args.at(flutter::EncodableValue("bringAppToFront")));
-
   HWND hWnd = GetMainWindow();
 
   double x, y;
@@ -503,12 +479,22 @@ void TrayManagerPlugin::PopUpContextMenu(
   x = cursorPos.x;
   y = cursorPos.y;
 
-  if (bringAppToFront) {
-    SetForegroundWindow(hWnd);
+  // The menu owner must be foreground for outside clicks to dismiss a tray
+  // menu. This also works for a hidden window without showing the application.
+  SetForegroundWindow(hWnd);
+  // Dispatch the selected ID before onMenuClose lets Dart install a queued
+  // menu. WM_COMMAND would arrive after the old IDs had been retired.
+  const int selected = TrackPopupMenu(
+      hMenu, TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD,
+      static_cast<int>(x), static_cast<int>(y), 0, hWnd, nullptr);
+  if (selected != 0) {
+    flutter::EncodableMap eventData;
+    eventData[flutter::EncodableValue("id")] = flutter::EncodableValue(selected);
+    channel->InvokeMethod("onTrayMenuItemClick",
+                          std::make_unique<flutter::EncodableValue>(eventData));
   }
-  TrackPopupMenu(hMenu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, static_cast<int>(x),
-                 static_cast<int>(y), 0, hWnd, NULL);
-  // Fallback: ensure onMenuClose is sent if WM_MENUSELECT didn't trigger it
+  // Complete the notification-area menu cycle before another tray click.
+  PostMessage(hWnd, WM_NULL, 0, 0);
   if (is_menu_open_) {
     is_menu_open_ = false;
     channel->InvokeMethod("onMenuClose",
@@ -531,8 +517,14 @@ void TrayManagerPlugin::GetBounds(
   double devicePixelRatio =
       std::get<double>(args.at(flutter::EncodableValue("devicePixelRatio")));
 
-  RECT rect;
-  Shell_NotifyIconGetRect(&niif, &rect);
+  RECT rect{};
+  if (devicePixelRatio <= 0 ||
+      FAILED(Shell_NotifyIconGetRect(&niif, &rect))) {
+    // Explorer may be recreating the notification area. Dart falls back to
+    // the application panel instead of positioning from uninitialized memory.
+    result->Success();
+    return;
+  }
   flutter::EncodableMap resultMap = flutter::EncodableMap();
 
   double x = rect.left / devicePixelRatio * 1.0f;

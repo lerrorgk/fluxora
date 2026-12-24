@@ -1,4 +1,12 @@
 import 'dart:typed_data';
+import 'dart:io';
+
+import 'package:collection/collection.dart';
+import 'package:fluxora/common/backup_archive.dart';
+import 'package:fluxora/common/backup_restore_preview.dart';
+import 'package:fluxora/common/config_diff.dart';
+import 'package:fluxora/common/config_preflight.dart';
+import 'package:fluxora/common/config_issue_localizations.dart';
 
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/common/dav_client.dart';
@@ -6,18 +14,41 @@ import 'package:fluxora/enum/enum.dart';
 import 'package:fluxora/models/models.dart';
 import 'package:fluxora/providers/config.dart';
 import 'package:fluxora/state.dart';
-import 'package:fluxora/widgets/delay_animation.dart';
 import 'package:fluxora/widgets/dialog.dart';
-import 'package:fluxora/widgets/fade_box.dart';
+import 'package:fluxora/widgets/fluxora/fluxora_card.dart';
+import 'package:fluxora/widgets/fluxora/fluxora_status.dart';
+import 'package:fluxora/widgets/chip.dart';
 import 'package:fluxora/widgets/input.dart';
 import 'package:fluxora/widgets/list.dart';
 import 'package:fluxora/widgets/text.dart';
+import 'package:fluxora/widgets/section_icon.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:intl/intl.dart';
+import 'package:intl/intl.dart' hide TextDirection;
 
-class BackupAndRecovery extends ConsumerWidget {
+class BackupAndRecovery extends ConsumerStatefulWidget {
   const BackupAndRecovery({super.key});
+  @override
+  ConsumerState<BackupAndRecovery> createState() => _BackupAndRecoveryState();
+}
+
+class _BackupAndRecoveryState extends ConsumerState<BackupAndRecovery> {
+  bool _busy = false;
+  Future<void> _run(Future<void> Function() action) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await action();
+    } catch (_) {
+      if (mounted) {
+        globalState.showNotifier(
+          context.l10n.uiTheOperationDidNotFinishCheckTheFile,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
 
   Future<void> _showAddWebDAV(DAV? dav) async {
     await globalState.showCommonDialog<String>(
@@ -25,26 +56,49 @@ class BackupAndRecovery extends ConsumerWidget {
     );
   }
 
-  Future<void> _backupOnWebDAV(DAVClient client) async {
-    // P1 ② — ask before generating the payload: an encrypted backup cannot be
-    // un-encrypted without the password, so the choice belongs up front.
+  Future<Uint8List?> _prepareExport() async {
     final choice = await globalState
-        .showCommonDialog<({bool encrypt, String password})>(
+        .showCommonDialog<
+          ({
+            bool encrypt,
+            String password,
+            bool allowUnencryptedSensitiveContent,
+          })
+        >(
           child: const BackupEncryptDialog(),
         );
-    if (choice == null) return;
-    final res = await globalState.appController.safeRun<bool>(
-      () async {
-        final backupData = await globalState.appController.backupData();
-        return await client.backup(
-          Uint8List.fromList(backupData),
-          password: choice.encrypt ? choice.password : null,
-        );
-      },
+    if (choice == null || !mounted) return null;
+    late final BackupInspection inspection;
+    final bytes = await globalState.appController.safeRun<Uint8List>(
+      () => globalState.appController.backupData(
+        password: choice.encrypt ? choice.password : null,
+        allowUnencryptedSensitiveContent:
+            choice.allowUnencryptedSensitiveContent,
+        onInspect: (value) => inspection = value,
+      ),
       needLoading: true,
       title: appLocalizations.backup,
     );
-    if (res != true) return;
+    if (bytes == null || !mounted) return null;
+    final accepted = await globalState.showCommonDialog<bool>(
+      child: BackupInspectionDialog(inspection: inspection, export: true),
+    );
+    if (accepted != true || !mounted) return null;
+    return bytes;
+  }
+
+  Future<void> _backupOnWebDAV(DAVClient client) async {
+    final payload = await _prepareExport();
+    if (payload == null) return;
+    final res = await globalState.appController.safeRun<bool>(
+      () => client.backup(payload),
+      needLoading: true,
+      title: appLocalizations.backup,
+    );
+    if (res == true && mounted) _showBackupSuccess();
+  }
+
+  void _showBackupSuccess() {
     globalState.showMessage(
       title: appLocalizations.backup,
       message: TextSpan(text: appLocalizations.backupSuccess),
@@ -52,32 +106,83 @@ class BackupAndRecovery extends ConsumerWidget {
     );
   }
 
-  Future<void> _recoveryOnWebDAV(
-    BuildContext context,
-    DAVClient client,
-    BackupEntry entry,
-    RecoveryOption recoveryOption,
-  ) async {
-    String? password;
-    if (entry.isEncrypted) {
-      password = await globalState.showCommonDialog<String>(
-        child: const BackupPasswordDialog(),
-      );
-      if (password == null || password.isEmpty || !context.mounted) return;
+  Future<List<int>?> _decodeBackup(List<int> data) async {
+    if (data.length > backupMaxBytes + 64) {
+      throw const BackupValidationException('Backup exceeds 128 MiB.');
     }
-    final res = await globalState.appController.safeRun<bool>(
+    if (!BackupCrypto.hasEncryptedHeader(data)) return data;
+    final password = await globalState.showCommonDialog<String>(
+      child: const BackupPasswordDialog(),
+    );
+    if (password == null || password.isEmpty || !mounted) return null;
+    return globalState.appController.safeRun<List<int>>(
       () async {
-        final data = await client.recovery(entry.name);
-        final plaintext = entry.isEncrypted
-            ? await _decryptBackup(data, password!)
-            : data;
-        await globalState.appController.recoveryData(plaintext, recoveryOption);
-        return true;
+        try {
+          return await BackupCrypto.decrypt(Uint8List.fromList(data), password);
+        } on Object {
+          throw appLocalizations.wrongBackupPassword;
+        }
       },
       needLoading: true,
       title: appLocalizations.recovery,
     );
-    if (res != true) return;
+  }
+
+  Future<void> _openBackup(List<int> bytes, {required bool viewOnly}) async {
+    final data = await _decodeBackup(bytes);
+    if (data == null || !mounted) return;
+    if (viewOnly) {
+      final inspection = await globalState.appController
+          .safeRun<BackupInspection>(
+            () => globalState.appController.inspectBackupData(data),
+            needLoading: true,
+          );
+      if (inspection == null || !mounted) return;
+      final preview = await globalState.showCommonDialog<bool>(
+        child: BackupInspectionDialog(inspection: inspection),
+      );
+      if (preview != true || !mounted) return;
+    }
+    final option = await globalState.showCommonDialog<RecoveryOption>(
+      child: const RecoveryOptionsDialog(),
+    );
+    if (option == null || !mounted) return;
+    final preview = await globalState.appController
+        .safeRun<BackupRestorePreview>(
+          () => globalState.appController.previewRecoveryData(data, option),
+          needLoading: true,
+          title: appLocalizations.recovery,
+        );
+    if (preview == null || !mounted) return;
+    var showSubset = false;
+    var selected = preview;
+    var confirmed = await globalState.showCommonDialog<bool>(
+      child: BackupRestorePreviewDialog(
+        preview: preview,
+        onPreviewValid: () => showSubset = true,
+      ),
+    );
+    if (showSubset && mounted) {
+      final subset = await globalState.appController
+          .safeRun<BackupRestorePreview>(
+            () => globalState.appController.previewRecoverableProfiles(preview),
+            needLoading: true,
+            title: appLocalizations.recovery,
+          );
+      if (subset == null || !mounted) return;
+      selected = subset;
+      confirmed = await globalState.showCommonDialog<bool>(
+        child: BackupRestorePreviewDialog(preview: subset, partial: true),
+      );
+    }
+    if (confirmed != true || !mounted) return;
+    final result = await globalState.appController.safeRun<List<String>>(
+      () => globalState.appController.confirmRecovery(selected),
+      needLoading: true,
+      title: appLocalizations.recovery,
+      silence: false,
+    );
+    if (result == null || !mounted) return;
     globalState.showMessage(
       title: appLocalizations.recovery,
       message: TextSpan(text: appLocalizations.recoverySuccess),
@@ -85,102 +190,65 @@ class BackupAndRecovery extends ConsumerWidget {
     );
   }
 
-  /// P1 ② — a wrong password and a tampered file fail the same way in GCM, so
-  /// they share one message: the user cannot tell them apart either.
-  Future<List<int>> _decryptBackup(List<int> data, String password) async {
-    try {
-      return await BackupCrypto.decrypt(Uint8List.fromList(data), password);
-    } on Object catch (_) {
-      throw appLocalizations.wrongBackupPassword;
-    }
-  }
-
   Future<void> _handleRecoveryOnWebDAV(
     BuildContext context,
-    DAVClient client,
-  ) async {
+    DAVClient client, {
+    bool viewOnly = false,
+  }) async {
     final entries = await globalState.appController.safeRun<List<BackupEntry>>(
       () => client.getBackupEntries(),
       needLoading: true,
       title: appLocalizations.recovery,
     );
-    if (!context.mounted) return;
-    if (entries == null || entries.isEmpty) {
+    if (!mounted) return;
+    if (entries == null) return;
+    if (entries.isEmpty) {
       globalState.showNotifier(appLocalizations.noBackupFileFound);
       return;
     }
-
-    // Pick a version first…
     final selected = await globalState.showCommonDialog<BackupEntry>(
       child: BackupVersionsDialog(entries: entries),
     );
-    if (selected == null || !context.mounted) return;
-
-    // …then confirm what restoring it will do. Two deliberate steps: choosing a
-    // version is not the same decision as overwriting the current setup.
-    final recoveryOption = await globalState.showCommonDialog<RecoveryOption>(
-      child: const RecoveryOptionsDialog(),
+    if (selected == null || !mounted) return;
+    final bytes = await globalState.appController.safeRun<List<int>>(
+      () => client.recovery(selected.name),
+      needLoading: true,
     );
-    if (recoveryOption == null || !context.mounted) return;
-
-    _recoveryOnWebDAV(context, client, selected, recoveryOption);
+    if (bytes != null && mounted) await _openBackup(bytes, viewOnly: viewOnly);
   }
 
   Future<void> _backupOnLocal(BuildContext context) async {
-    final res = await globalState.appController.safeRun<bool>(() async {
-      final backupData = await globalState.appController.backupData();
-      final value = await picker.saveFile(
-        utils.getBackupFileName(),
-        Uint8List.fromList(backupData),
-      );
-      if (value == null) return false;
-      return true;
-    }, title: appLocalizations.backup);
-    if (res != true) return;
-    globalState.showMessage(
-      title: appLocalizations.backup,
-      message: TextSpan(text: appLocalizations.backupSuccess),
-      cancelable: false,
-    );
-  }
-
-  Future<void> _recoveryOnLocal(RecoveryOption recoveryOption) async {
-    final file = await picker.pickerFile(withData: false);
-    final path = file?.path;
+    final payload = await _prepareExport();
+    if (payload == null) return;
     final res = await globalState.appController.safeRun<bool>(
       () async {
-        if (path != null) {
-          await globalState.appController.recoveryDataFromFile(
-            path,
-            recoveryOption,
-          );
-        } else if (file?.bytes != null) {
-          await globalState.appController.recoveryData(
-            List<int>.from(file!.bytes!),
-            recoveryOption,
-          );
-        } else {
-          return false;
-        }
-        return true;
+        final encrypted = BackupCrypto.hasEncryptedHeader(payload);
+        final name = '${utils.getBackupFileName()}${encrypted ? '.enc' : ''}';
+        return await picker.saveFile(name, payload) != null;
       },
       needLoading: true,
-      title: appLocalizations.recovery,
+      title: appLocalizations.backup,
     );
-    if (res != true) return;
-    globalState.showMessage(
-      title: appLocalizations.recovery,
-      message: TextSpan(text: appLocalizations.recoverySuccess),
-      cancelable: false,
-    );
+    if (res == true && mounted) _showBackupSuccess();
   }
 
-  Future<void> _handleRecoveryOnLocal(BuildContext context) async {
-    final recoveryOption = await globalState.showCommonDialog<RecoveryOption>(
-      child: const RecoveryOptionsDialog(),
-    );
-    if (recoveryOption == null || !context.mounted) return;
-    _recoveryOnLocal(recoveryOption);
+  Future<void> _handleRecoveryOnLocal(
+    BuildContext context, {
+    bool viewOnly = false,
+  }) async {
+    final selected = await picker.pickerFile(withData: false);
+    if (selected == null || !mounted) return;
+    final bytes = await globalState.appController.safeRun<List<int>>(() async {
+      if (selected.path case final path?) {
+        final file = File(path);
+        if (await file.length() > backupMaxBytes + 64) {
+          throw const BackupValidationException('Backup exceeds 128 MiB.');
+        }
+        return file.readAsBytes();
+      }
+      return selected.bytes ?? <int>[];
+    }, needLoading: true);
+    if (bytes != null && mounted) await _openBackup(bytes, viewOnly: viewOnly);
   }
 
   void _handleChange(String? value, WidgetRef ref) {
@@ -213,28 +281,43 @@ class BackupAndRecovery extends ConsumerWidget {
   }
 
   @override
-  Widget build(BuildContext context, ref) {
+  Widget build(BuildContext context) {
     final dav = ref.watch(appDAVSettingProvider);
     final client = dav != null ? DAVClient(dav) : null;
+    final compact =
+        MediaQuery.sizeOf(context).width < 420 ||
+        MediaQuery.textScalerOf(context).scale(1) > 1.3;
+    final accountAction = FilledButton.tonal(
+      onPressed: () => _showAddWebDAV(dav),
+      child: Text(dav == null ? appLocalizations.bind : appLocalizations.edit),
+    );
     return generateListView([
+      if (_busy && (ModalRoute.of(context)?.isCurrent ?? true))
+        Semantics(
+          liveRegion: true,
+          label: context.l10n.uiProcessingBackupOperation,
+          child: const LinearProgressIndicator(),
+        ),
       ...generateSection(
         title: appLocalizations.remote,
         items: [
           if (dav == null)
             ListItem(
-              leading: const Icon(Icons.account_box),
+              leading: compact ? null : const SectionIcon(Icons.cloud_rounded),
               title: Text(appLocalizations.noInfo),
-              subtitle: Text(appLocalizations.pleaseBindWebDAV),
-              trailing: FilledButton.tonal(
-                onPressed: () {
-                  _showAddWebDAV(dav);
-                },
-                child: Text(appLocalizations.bind),
+              subtitle: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: FluxoraSpacing.sm,
+                children: [
+                  Text(appLocalizations.pleaseBindWebDAV),
+                  if (compact) accountAction,
+                ],
               ),
+              trailing: compact ? null : accountAction,
             )
           else ...[
             ListItem(
-              leading: const Icon(Icons.account_box),
+              leading: compact ? null : const SectionIcon(Icons.cloud_rounded),
               title: TooltipText(
                 text: Text(
                   dav.user,
@@ -244,60 +327,60 @@ class BackupAndRecovery extends ConsumerWidget {
               ),
               subtitle: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 4),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: FluxoraSpacing.sm,
                   children: [
-                    Text(appLocalizations.connectivity),
                     FutureBuilder<bool>(
                       future: client!.pingCompleter.future,
                       builder: (_, snapshot) {
-                        return Center(
-                          child: FadeThroughBox(
-                            child:
-                                snapshot.connectionState != ConnectionState.done
-                                ? SizedBox(
-                                    width: 12,
-                                    height: 12,
-                                    child: SyncedLoading(
-                                      size: 12,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 1,
-                                      ),
-                                    ),
-                                  )
-                                : Container(
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      // Status dot: brand semantic roles, not
-                                      // Material's raw green/red — those sit at
-                                      // a different hue from every other status
-                                      // surface in the app.
-                                      color: snapshot.data == true
-                                          ? FluxoraColorSet.of(
-                                              Theme.of(context).brightness,
-                                            ).success
-                                          : FluxoraColorSet.of(
-                                              Theme.of(context).brightness,
-                                            ).error,
-                                    ),
-                                    width: 12,
-                                    height: 12,
-                                  ),
-                          ),
+                        final waiting =
+                            snapshot.connectionState != ConnectionState.done;
+                        final connected = snapshot.data == true;
+                        final color = waiting
+                            ? context.colorScheme.onSurfaceVariant
+                            : connected
+                            ? FluxoraColorSet.of(
+                                Theme.of(context).brightness,
+                              ).success
+                            : context.colorScheme.error;
+                        return Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          spacing: FluxoraSpacing.xs,
+                          children: [
+                            Icon(
+                              waiting
+                                  ? Icons.more_horiz
+                                  : connected
+                                  ? Icons.check_circle_outline
+                                  : Icons.error_outline,
+                              size: 18,
+                              color: color,
+                            ),
+                            Expanded(
+                              child: Text(
+                                waiting
+                                    ? context.l10n.uiCheckingConnection
+                                    : connected
+                                    ? context.l10n.connectionConnected
+                                    : context.l10n.healthError,
+                                style: context.textTheme.bodySmall?.copyWith(
+                                  color: color,
+                                ),
+                              ),
+                            ),
+                          ],
                         );
                       },
                     ),
+                    if (compact) accountAction,
                   ],
                 ),
               ),
-              trailing: FilledButton.tonal(
-                onPressed: () {
-                  _showAddWebDAV(dav);
-                },
-                child: Text(appLocalizations.edit),
-              ),
+              trailing: compact ? null : accountAction,
             ),
             ListItem.input(
+              leading: const SectionIcon(Icons.description_rounded),
               title: Text(appLocalizations.file),
               subtitle: Text(dav.fileName),
               delegate: InputDelegate(
@@ -310,17 +393,26 @@ class BackupAndRecovery extends ConsumerWidget {
               ),
             ),
             ListItem(
+              leading: const SectionIcon(Icons.cloud_upload_rounded),
               onTap: () {
-                _backupOnWebDAV(client);
+                _run(() => _backupOnWebDAV(client));
               },
               title: Text(appLocalizations.backup),
               subtitle: Text(appLocalizations.remoteBackupDesc),
             ),
             ListItem(
+              leading: const SectionIcon(Icons.inventory_2_rounded),
+              onTap: () => _run(
+                () => _handleRecoveryOnWebDAV(context, client, viewOnly: true),
+              ),
+              title: Text(context.l10n.uiViewBackups),
+            ),
+            ListItem(
+              leading: const SectionIcon(Icons.restore_rounded),
               onTap: () {
-                _handleRecoveryOnWebDAV(context, client);
+                _run(() => _handleRecoveryOnWebDAV(context, client));
               },
-              title: Text(appLocalizations.recovery),
+              title: Text(context.l10n.uiPreviewRestore),
               subtitle: Text(appLocalizations.remoteRecoveryDesc),
             ),
           ],
@@ -330,17 +422,25 @@ class BackupAndRecovery extends ConsumerWidget {
         title: appLocalizations.local,
         items: [
           ListItem(
+            leading: const SectionIcon(Icons.save_alt_rounded),
             onTap: () {
-              _backupOnLocal(context);
+              _run(() => _backupOnLocal(context));
             },
             title: Text(appLocalizations.backup),
             subtitle: Text(appLocalizations.localBackupDesc),
           ),
           ListItem(
+            leading: const SectionIcon(Icons.inventory_2_rounded),
+            onTap: () =>
+                _run(() => _handleRecoveryOnLocal(context, viewOnly: true)),
+            title: Text(context.l10n.uiViewBackup),
+          ),
+          ListItem(
+            leading: const SectionIcon(Icons.restore_rounded),
             onTap: () {
-              _handleRecoveryOnLocal(context);
+              _run(() => _handleRecoveryOnLocal(context));
             },
-            title: Text(appLocalizations.recovery),
+            title: Text(context.l10n.uiPreviewRestore),
             subtitle: Text(appLocalizations.localRecoveryDesc),
           ),
         ],
@@ -375,6 +475,469 @@ class BackupAndRecovery extends ConsumerWidget {
   }
 }
 
+class BackupInspectionDialog extends StatelessWidget {
+  const BackupInspectionDialog({
+    super.key,
+    required this.inspection,
+    this.export = false,
+  });
+  final BackupInspection inspection;
+  final bool export;
+
+  @override
+  Widget build(BuildContext context) => CommonDialog(
+    title: context.l10n.uiBackupContents,
+    maxWidth: 640,
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: Text(appLocalizations.cancel),
+      ),
+      FilledButton(
+        onPressed: () => Navigator.pop(context, true),
+        child: Text(
+          export
+              ? inspection.complete
+                    ? context.l10n.uiExportBackup
+                    : context.l10n.uiExportIncompleteBackup
+              : context.l10n.uiPreviewRestore,
+        ),
+      ),
+    ],
+    child: _BackupSummary(inspection: inspection),
+  );
+}
+
+class _BackupSummary extends StatefulWidget {
+  const _BackupSummary({required this.inspection, this.onlyProfiles = false});
+  final BackupInspection inspection;
+  final bool onlyProfiles;
+
+  @override
+  State<_BackupSummary> createState() => _BackupSummaryState();
+}
+
+class _BackupSummaryState extends State<_BackupSummary> {
+  BackupInspection get inspection => widget.inspection;
+  var _errorLimit = 3;
+
+  String _problem(BackupProblem problem) => switch (problem.code) {
+    'missing-profile' => context.l10n.extraBackupMissingProfile,
+    'missing-background' => context.l10n.extraBackupMissingBackground,
+    'missing-decryption-key' => context.l10n.extraBackupMissingDecryptionKey,
+    'invalid-profile' => context.l10n.extraBackupInvalidProfile,
+    'missing-script' => context.l10n.extraBackupMissingScript,
+    'missing-current-script' => context.l10n.extraBackupMissingCurrentScript,
+    'missing-current-profile' => context.l10n.extraBackupMissingCurrentProfile,
+    'missing-aggregate-source' =>
+      context.l10n.extraBackupMissingAggregateSource,
+    'missing-current-aggregate' =>
+      context.l10n.extraBackupMissingCurrentAggregate,
+    'missing-chain-profile' => context.l10n.extraBackupMissingChainProfile,
+    'missing-local-provider' => context.l10n.extraBackupMissingLocalProvider,
+    'invalid-settings-schema' => context.l10n.extraBackupInvalidSettingsSchema,
+    'missing-override-profile' =>
+      context.l10n.extraBackupMissingOverrideProfile,
+    _ => problem.message,
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final profiles = (inspection.config['profiles'] as List? ?? const [])
+        .whereType<Map>();
+    final labels = {
+      for (final profile in profiles)
+        if (profile['label'] case final String label
+            when label.trim().isNotEmpty)
+          profile['id']: redactConfigText(label),
+    };
+    final problems = groupBy(
+      inspection.problems.where((p) => !widget.onlyProfiles || p.profilesOnly),
+      (p) => p.code,
+    );
+    final findings = groupBy(
+      inspection.preflights.entries.expand((entry) {
+        final id = entry.key
+            .split('/')
+            .last
+            .replaceFirst(RegExp(r'\.ya?ml$'), '');
+        final name = labels[id] ?? redactConfigText(entry.key);
+        return entry.value.issues
+            .where((issue) => issue.code != 'runtime_not_verified')
+            .map((issue) => (name: name, issue: issue));
+      }),
+      (item) => (
+        item.issue.severity,
+        item.issue.code,
+        localizedConfigIssue(item.issue, l10n),
+      ),
+    );
+    final errors = findings.values
+        .where((g) => g.first.issue.severity == ConfigIssueSeverity.error)
+        .toList();
+    final notices = findings.values
+        .where((g) => g.first.issue.severity != ConfigIssueSeverity.error)
+        .toList();
+    final securityNotices = notices.where(
+      (g) =>
+          g.first.issue.code == 'tls_verification_disabled' ||
+          g.first.issue.code == 'lan_without_auth',
+    );
+    final limited = inspection.preflights.values.any((r) => r.truncated);
+    final scripts = !widget.onlyProfiles && inspection.scriptCount > 0;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Wrap(
+          spacing: 12,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(
+              widget.onlyProfiles
+                  ? l10n.meshProfileCount(inspection.profileCount)
+                  : l10n.uiProfilesScripts(
+                      inspection.profileCount,
+                      inspection.scriptCount,
+                    ),
+              style: context.textTheme.titleSmall,
+            ),
+            StatusCapsule(
+              status: inspection.integrityVerified
+                  ? FluxoraStatusKind.connected
+                  : FluxoraStatusKind.unknown,
+              maxLines: 3,
+              label: inspection.integrityVerified
+                  ? l10n.uiFileIntegrityVerified
+                  : l10n.uiLegacyFormatNoIntegrityManifest,
+            ),
+          ],
+        ),
+        if (inspection.createdAt != null)
+          Text(
+            DateFormat.yMd().add_Hm().format(inspection.createdAt!.toLocal()),
+            style: context.textTheme.bodySmall,
+          ),
+        if (inspection.archive.findFile('.fluxora_marker') == null)
+          Text(l10n.uiLegacyBackupsFromOtherClientsImportProfilesOnly),
+        if (scripts)
+          Text(
+            l10n.uiValidationDoesNotGuaranteeRuntimeSuccessScriptsWere,
+            style: context.textTheme.bodySmall,
+          ),
+        for (final group in problems.values)
+          if (group.first.code != 'invalid-profile' || errors.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                group.length > 1
+                    ? '${_problem(group.first)} ×${group.length}'
+                    : _problem(group.first),
+                style: TextStyle(color: context.colorScheme.error),
+              ),
+            ),
+        for (final group in errors.take(_errorLimit))
+          _BackupFinding(items: group),
+        if (_errorLimit < errors.length)
+          TextButton(
+            onPressed: () => setState(() => _errorLimit += 10),
+            child: Text(l10n.uiShowMore2(errors.length - _errorLimit)),
+          ),
+        if (limited)
+          Text(
+            l10n.uiTheDisplayLimitWasReachedChecksStillCovered,
+            style: context.textTheme.bodySmall,
+          ),
+        ExpansionTile(
+          tilePadding: EdgeInsets.zero,
+          dense: true,
+          expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+          title: Text(
+            notices.isEmpty
+                ? l10n.backupCheckDetails
+                : '${l10n.backupCheckDetails} · ${notices.length}',
+          ),
+          subtitle: securityNotices.isEmpty
+              ? null
+              : Text(
+                  securityNotices
+                      .map((g) {
+                        final issue = g.first.issue;
+                        return '${localizedConfigIssue(issue, l10n).message}${g.length > 1 ? ' ×${g.length}' : ''}';
+                      })
+                      .join('\n'),
+                  style: context.textTheme.bodySmall,
+                ),
+          children: [
+            for (final group in notices) _BackupFinding(items: group),
+            if (inspection.schemaVersion != null)
+              Text(
+                '${l10n.uiSchema} ${inspection.schemaVersion} · ${redactConfigText(inspection.appVersion ?? 'Fluxora')}',
+              ),
+            if (!scripts) Text(l10n.uiConfigRuntimeNotVerifiedMessage),
+            if (!widget.onlyProfiles) ...[
+              const SizedBox(height: 8),
+              Text(
+                l10n.uiIncludedAndExcludedData,
+                style: context.textTheme.titleSmall,
+              ),
+              Text(
+                l10n.uiIncludesSettingsProfileBodiesDownloadedProxyProviderCaches,
+              ),
+              Text(
+                l10n.uiExcludesWARPAccountsHelperCredentialsRuntimeHistoryShared,
+              ),
+            ],
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _BackupFinding extends StatefulWidget {
+  const _BackupFinding({required this.items});
+  final List<({String name, ConfigPreflightIssue issue})> items;
+
+  @override
+  State<_BackupFinding> createState() => _BackupFindingState();
+}
+
+class _BackupFindingState extends State<_BackupFinding> {
+  var _limit = 10;
+
+  @override
+  Widget build(BuildContext context) {
+    final items = widget.items;
+    final issue = items.first.issue;
+    final text = localizedConfigIssue(issue, context.l10n);
+    final color = issue.severity == ConfigIssueSeverity.error
+        ? context.colorScheme.error
+        : null;
+    final names = items.map((item) => item.name).toSet();
+    return ExpansionTile(
+      tilePadding: EdgeInsets.zero,
+      dense: true,
+      expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+      title: Text(
+        names.length == 1
+            ? names.first
+            : context.l10n.meshProfileCount(names.length),
+        style: context.textTheme.titleSmall?.copyWith(color: color),
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+      ),
+      subtitle: Text(
+        items.length > names.length
+            ? '${text.message} ×${items.length}'
+            : text.message,
+      ),
+      childrenPadding: const EdgeInsets.only(bottom: 10),
+      children: [
+        Text('${text.message}\n${text.suggestion}'),
+        for (final item in items.take(_limit))
+          Text(
+            '${item.name} · ${item.issue.line == null ? item.issue.path : context.l10n.uiConfigIssuePosition(item.issue.column ?? 1, item.issue.line!)}',
+            style: context.textTheme.bodySmall,
+          ),
+        if (_limit < items.length)
+          TextButton(
+            onPressed: () => setState(() => _limit += 40),
+            child: Text(context.l10n.uiShowMore2(items.length - _limit)),
+          ),
+      ],
+    );
+  }
+}
+
+class BackupRestorePreviewDialog extends StatelessWidget {
+  const BackupRestorePreviewDialog({
+    super.key,
+    required this.preview,
+    this.onPreviewValid,
+    this.partial = false,
+  });
+  final BackupRestorePreview preview;
+  final VoidCallback? onPreviewValid;
+  final bool partial;
+
+  @override
+  Widget build(BuildContext context) {
+    final onlyProfiles = preview.option == RecoveryOption.onlyProfiles;
+    final count = onPreviewValid == null || partial
+        ? 0
+        : preview.recoverableProfileIds.length;
+    final changes = preview.profileDiffs.fold(
+      preview.settingsDiff.totalChanges,
+      (sum, item) => sum + item.diff.totalChanges,
+    );
+    final l10n = context.l10n;
+    return CommonDialog(
+      title: l10n.uiRestorePreview,
+      maxWidth: 640,
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(l10n.cancel),
+        ),
+        if (count > 0)
+          FilledButton(
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            ),
+            onPressed: () {
+              onPreviewValid!();
+              Navigator.pop(context);
+            },
+            child: Text('${l10n.backupPreviewValidProfiles} · $count'),
+          )
+        else
+          FilledButton(
+            onPressed: preview.canRestore
+                ? () => Navigator.pop(context, true)
+                : null,
+            child: Text(l10n.uiConfirmRestore),
+          ),
+      ],
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          FluxoraCard(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 4,
+              children: [
+                Text(
+                  '${onlyProfiles ? l10n.recoveryProfiles : l10n.recoveryAll} · ${Intl.message('recoveryStrategy_${preview.strategy.name}')}',
+                  style: context.textTheme.titleSmall,
+                ),
+                Text(
+                  l10n.uiPreviewOnlyNothingApplied,
+                  style: context.textTheme.bodySmall,
+                ),
+                if (!preview.canRestore && count == 0)
+                  Text(
+                    l10n.uiMissingOrInvalidContentsBlockRestore,
+                    style: context.textTheme.bodyMedium?.copyWith(
+                      color: context.colorScheme.error,
+                    ),
+                  )
+                else if (preview.strategy == RecoveryStrategy.override)
+                  Text(
+                    l10n.uiConfirmingWritesLocalConfiguration,
+                    style: context.textTheme.bodySmall,
+                  ),
+                if (partial || count > 0) Text(l10n.backupPartialHint),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          _BackupSummary(
+            inspection: preview.inspection,
+            onlyProfiles: onlyProfiles,
+          ),
+          if (preview.settingsDiff.hasChanges ||
+              preview.profileDiffs.isNotEmpty)
+            ExpansionTile(
+              tilePadding: EdgeInsets.zero,
+              dense: true,
+              title: Text(
+                '${l10n.uiChanges2} · ${changes == 0 ? l10n.uiFormattingOnly : l10n.uiChanges(changes)}',
+              ),
+              children: [
+                if (preview.settingsDiff.hasChanges)
+                  _BackupDiff(
+                    title: l10n.uiSettingsAndReferences,
+                    diff: preview.settingsDiff,
+                  ),
+                _BackupProfileDiffs(items: preview.profileDiffs),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _BackupProfileDiffs extends StatefulWidget {
+  const _BackupProfileDiffs({required this.items});
+  final List<BackupProfileDiff> items;
+  @override
+  State<_BackupProfileDiffs> createState() => _BackupProfileDiffsState();
+}
+
+class _BackupProfileDiffsState extends State<_BackupProfileDiffs> {
+  var _limit = 20;
+  @override
+  Widget build(BuildContext context) => Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      for (final item in widget.items.take(_limit))
+        _BackupDiff(title: item.label, diff: item.diff),
+      if (_limit < widget.items.length)
+        TextButton(
+          onPressed: () => setState(() => _limit += 20),
+          child: Text(
+            context.l10n.uiMoreDifferences(widget.items.length - _limit),
+          ),
+        ),
+    ],
+  );
+}
+
+class _BackupDiff extends StatefulWidget {
+  const _BackupDiff({required this.title, required this.diff});
+  final String title;
+  final ConfigDiffResult diff;
+  @override
+  State<_BackupDiff> createState() => _BackupDiffState();
+}
+
+class _BackupDiffState extends State<_BackupDiff> {
+  int _visible = 20;
+  @override
+  Widget build(BuildContext context) => ExpansionTile(
+    tilePadding: EdgeInsets.zero,
+    title: Text(widget.title),
+    subtitle: Text(
+      widget.diff.formatOnly
+          ? context.l10n.uiFormattingOnly
+          : widget.diff.hasChanges
+          ? context.l10n.uiChanges(widget.diff.totalChanges)
+          : context.l10n.aggregateNoDiff,
+    ),
+    children: [
+      for (final entry in widget.diff.entries.take(_visible))
+        ListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          title: Text(
+            '${configDiffKindLabel(entry.kind, context.l10n)} · ${entry.path}',
+          ),
+          subtitle: SelectableText(
+            entry.secretChanged
+                ? context.l10n.uiSecretChangedValuesAreHidden
+                : '${entry.before ?? '—'}\n→ ${entry.after ?? '—'}',
+            textDirection: entry.secretChanged ? null : TextDirection.ltr,
+          ),
+        ),
+      if (_visible < widget.diff.entries.length)
+        TextButton(
+          onPressed: () => setState(() => _visible += 20),
+          child: Text(context.l10n.uiShowMore),
+        ),
+      if (widget.diff.truncated)
+        Text(
+          context.l10n.uiDisplayIsLimitedTotalChanges(widget.diff.totalChanges),
+        ),
+    ],
+  );
+}
+
 /// item 6 (Bettbox 1.19.3) — pick which backup to restore.
 ///
 /// Versioned backups show the UTC instant decoded from their name (not the
@@ -398,12 +961,8 @@ class _BackupVersionsDialogState extends State<BackupVersionsDialog> {
     _selected = widget.entries.first;
   }
 
-  /// `2026-10-16 23:05:00 UTC`
-  String _formatUtc(DateTime utc) {
-    String p2(int v) => v.toString().padLeft(2, '0');
-    return '${utc.year}-${p2(utc.month)}-${p2(utc.day)} '
-        '${p2(utc.hour)}:${p2(utc.minute)}:${p2(utc.second)} UTC';
-  }
+  String _formatUtc(DateTime utc) =>
+      '${DateFormat.yMd().add_Hms().format(utc.toUtc())} UTC';
 
   @override
   Widget build(BuildContext context) {
@@ -421,48 +980,50 @@ class _BackupVersionsDialogState extends State<BackupVersionsDialog> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              ...widget.entries.map<Widget>((entry) {
-                final timestamp = entry.timestamp;
-                final subtitle = entry.isVersioned && timestamp != null
-                    ? _formatUtc(timestamp)
-                    : appLocalizations.legacyBackup;
+              ...widget.entries
+                  .map<Widget>((entry) {
+                    final timestamp = entry.timestamp;
+                    final subtitle = entry.isVersioned && timestamp != null
+                        ? _formatUtc(timestamp)
+                        : appLocalizations.legacyBackup;
 
-                return ListItem<BackupEntry>.radio(
-                  title: Row(
-                    children: [
-                      // P1 ② — an encrypted backup needs its password at
-                      // restore time; mark it before the user picks it.
-                      if (entry.isEncrypted) ...[
-                        Icon(
-                          Icons.lock_outline,
-                          size: 14,
-                          color: context.colorScheme.onSurfaceVariant,
-                        ),
-                        const SizedBox(width: 4),
-                      ],
-                      Expanded(
-                        child: Text(
-                          entry.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
+                    return ListItem<BackupEntry>.radio(
+                      title: Row(
+                        children: [
+                          // P1 ② — an encrypted backup needs its password at
+                          // restore time; mark it before the user picks it.
+                          if (entry.isEncrypted) ...[
+                            Icon(
+                              Icons.lock_outline,
+                              size: 14,
+                              color: context.colorScheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 4),
+                          ],
+                          Expanded(
+                            child: Text(
+                              entry.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
-                  subtitle: Text(subtitle),
-                  delegate: RadioDelegate<BackupEntry>(
-                    value: entry,
-                    groupValue: _selected,
-                    onChanged: (val) {
-                      if (val != null) {
-                        setState(() {
-                          _selected = val;
-                        });
-                      }
-                    },
-                  ),
-                );
-              }).separated(const Divider(height: 1)),
+                      subtitle: Text(subtitle),
+                      delegate: RadioDelegate<BackupEntry>(
+                        value: entry,
+                        groupValue: _selected,
+                        onChanged: (val) {
+                          if (val != null) {
+                            setState(() {
+                              _selected = val;
+                            });
+                          }
+                        },
+                      ),
+                    );
+                  })
+                  .separated(const Divider(height: 1)),
             ],
           ),
         ),
@@ -570,6 +1131,7 @@ class _WebDAVFormDialogState extends ConsumerState<WebDAVFormDialog> {
           children: [
             TextFormField(
               controller: uriController,
+              textDirection: TextDirection.ltr,
               maxLines: 5,
               minLines: 1,
               decoration: InputDecoration(
@@ -652,7 +1214,8 @@ class _BackupEncryptDialogState extends State<BackupEncryptDialog> {
   final _confirmController = TextEditingController();
   final _obscure = ValueNotifier<bool>(true);
   final _formKey = GlobalKey<FormState>();
-  bool _encrypt = false;
+  bool _encrypt = true;
+  bool _plainAccepted = false;
 
   @override
   void dispose() {
@@ -664,13 +1227,48 @@ class _BackupEncryptDialogState extends State<BackupEncryptDialog> {
 
   void _submit() {
     if (!_encrypt) {
-      Navigator.of(context).pop((encrypt: false, password: ''));
+      Navigator.of(context).pop((
+        encrypt: false,
+        password: '',
+        allowUnencryptedSensitiveContent: _plainAccepted,
+      ));
       return;
     }
     if (_formKey.currentState?.validate() != true) return;
     Navigator.of(
       context,
-    ).pop((encrypt: true, password: _passwordController.text));
+    ).pop((
+      encrypt: true,
+      password: _passwordController.text,
+      allowUnencryptedSensitiveContent: false,
+    ));
+  }
+
+  void _showEncryptionDetails() {
+    globalState.showCommonDialog<void>(
+      child: CommonDialog(
+        title: appLocalizations.encryptBackup,
+        maxWidth: 420,
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text(appLocalizations.close),
+          ),
+        ],
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          spacing: FluxoraSpacing.md,
+          children: [
+            Text(appLocalizations.encryptBackupDesc),
+            Text(
+              context
+                  .l10n
+                  .uiBackupsContainSubscriptionCredentialsPasswordsAndScriptsKeep,
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   @override
@@ -682,7 +1280,10 @@ class _BackupEncryptDialogState extends State<BackupEncryptDialog> {
           onPressed: () => Navigator.of(context).pop(),
           child: Text(appLocalizations.cancel),
         ),
-        TextButton(onPressed: _submit, child: Text(appLocalizations.confirm)),
+        TextButton(
+          onPressed: _encrypt || _plainAccepted ? _submit : null,
+          child: Text(appLocalizations.confirm),
+        ),
       ],
       child: Form(
         key: _formKey,
@@ -692,12 +1293,25 @@ class _BackupEncryptDialogState extends State<BackupEncryptDialog> {
             ListItem.switchItem(
               leading: const Icon(Icons.lock_outline),
               title: Text(appLocalizations.encryptBackup),
-              subtitle: Text(appLocalizations.encryptBackupDesc),
+              trailing: IconButton(
+                tooltip: appLocalizations.encryptBackupDesc,
+                onPressed: _showEncryptionDetails,
+                icon: const Icon(Icons.info_outline_rounded),
+              ),
               delegate: SwitchDelegate(
                 value: _encrypt,
                 onChanged: (value) => setState(() => _encrypt = value),
               ),
             ),
+            if (!_encrypt)
+              CheckboxListTile(
+                value: _plainAccepted,
+                controlAffinity: ListTileControlAffinity.leading,
+                contentPadding: EdgeInsets.zero,
+                onChanged: (value) =>
+                    setState(() => _plainAccepted = value == true),
+                title: Text(context.l10n.uiIConfirmExportingSecretsInPlaintext),
+              ),
             if (_encrypt) ...[
               ValueListenableBuilder(
                 valueListenable: _obscure,

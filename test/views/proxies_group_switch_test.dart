@@ -11,6 +11,7 @@ import 'package:fluxora/models/models.dart';
 import 'package:fluxora/providers/providers.dart';
 import 'package:fluxora/state.dart';
 import 'package:fluxora/views/proxies/tab.dart';
+import '../support/test_localizations.dart';
 
 /// Phase 04.3 — the proxy **group** switch (`views/proxies/tab.dart`).
 ///
@@ -85,7 +86,7 @@ void main() {
     return scrollable.position.pixels / scrollable.position.viewportDimension;
   }
 
-  /// What the strip paints the label with — the selected tab is `primary`, the
+  /// What the strip paints the label with — selected is `onSecondaryContainer`, the
   /// rest `onSurfaceVariant`.
   Color? labelColour(WidgetTester tester, String label) {
     final element = tester.element(
@@ -124,7 +125,7 @@ void main() {
     final scheme = Theme.of(tester.element(find.byType(TabBar))).colorScheme;
     expect(
       labelColour(tester, groupName),
-      scheme.primary,
+      scheme.onSecondaryContainer,
       reason: 'the strip marks the group as selected',
     );
   }
@@ -193,6 +194,9 @@ void main() {
           isMobileViewProvider.overrideWith((ref) => mobile),
         ],
         child: MaterialApp(
+          locale: testLocale,
+          supportedLocales: testSupportedLocales,
+          localizationsDelegates: testLocalizationsDelegates,
           home: Consumer(
             builder: (ctx, ref, _) {
               globalState.theme = CommonTheme.of(ctx, 1.0);

@@ -189,6 +189,7 @@ Map<String, dynamic> _$AppMessageToJson(_AppMessage instance) =>
 const _$AppMessageTypeEnumMap = {
   AppMessageType.log: 'log',
   AppMessageType.delay: 'delay',
+  AppMessageType.delayBatch: 'delayBatch',
   AppMessageType.request: 'request',
   AppMessageType.loaded: 'loaded',
   AppMessageType.speedTest: 'speedTest',
@@ -215,12 +216,14 @@ _Delay _$DelayFromJson(Map<String, dynamic> json) => _Delay(
   name: json['name'] as String,
   url: json['url'] as String,
   value: (json['value'] as num?)?.toInt(),
+  timedOut: json['timedOut'] as bool?,
 );
 
 Map<String, dynamic> _$DelayToJson(_Delay instance) => <String, dynamic>{
   'name': instance.name,
   'url': instance.url,
   'value': instance.value,
+  'timedOut': ?instance.timedOut,
 };
 
 _Now _$NowFromJson(Map<String, dynamic> json) =>
@@ -290,6 +293,7 @@ Map<String, dynamic> _$ActionToJson(_Action instance) => <String, dynamic>{
 };
 
 const _$ActionMethodEnumMap = {
+  ActionMethod.meshControl: 'meshControl',
   ActionMethod.message: 'message',
   ActionMethod.initClash: 'initClash',
   ActionMethod.getIsInit: 'getIsInit',
@@ -302,8 +306,10 @@ const _$ActionMethodEnumMap = {
   ActionMethod.changeProxy: 'changeProxy',
   ActionMethod.getTraffic: 'getTraffic',
   ActionMethod.getTotalTraffic: 'getTotalTraffic',
+  ActionMethod.trafficInsights: 'trafficInsights',
   ActionMethod.resetTraffic: 'resetTraffic',
   ActionMethod.asyncTestDelay: 'asyncTestDelay',
+  ActionMethod.asyncTestDelays: 'asyncTestDelays',
   ActionMethod.checkDefaultRoute: 'checkDefaultRoute',
   ActionMethod.getFixedListenerStatus: 'getFixedListenerStatus',
   ActionMethod.getConnections: 'getConnections',
@@ -332,6 +338,8 @@ const _$ActionMethodEnumMap = {
   ActionMethod.decryptAgeConfig: 'decryptAgeConfig',
   ActionMethod.getMode: 'getMode',
   ActionMethod.parseExternalProviderContent: 'parseExternalProviderContent',
+  ActionMethod.readProviderNodes: 'readProviderNodes',
+  ActionMethod.probeWarp: 'probeWarp',
   ActionMethod.getCoreStatus: 'getCoreStatus',
   ActionMethod.speedTest: 'speedTest',
   ActionMethod.speedTestStatus: 'speedTestStatus',
@@ -340,6 +348,7 @@ const _$ActionMethodEnumMap = {
   ActionMethod.stopTun: 'stopTun',
   ActionMethod.getRunTime: 'getRunTime',
   ActionMethod.updateDns: 'updateDns',
+  ActionMethod.updateAndroidPrivateDns: 'updateAndroidPrivateDns',
   ActionMethod.getAndroidVpnOptions: 'getAndroidVpnOptions',
   ActionMethod.getCurrentProfileName: 'getCurrentProfileName',
 };

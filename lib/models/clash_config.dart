@@ -3,6 +3,7 @@
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/enum/enum.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
+import 'package:flutter/foundation.dart' show listEquals, mapEquals;
 
 part 'generated/clash_config.freezed.dart';
 part 'generated/clash_config.g.dart';
@@ -95,9 +96,7 @@ List<String> resolveBypassRouteAddress({
   required bool isAndroid,
   List<String>? custom,
 }) {
-  final routes = List<String>.from(
-    custom ?? defaultBypassPrivateRouteAddress,
-  );
+  final routes = List<String>.from(custom ?? defaultBypassPrivateRouteAddress);
   if (isAndroid && custom == null) {
     routes.add('0.0.0.0/32');
   }
@@ -317,6 +316,7 @@ abstract class Tun with _$Tun {
     @Default(tunDeviceName) String device,
     @JsonKey(name: 'auto-route') @Default(false) bool autoRoute,
     @Default(TunStack.mips) TunStack stack,
+
     /// 系统 DNS 的配置方式：`disabled` / `native` / `hijack`，空串表示沿用
     /// 内核的旧行为（Windows/Linux 开 auto-route 时默认 hijack）。
     @JsonKey(name: 'dns-mode') @Default('') String dnsMode,
@@ -397,14 +397,43 @@ abstract class FallbackFilter with _$FallbackFilter {
     @Default('CN') @JsonKey(name: 'geoip-code') String geoipCode,
     @Default([]) List<String> ipcidr,
     @Default([]) List<String> domain,
+    @Default([]) List<String> geosite,
   }) = _FallbackFilter;
   factory FallbackFilter.fromJson(Map<String, Object?> json) =>
       _$FallbackFilterFromJson(json);
 }
 
-@freezed
+@Freezed(equal: false)
 abstract class Dns with _$Dns {
+  const Dns._();
+
+  // Policy insertion order affects Core matching, unlike ordinary map equality.
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is Dns &&
+          const DeepCollectionEquality().equals(toJson(), other.toJson()) &&
+          listEquals(
+            nameserverPolicy.keys.toList(),
+            other.nameserverPolicy.keys.toList(),
+          ) &&
+          listEquals(
+            proxyServerNameserverPolicy.keys.toList(),
+            other.proxyServerNameserverPolicy.keys.toList(),
+          );
+
+  @override
+  int get hashCode => Object.hash(
+    const DeepCollectionEquality().hash(toJson()),
+    Object.hashAll(nameserverPolicy.keys),
+    Object.hashAll(proxyServerNameserverPolicy.keys),
+  );
+
   const factory Dns({
+    // Persistence metadata, never sent to Core or exported as DNS YAML.
+    @Default(0)
+    @JsonKey(name: 'x-fluxora-dns-version')
+    int configurationVersion,
     @Default(true) bool enable,
     @Default('0.0.0.0:10053') String listen,
     @Default(false) @JsonKey(name: 'prefer-h3') bool preferH3,
@@ -415,7 +444,10 @@ abstract class Dns with _$Dns {
     @Default(true) @JsonKey(name: 'use-system-hosts') bool useSystemHosts,
     @Default(false) @JsonKey(name: 'respect-rules') bool respectRules,
     @Default(false) bool ipv6,
-    @Default(['114.114.114.114'])
+    @Default(100) @JsonKey(name: 'ipv6-timeout') int ipv6Timeout,
+    @Default(0) @JsonKey(name: 'listen-routing-mark') int listenRoutingMark,
+    @Default(0) @JsonKey(name: 'cache-max-size') int cacheMaxSize,
+    @Default(['223.5.5.5', '119.29.29.29'])
     @JsonKey(name: 'default-nameserver')
     List<String> defaultNameserver,
     @Default(DnsMode.fakeIp)
@@ -432,27 +464,34 @@ abstract class Dns with _$Dns {
       // 这里**不能**放 `*`：配合 `fake-ip-filter-mode: blacklist`，它会把
       // 所有域名排除在 fake-ip 之外，等于把 fake-ip 整个关掉——每个域名都要
       // 先做一次真实 DNS 才建连。访问境外站点时这一步既慢又容易被污染。
-      'geosite:private',
-      'geosite:category-ntp',
-      'geosite:geolocation-cn',
-      'geosite:connectivity-check',
+      '*.lan',
+      '+.local',
+      'localhost.ptlogin2.qq.com',
     ])
     @JsonKey(name: 'fake-ip-filter')
     List<String> fakeIpFilter,
+    @Default([])
+    @JsonKey(name: 'fake-ip-filter-bypass')
+    List<String> fakeIpFilterBypass,
+    @Default(false)
+    @JsonKey(name: 'fake-ip-disable-mapping')
+    bool fakeIpDisableMapping,
     @Default(1) @JsonKey(name: 'fake-ip-ttl') int fakeIpTtl,
-    @Default({
-      '+.internal.corp.com': '10.0.0.1',
-      'geosite:cn': '119.29.29.29',
-      'geosite:private': 'system',
-      '*': 'system',
-    })
+    @Default(<String, dynamic>{})
     @JsonKey(name: 'nameserver-policy')
-    Map<String, String> nameserverPolicy,
-    @Default(['223.5.5.5', '119.29.29.29']) List<String> nameserver,
+    Map<String, dynamic> nameserverPolicy,
+    @Default(['https://dns.alidns.com/dns-query', 'https://doh.pub/dns-query'])
+    List<String> nameserver,
     @Default([]) List<String> fallback,
-    @Default(['https://120.53.53.53/dns-query#DIRECT'])
+    @Default([
+      'https://dns.alidns.com/dns-query#DIRECT',
+      'https://doh.pub/dns-query#DIRECT',
+    ])
     @JsonKey(name: 'proxy-server-nameserver')
     List<String> proxyServerNameserver,
+    @Default(<String, dynamic>{})
+    @JsonKey(name: 'proxy-server-nameserver-policy')
+    Map<String, dynamic> proxyServerNameserverPolicy,
     @Default([])
     @JsonKey(name: 'direct-nameserver')
     List<String> directNameserver,
@@ -471,7 +510,36 @@ abstract class Dns with _$Dns {
 
   factory Dns.safeDnsFromJson(Map<String, Object?> json) {
     try {
-      return Dns.fromJson(json);
+      if (json['x-fluxora-dns-version'] == 1) return Dns.fromJson(json);
+      final migrated = Map<String, Object?>.from(json);
+      // Only replace exact historical defaults; custom resolvers stay intact.
+      const oldLists = {
+        'default-nameserver': ['114.114.114.114'],
+        'nameserver': ['223.5.5.5', '119.29.29.29'],
+        'proxy-server-nameserver': ['https://120.53.53.53/dns-query#DIRECT'],
+        'fake-ip-filter': [
+          'geosite:private',
+          'geosite:category-ntp',
+          'geosite:geolocation-cn',
+          'geosite:connectivity-check',
+        ],
+      };
+      for (final entry in oldLists.entries) {
+        if (migrated[entry.key] is List &&
+            listEquals(migrated[entry.key] as List, entry.value)) {
+          migrated.remove(entry.key);
+        }
+      }
+      if (migrated['nameserver-policy'] is Map &&
+          mapEquals(migrated['nameserver-policy'] as Map, const {
+            '+.internal.corp.com': '10.0.0.1',
+            'geosite:cn': '119.29.29.29',
+            'geosite:private': 'system',
+            '*': 'system',
+          })) {
+        migrated.remove('nameserver-policy');
+      }
+      return Dns.fromJson(migrated);
     } catch (_) {
       return const Dns();
     }
@@ -479,6 +547,22 @@ abstract class Dns with _$Dns {
 }
 
 extension DnsExt on Dns {
+  Map<String, dynamic> toCoreJson() {
+    final result = toJson()..remove('x-fluxora-dns-version');
+    result['fallback-filter'] = fallbackFilter.toJson();
+    // Old form entries used comma/space separated resolvers. YAML strings are
+    // single resolver URIs and may themselves contain commas (e.g. HTTP params).
+    if (configurationVersion == 0) {
+      result['nameserver-policy'] = {
+        for (final entry in nameserverPolicy.entries)
+          entry.key: entry.value is String
+              ? (entry.value as String).splitByMultipleSeparators
+              : entry.value,
+      };
+    }
+    return result;
+  }
+
   String effectiveFakeIpRangeV6({required bool ipv6Enabled}) {
     if (fakeIpRangeV6.isNotEmpty) return fakeIpRangeV6;
     if (ipv6Enabled) return '2001:2::1/48';
@@ -659,6 +743,32 @@ abstract class ParsedRule with _$ParsedRule {
 }
 
 extension ParsedRuleExt on ParsedRule {
+  /// Expand exact process names without changing regex or compound rule syntax.
+  List<Rule> toRules({Rule? original}) {
+    final contents = ruleAction == RuleAction.PROCESS_NAME
+        ? (content ?? '')
+              .split(RegExp(r'\r\n?|\n'))
+              .map((line) => line.trim())
+              .where((line) => line.isNotEmpty)
+              .toSet()
+              .toList()
+        : [content];
+    if (ruleAction == RuleAction.PROCESS_NAME &&
+        (contents.isEmpty ||
+            contents.any(
+              (line) => RegExp(r'[,\x00-\x1f\x7f]').hasMatch(line!),
+            ))) {
+      throw const FormatException('Invalid process name');
+    }
+    return [
+      for (final (index, item) in contents.indexed)
+        if (index == 0 && original != null)
+          original.copyWith(value: copyWith(content: item).value)
+        else
+          Rule.value(copyWith(content: item).value),
+    ];
+  }
+
   String get value {
     if (ruleAction == RuleAction.MATCH) {
       return [
@@ -708,11 +818,15 @@ List<Rule> _genRule(List<dynamic>? rules) {
 }
 
 List<RuleProvider> _genRuleProviders(Map json) {
-  return json.entries.map((entry) => RuleProvider(name: entry.key.toString())).toList();
+  return json.entries
+      .map((entry) => RuleProvider(name: entry.key.toString()))
+      .toList();
 }
 
 List<SubRule> _genSubRules(Map json) {
-  return json.entries.map((entry) => SubRule(name: entry.key.toString())).toList();
+  return json.entries
+      .map((entry) => SubRule(name: entry.key.toString()))
+      .toList();
 }
 
 @freezed
@@ -742,6 +856,7 @@ abstract class ClashConfig with _$ClashConfig {
     @Default(0) @JsonKey(name: 'tproxy-port') int tproxyPort,
     @Default(Mode.rule) Mode mode,
     @Default(false) @JsonKey(name: 'allow-lan') bool allowLan,
+
     /// item 6 (Bettbox 1.19.3) — `user:password` entries for the LAN proxy.
     ///
     /// Only meaningful while [allowLan] is on; an empty list means mihomo does

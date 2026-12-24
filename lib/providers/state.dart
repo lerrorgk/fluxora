@@ -1,4 +1,5 @@
 import 'package:dynamic_color/dynamic_color.dart';
+import 'package:collection/collection.dart';
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/common/theme.dart';
 import 'package:fluxora/enum/enum.dart';
@@ -12,24 +13,9 @@ import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'app.dart';
 import 'config.dart';
 
-part 'generated/state.g.dart';
+export 'package:fluxora/common/proxy_groups.dart' show getVisibleGroups;
 
-List<Group> getVisibleGroups({
-  required Mode mode,
-  required List<Group> groups,
-  required bool showHiddenItems,
-}) {
-  final modeGroups = switch (mode) {
-    Mode.direct => const <Group>[],
-    Mode.global => groups,
-    Mode.rule =>
-      groups.where((group) => group.name != GroupName.GLOBAL.name).toList(),
-  };
-  if (showHiddenItems) {
-    return modeGroups.toList();
-  }
-  return modeGroups.where((group) => group.hidden != true).toList();
-}
+part 'generated/state.g.dart';
 
 /// RC.9 — built-in adapters whose delay probe always fails, so a timeout says
 /// nothing about them and they must never be hidden.
@@ -42,6 +28,49 @@ const unprobeableProxyTypes = {
   'COMPATIBLE',
   'DNS',
 };
+
+/// The visible proxy list only depends on whether a delay is negative.
+///
+/// Probing updates successful delays frequently; comparing this projection
+/// prevents those updates from rerunning the full proxy-group filter. Keeping
+/// this derived from the complete delay map also covers direct state restores.
+class _TimeoutDelaySnapshot {
+  _TimeoutDelaySnapshot(DelayMap delays) : values = _onlyTimeouts(delays);
+
+  final DelayMap values;
+
+  static const _equality = DeepCollectionEquality();
+
+  static DelayMap _onlyTimeouts(DelayMap delays) {
+    final timeouts = <String, Map<String, int?>>{};
+    for (final urlEntry in delays.entries) {
+      Map<String, int?>? urlTimeouts;
+      for (final delay in urlEntry.value.entries) {
+        final value = delay.value;
+        if (value != null && value < 0) {
+          (urlTimeouts ??= {})[delay.key] = -1;
+        }
+      }
+      if (urlTimeouts != null) timeouts[urlEntry.key] = urlTimeouts;
+    }
+    return timeouts;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _TimeoutDelaySnapshot && _equality.equals(values, other.values);
+
+  @override
+  int get hashCode => _equality.hash(values);
+}
+
+final _timeoutDelayMapProvider = Provider.autoDispose<DelayMap>((ref) {
+  final snapshot = ref.watch(
+    delayDataSourceProvider.select(_TimeoutDelaySnapshot.new),
+  );
+  return snapshot.values;
+});
 
 /// RC.9 — hide the proxies whose **last** delay test timed out.
 ///
@@ -67,22 +96,41 @@ List<Group> computeHideTimeout({
   required DelayMap delayMap,
   required SelectedMap selectedMap,
   required String defaultTestUrl,
+  bool overrideTestUrl = false,
+}) {
+  return _computeHideTimeout(
+    groups: groups,
+    index: _indexProxies(allGroups),
+    delayMap: delayMap,
+    selectedMap: selectedMap,
+    defaultTestUrl: defaultTestUrl,
+    overrideTestUrl: overrideTestUrl,
+  );
+}
+
+List<Group> _computeHideTimeout({
+  required List<Group> groups,
+  required _ProxyIndex index,
+  required DelayMap delayMap,
+  required SelectedMap selectedMap,
+  required String defaultTestUrl,
+  bool overrideTestUrl = false,
 }) {
   final resolved = <String, ProxyCardState>{};
-  final (groupsByName, nodesByName) = _indexProxies(allGroups);
-  final proxyTypes = {
-    for (final group in allGroups)
-      for (final proxy in group.all) proxy.name: proxy.type.toUpperCase(),
-  };
+  final (groupsByName, nodesByName, proxyTypes) = index;
   return groups.map((group) {
     final groupTestUrl = group.testUrl.getSafeValue(defaultTestUrl);
     final liveGroup = groupsByName[group.name] ?? group;
+    final explicitlySelectedName = selectedMap[group.name];
     final selectedName = liveGroup.getCurrentSelectedName(
-      selectedMap[group.name] ?? '',
+      explicitlySelectedName ?? '',
     );
-    final visible = group.all.where((proxy) {
-      if (proxy.name == selectedName || proxy.name == selectedMap[group.name]) {
-        return true;
+    List<Proxy>? visible;
+    for (var i = 0; i < group.all.length; i++) {
+      final proxy = group.all[i];
+      if (proxy.name == selectedName || proxy.name == explicitlySelectedName) {
+        visible?.add(proxy);
+        continue;
       }
       final state = resolved.putIfAbsent(
         proxy.name,
@@ -94,18 +142,29 @@ List<Group> computeHideTimeout({
         ),
       );
       if (unprobeableProxyTypes.contains(proxyTypes[state.proxyName])) {
-        return true;
+        visible?.add(proxy);
+        continue;
       }
-      final delay =
-          delayMap[state.testUrl.getSafeValue(groupTestUrl)]?[state.proxyName];
+      final url = overrideTestUrl
+          ? defaultTestUrl
+          : state.testUrl.getSafeValue(groupTestUrl);
+      final delaysForUrl = delayMap[url];
+      final delay = delaysForUrl?[proxy.name] ?? delaysForUrl?[state.proxyName];
       // Only a definite negative measurement is a timeout. `null` (never
       // tested) and `0` (test in flight) are both kept — unlike FlClash, whose
       // delay map uses 0 for "no data"; Fluxora's convention is
       // `null` = untested / `0` = testing / `< 0` = timeout / `> 0` = ms.
       final isTimeout = delay != null && delay < 0;
-      return !isTimeout;
-    }).toList();
-    return group.copyWith(all: visible.isEmpty ? group.all : visible);
+      if (isTimeout) {
+        // Successful probe updates are common; defer allocating a filtered
+        // member list until the first item actually needs to be removed.
+        visible ??= group.all.take(i).toList();
+      } else {
+        visible?.add(proxy);
+      }
+    }
+    if (visible == null || visible.isEmpty) return group;
+    return group.copyWith(all: visible);
   }).toList();
 }
 
@@ -130,6 +189,8 @@ Config configState(Ref ref) {
   final dav = ref.watch(appDAVSettingProvider);
   final windowProps = ref.watch(windowSettingProvider);
   return Config(
+    nodeExcludeFilter: ref.watch(nodeExcludeFilterProvider),
+    healthCheckTimeout: ref.watch(healthCheckTimeoutProvider),
     dav: dav,
     windowProps: windowProps,
     hotKeyActions: hotKeyActions,
@@ -185,12 +246,13 @@ GroupsState visibleGroupsState(Ref ref) {
     return currentGroups;
   }
   return GroupsState(
-    value: computeHideTimeout(
+    value: _computeHideTimeout(
       groups: currentGroups.value,
-      allGroups: ref.watch(groupsProvider),
-      delayMap: ref.watch(delayDataSourceProvider),
+      index: ref.watch(_proxyIndexProvider),
+      delayMap: ref.watch(_timeoutDelayMapProvider),
       selectedMap: ref.watch(selectedMapProvider),
       defaultTestUrl: ref.watch(getRealTestUrlProvider()),
+      overrideTestUrl: ref.watch(overrideTestUrlProvider),
     ),
   );
 }
@@ -251,25 +313,13 @@ CoreState coreState(Ref ref) {
   );
 }
 
-/// item 6 — the mixed proxy port to use *for this session*, when the configured
-/// one was already taken at cold start.
-///
-/// Deliberately **session-only**: writing the fallback back into the user's
-/// config would silently rewrite their setting, and they would open the app next
-/// time to a different port with no idea why.
-///
-/// Only ever set at cold start, while no core is running. That is what keeps the
-/// port from drifting: probing while our *own* core still holds the port would
-/// read as "occupied", so we would move once, then move again on every restart.
-/// Restarts and hot config updates never probe, so they can never drift.
-@riverpod
+/// Session-only candidate selected before the Core binds its listeners.
+@Riverpod(keepAlive: true)
 class MixedPortFallback extends _$MixedPortFallback {
   @override
   int? build() {
-    // The active listener outlives any screen watching its port.
-    ref.keepAlive();
-    ref.watch(patchClashConfigProvider.select((s) => s.mixedPort));
-    ref.watch(vpnSettingProvider.select((s) => s.portFallback));
+    ref.watch(patchClashConfigProvider.select((state) => state.mixedPort));
+    ref.watch(vpnSettingProvider.select((state) => state.portFallback));
     return null;
   }
 
@@ -278,17 +328,15 @@ class MixedPortFallback extends _$MixedPortFallback {
   }
 }
 
-// WinINET and probes must follow the last acknowledged listener while a new
-// port is being bound (including when the requested change fails).
+/// Only successful Core setup/update acknowledgements can change the live port.
 final appliedMixedPortProvider = StateProvider<int?>((ref) => null);
 
 final effectiveMixedPortProvider = Provider<int>((ref) {
-  if (ref.watch(runTimeProvider.select((v) => v != null))) {
-    final applied = ref.watch(appliedMixedPortProvider);
-    if (applied != null) return applied;
-  }
+  final running = ref.watch(runTimeProvider.select((value) => value != null));
+  final applied = ref.watch(appliedMixedPortProvider);
+  if (running && applied != null) return applied;
   return ref.watch(mixedPortFallbackProvider) ??
-      ref.watch(patchClashConfigProvider.select((s) => s.mixedPort));
+      ref.watch(patchClashConfigProvider.select((state) => state.mixedPort));
 });
 
 @riverpod
@@ -365,7 +413,21 @@ final connectionCheckProvider = StateProvider<ConnectionCheck>(
   (ref) => ConnectionCheck.untested,
 );
 
+final desktopLocalProxyOnlyProvider = Provider<bool>((ref) {
+  if (!system.isDesktop) return false;
+  final systemProxy = ref.watch(
+    networkSettingProvider.select((state) => state.systemProxy),
+  );
+  final wantsTun = ref.watch(
+    patchClashConfigProvider.select((state) => state.tun.enable),
+  );
+  return !systemProxy && !wantsTun && !ref.watch(realTunEnableProvider);
+});
+
 final systemProxyAppliedProvider = StateProvider<bool?>((ref) => null);
+// Last lifecycle failure is shared by all foreground entry points. It is not
+// cleared by dismissing a panel or by an unrelated widget rebuild.
+final connectionOperationErrorProvider = StateProvider<String?>((ref) => null);
 
 /// P1 ⑥ — the raw core message of the **last successful** setup that carried
 /// rule-provider warnings, or `''` when the config is fully loaded.
@@ -423,10 +485,7 @@ NavigationState navigationState(Ref ref) {
   final navigationItems = ref.watch(currentNavigationItemsStateProvider).value;
   final viewMode = ref.watch(viewModeProvider);
   final locale = ref.watch(appSettingProvider).locale;
-  final index = navigationItems.lastIndexWhere(
-    (element) => element.label == pageLabel,
-  );
-  final currentIndex = index == -1 ? 0 : index;
+  final currentIndex = navigationIndexForPage(pageLabel, navigationItems);
   return NavigationState(
     pageLabel: pageLabel,
     navigationItems: navigationItems,
@@ -470,11 +529,33 @@ StartButtonSelectorState startButtonSelectorState(Ref ref) {
 ProfilesSelectorState profilesSelectorState(Ref ref) {
   final currentProfileId = ref.watch(currentProfileIdProvider);
   final profiles = ref.watch(profilesProvider);
+  final aggregates = globalState.config.aggregates;
+  final profileIds = profiles.map((profile) => profile.id).toSet();
+  final aggregateProfileIds = aggregates
+      .map((aggregate) => aggregate.profileId)
+      .whereType<String>()
+      .where(profileIds.contains)
+      .toSet();
+  final hiddenSourceIds = <String>{
+    for (final aggregate in aggregates)
+      if (aggregate.hideSourceProfiles &&
+          aggregateProfileIds.contains(aggregate.profileId)) ...[
+        ?aggregate.baseProfileId,
+        ...aggregate.memberIds,
+      ],
+  };
+  final visibleProfiles = profiles
+      .where(
+        (profile) =>
+            !hiddenSourceIds.contains(profile.id) ||
+            aggregateProfileIds.contains(profile.id),
+      )
+      .toList();
   final columns = ref.watch(
     viewWidthProvider.select((state) => utils.getProfilesColumns(state)),
   );
   return ProfilesSelectorState(
-    profiles: profiles,
+    profiles: visibleProfiles,
     currentProfileId: currentProfileId,
     columns: columns,
   );
@@ -623,7 +704,7 @@ int? getDelay(Ref ref, {required String proxyName, String? testUrl}) {
   final delay = ref.watch(
     delayDataSourceProvider.select((state) {
       final delayMap = state[currentTestUrl];
-      return delayMap?[proxyCardState.proxyName];
+      return delayMap?[proxyName] ?? delayMap?[proxyCardState.proxyName];
     }),
   );
   return delay;
@@ -672,23 +753,141 @@ int getProxiesColumns(Ref ref) {
   return utils.getProxiesColumns(viewWidth, proxiesLayout);
 }
 
-typedef _ProxyIndex = (Map<String, Group>, Map<String, Proxy>);
+typedef _ProxyIndex = (
+  Map<String, Group>,
+  Map<String, Proxy>,
+  Map<String, String>,
+);
 
 _ProxyIndex _indexProxies(List<Group> groups) {
   final groupsByName = <String, Group>{};
   final nodesByName = <String, Proxy>{};
+  final proxyTypes = <String, String>{};
   for (final group in groups) {
     groupsByName.putIfAbsent(group.name, () => group);
     for (final proxy in group.all) {
       nodesByName.putIfAbsent(proxy.name, () => proxy);
+      proxyTypes[proxy.name] = proxy.type.toUpperCase();
     }
   }
-  return (groupsByName, nodesByName);
+  return (groupsByName, nodesByName, proxyTypes);
 }
 
 final _proxyIndexProvider = Provider.autoDispose<_ProxyIndex>(
   (ref) => _indexProxies(ref.watch(groupsProvider)),
 );
+
+// The probe follows the user's rules. Its chain is leaf-first and belongs
+// only to this running profile, mode and check destination.
+final connectionProbeChainProvider = StateProvider<List<String>>((ref) {
+  ref.watch(runTimeProvider.select((time) => time != null));
+  ref.watch(currentProfileIdProvider);
+  ref.watch(patchClashConfigProvider.select((config) => config.mode));
+  ref.watch(getRealTestUrlProvider(null));
+  return const [];
+});
+
+typedef RuntimeOutbound = ({
+  String? profileId,
+  Mode mode,
+  String group,
+  String? memberGroup,
+  String? provider,
+  bool canProbe,
+  Proxy proxy,
+  String url,
+});
+
+/// Resolve the running policy, never the tab being browsed or a saved choice.
+/// In rule mode, a policy-group selection is not evidence of the route used by
+/// this probe destination, so wait for the Core's observed chain.
+final runtimeOutboundProvider = Provider<RuntimeOutbound?>((ref) {
+  if (!ref.watch(runTimeProvider.select((time) => time != null))) return null;
+  final mode = ref.watch(patchClashConfigProvider.select((s) => s.mode));
+  if (mode == Mode.direct) return null;
+  final chain = ref.watch(connectionProbeChainProvider);
+  final (groups, nodes, _) = ref.watch(_proxyIndexProvider);
+  final observed = chain.reversed.where(groups.containsKey).firstOrNull;
+  final terminal = chain.firstOrNull;
+  final root =
+      observed ??
+      (chain.isNotEmpty
+          ? terminal
+          : mode == Mode.global
+          ? GroupName.GLOBAL.name
+          : null);
+  if (root == null) return null;
+  var name = root;
+  String? memberGroup;
+  String? url;
+  final visited = <String>{};
+  while (true) {
+    if (!visited.add(name)) return null;
+    final group = groups[name];
+    if (group == null) {
+      final proxy = nodes[name];
+      if (proxy?.type.toUpperCase() == 'REMATCH' &&
+          proxy!.now?.isNotEmpty == true) {
+        name = proxy.now!;
+        memberGroup = null;
+        continue;
+      }
+      break;
+    }
+    if (group.testUrl?.isNotEmpty == true) url = group.testUrl;
+    // Load balancing has no fixed "now"; only a measured hop is evidence.
+    final index = chain.indexOf(name);
+    final candidate = index > 0 ? chain[index - 1] : group.realNow;
+    final next = group.all.any((proxy) => proxy.name == candidate)
+        ? candidate
+        : '';
+    if (next.isEmpty) return null;
+    memberGroup = name;
+    name = next;
+  }
+  final proxy = name == 'DIRECT'
+      ? const Proxy(name: 'DIRECT', type: 'Direct')
+      : nodes[name];
+  if (proxy == null || GroupTypeExtension.getGroupType(proxy.type) != null) {
+    return null;
+  }
+  final providerMatches = ref
+      .watch(providersProvider)
+      .where(
+        (provider) =>
+            provider.proxies?.any(
+              (item) => item is Map && item['name'] == name,
+            ) ==
+            true,
+      )
+      .toList();
+  return (
+    profileId: ref.watch(currentProfileIdProvider),
+    mode: mode,
+    group: groups.containsKey(root) ? root : '',
+    memberGroup: memberGroup,
+    provider: providerMatches.length == 1 ? providerMatches.single.name : null,
+    canProbe:
+        providerMatches.length < 2 &&
+        !providerMatches.any(
+          (provider) => provider.vehicleType.toLowerCase() == 'compatible',
+        ),
+    proxy: proxy,
+    url: ref.watch(getRealTestUrlProvider(url)),
+  );
+});
+
+// A proxy-list test (including a group or same-named provider member) cannot
+// replace a measurement for the running route.
+final runtimeDelayProvider = StateProvider<({int? ms, DateTime at})?>((ref) {
+  ref.watch(runtimeOutboundProvider);
+  return null;
+});
+
+final runtimeDelayTestingProvider = StateProvider<bool>((ref) {
+  ref.watch(runtimeOutboundProvider);
+  return false;
+});
 
 ProxyCardState _getProxyCardState(
   Map<String, Group> groups,
@@ -739,7 +938,7 @@ ProxyCardState _getProxyCardState(
 
 @riverpod
 ProxyCardState getProxyCardState(Ref ref, String proxyName) {
-  final (groups, nodes) = ref.watch(_proxyIndexProvider);
+  final (groups, nodes, _) = ref.watch(_proxyIndexProvider);
   final selectedMap = ref.watch(selectedMapProvider);
   return _getProxyCardState(
     groups,
@@ -803,13 +1002,27 @@ VM2? layoutChange(Ref ref) {
   return VM2(a: viewWidth, b: textScale);
 }
 
+/// A route identity for diagnostic results, never a routing decision.
+final connectionRouteKeyProvider = Provider<Object>((ref) {
+  final profile = ref.watch(currentProfileProvider);
+  final mode = ref.watch(patchClashConfigProvider.select((s) => s.mode));
+  final running = ref.watch(runTimeProvider.select((s) => s != null));
+  final selected = ref.watch(selectedMapProvider);
+  final groups = ref.watch(
+    groupsProvider.select(
+      (groups) =>
+          groups.map((g) => '${g.name}\u0000${g.realNow}').join('\u0001'),
+    ),
+  );
+  return (profile?.id, mode, running, selected.toString(), groups);
+});
+
 @riverpod
 VM2<int, bool> checkIp(Ref ref) {
   final checkIpNum = ref.watch(checkIpNumProvider);
   final containsDetection = ref.watch(
     dashboardStateProvider.select(
-      (state) =>
-          state.dashboardWidgets.contains(DashboardWidget.networkDetection),
+      (state) => state.dashboardWidgets.contains(DashboardWidget.startButton),
     ),
   );
   return VM2(a: checkIpNum, b: containsDetection);
@@ -925,7 +1138,6 @@ ColorScheme genColorScheme(
     // 否则"换了颜色"只有按钮和文字动，画布、卡片、分隔线、选中态全是原来的，
     // 用户看到的就是"怎么换都没啥大变化"。
     followSeed: source != ColorSource.fluxora,
-    visualStyle: ref.watch(themeSettingProvider.select((s) => s.visualStyle)),
   );
 }
 
@@ -933,7 +1145,10 @@ ColorScheme genColorScheme(
 VM3<String?, String?, Dns?> needSetup(Ref ref) {
   final profileId = ref.watch(currentProfileIdProvider);
   final scriptDigest = ref.watch(
-    scriptStateProvider.select((state) => state.currentScript?.digest),
+    scriptStateProvider.select((state) {
+      final script = state.currentScript;
+      return script == null ? null : '${script.id}:${script.digest ?? ''}';
+    }),
   );
   final overrideDns = ref.watch(overrideDnsProvider);
   final dns = overrideDns == true
@@ -970,3 +1185,5 @@ class Query extends _$Query with AutoDisposeNotifierMixin {
   @override
   String build() => '';
 }
+
+final pendingProfileIdProvider = StateProvider<String?>((ref) => null);

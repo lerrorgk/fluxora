@@ -7,7 +7,6 @@ import android.util.Log
 import android.widget.Toast
 import io.fluxora.app.GlobalState
 import io.fluxora.app.R
-import io.fluxora.app.RunState
 import io.fluxora.app.plugins.VpnPlugin
 import io.flutter.plugin.common.MethodChannel
 
@@ -23,30 +22,15 @@ class NotificationActionReceiver : BroadcastReceiver() {
         val action = intent?.action ?: return
         Log.i(TAG, "received $action")
 
-        // Stop reuses the quick-settings tile path: the tile toggles the service
-        // from outside the UI and it works, so it is the one stop sequence that
-        // is known to complete without a Flutter screen attached.
+        // Native cancellation owns the tunnel; Dart receives the same stop to
+        // close its listener. Do not tear the service out from under that work.
         if (action == FluxoraService.ACTION_STOP) {
-            val stopped = runCatching {
-                GlobalState.handleStop(skipDebounce = true)
-                true
-            }.getOrElse {
-                Log.e(TAG, "stop via GlobalState failed: ${it.message}")
-                false
-            }
-            Log.i(TAG, "stop -> GlobalState.handleStop handled=$stopped")
-
-            // If the state machine thought it was already stopped, force it.
-            if (!stopped || GlobalState.currentRunState == RunState.START) {
-                runCatching { GlobalState.handleStop(skipDebounce = true) }
-            }
-            context?.let {
-                it.stopService(Intent(it, FluxoraVpnService::class.java))
-                it.stopService(Intent(it, FluxoraService::class.java))
-            }
+            GlobalState.handleStop(skipDebounce = true)
             return
         }
 
+        // Legacy notification broadcasts can still arrive until refreshed.
+        // Never start a second service merely to flash a notification.
         if (action == FluxoraService.ACTION_RESET) {
             reset(context?.applicationContext)
             return

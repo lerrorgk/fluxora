@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:ui';
 
@@ -13,6 +14,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:fluxora/widgets/fluxora/fluxora_latency_badge.dart';
 import 'package:lpinyin/lpinyin.dart';
+
+import 'windows_network_info.dart';
 
 enum IpCategory { tun, lan, public }
 
@@ -710,15 +713,28 @@ class Utils {
   }
 
   Locale getSystemLocale() {
-    final platformLocale = WidgetsBinding.instance.platformDispatcher.locale;
+    final locales = WidgetsBinding.instance.platformDispatcher.locales;
+    for (final locale in locales) {
+      if (AppLocalizations.delegate.supportedLocales.any(
+        (supported) => supported.languageCode == locale.languageCode,
+      )) {
+        return normalizeLocale(locale);
+      }
+    }
+    return const Locale('en');
+  }
+
+  Locale normalizeLocale(Locale platformLocale) {
     final supportedLocales = AppLocalizations.delegate.supportedLocales;
 
     if (platformLocale.languageCode.toLowerCase() == 'zh') {
       final isTraditional =
-          (platformLocale.countryCode?.toUpperCase() == 'TW') ||
-          (platformLocale.countryCode?.toUpperCase() == 'HK') ||
-          (platformLocale.countryCode?.toUpperCase() == 'MO') ||
-          (platformLocale.scriptCode?.toLowerCase() == 'hant');
+          platformLocale.scriptCode?.toLowerCase() != 'hans' &&
+          ((platformLocale.countryCode?.toUpperCase() == 'TC') ||
+              (platformLocale.countryCode?.toUpperCase() == 'TW') ||
+              (platformLocale.countryCode?.toUpperCase() == 'HK') ||
+              (platformLocale.countryCode?.toUpperCase() == 'MO') ||
+              (platformLocale.scriptCode?.toLowerCase() == 'hant'));
       return isTraditional
           ? const Locale('zh', 'TC')
           : const Locale('zh', 'CN');
@@ -739,22 +755,32 @@ class Utils {
   }
 
   Locale? getLocaleForString(String? localString) {
-    if (localString == null) return null;
+    if (localString == null || localString.trim().isEmpty) return null;
     // "Follow system" is stored as a sentinel, not a real locale string. Return
     // null so every caller falls back to `getSystemLocale()`.
     if (localString == systemLocaleValue) return null;
-    var localSplit = localString.split('_');
+    final localSplit = localString.trim().replaceAll('-', '_').split('_');
     if (localSplit.length == 1) {
-      return Locale(localSplit[0]);
+      return normalizeLocale(Locale(localSplit[0].toLowerCase()));
     }
     if (localSplit.length == 2) {
-      return Locale(localSplit[0], localSplit[1]);
+      return normalizeLocale(
+        Locale.fromSubtags(
+          languageCode: localSplit[0].toLowerCase(),
+          scriptCode: localSplit[1].length == 4 ? localSplit[1] : null,
+          countryCode: localSplit[1].length == 4
+              ? null
+              : localSplit[1].toUpperCase(),
+        ),
+      );
     }
     if (localSplit.length == 3) {
-      return Locale.fromSubtags(
-        languageCode: localSplit[0],
-        scriptCode: localSplit[1],
-        countryCode: localSplit[2],
+      return normalizeLocale(
+        Locale.fromSubtags(
+          languageCode: localSplit[0].toLowerCase(),
+          scriptCode: localSplit[1],
+          countryCode: localSplit[2].toUpperCase(),
+        ),
       );
     }
     return null;
@@ -933,19 +959,25 @@ class Utils {
 
   List<String> parseReleaseBody(String? body) {
     if (body == null) return [];
-    const pattern = r'^\s*-\s+(.+)';
-    final regex = RegExp(pattern, multiLine: true);
-    return regex
-        .allMatches(body)
-        .map((match) => match.group(1)?.trim() ?? '')
+    return body
+        .split('\n')
+        .map((line) => line.trim())
         .where(
-          (item) =>
-              item.isNotEmpty &&
-              !item.startsWith('---') &&
-              !item.startsWith(':') &&
-              !item.startsWith('|') &&
-              !item.startsWith('['),
+          (line) =>
+              line.isNotEmpty &&
+              line != '---' &&
+              !line.startsWith('|') &&
+              !line.startsWith('![') &&
+              !RegExp(
+                r'^#{1,2}\s*Fluxora\s+v',
+                caseSensitive: false,
+              ).hasMatch(line),
         )
+        .map((line) {
+          if (line.startsWith('## ')) return line;
+          if (line.startsWith('- ')) return '• ${line.substring(2).trim()}';
+          return line;
+        })
         .toList();
   }
 
@@ -1168,13 +1200,10 @@ class Utils {
     }
   }
 
-  /// item 6 — the LAN detail behind the "intranet IP" card.
+  /// The LAN details behind the "intranet IP" card.
   ///
-  /// Desktop is pure Dart: the default route comes from [_getDefaultRoutes]
-  /// (already used by Smart Auto Stop), the address from `NetworkInterface.list`
-  /// and the resolvers from [_getSystemDns]. Android has to go through
-  /// `MethodChannel('service')` because neither `NetworkInterface.list` nor
-  /// `connectivity_plus` exposes a gateway there.
+  /// Windows and Android can read all fields from the active network adapter.
+  /// Other desktops use the route table, local interfaces and system resolver.
   ///
   /// Every field defaults to empty, so a failed lookup returns an **empty**
   /// report rather than throwing — the UI renders "-" and never invents a value.
@@ -1186,6 +1215,7 @@ class Utils {
         ).invokeMapMethod<String, Object?>('getNetworkInfo');
         return info == null ? const NetworkInfo() : NetworkInfo.fromJson(info);
       }
+      if (Platform.isWindows) return await Isolate.run(readWindowsNetworkInfo);
       final routes = await _getDefaultRoutes();
       final route = routes
           .where(
@@ -1218,6 +1248,30 @@ class Utils {
     }
   }
 
+  Future<String?> getAndroidPrivateDnsServerName() async {
+    if (!system.isAndroid) return null;
+    try {
+      final value = await const MethodChannel('service')
+          .invokeMethod<String>('getPrivateDnsServerName')
+          .timeout(const Duration(seconds: 2));
+      return value?.trim();
+    } catch (e) {
+      commonPrint.log('Read Android Private DNS provider failed: $e');
+      return null;
+    }
+  }
+
+  Future<String> requireAndroidPrivateDnsServerName() async {
+    final host = await getAndroidPrivateDnsServerName();
+    if (host == null) {
+      throw StateError(
+        'Android Private DNS is unavailable. Reconnect the network and retry; '
+        'keep Private DNS enabled.',
+      );
+    }
+    return host;
+  }
+
   /// `Wi-Fi` · `Ethernet` · `Cellular`, or `''` when the platform cannot say.
   Future<String> _getConnectivityType() async {
     try {
@@ -1241,36 +1295,10 @@ class Utils {
       // own DNS hijack bookkeeping.
       return await MacOS().systemDns ?? [];
     }
-    if (Platform.isWindows) {
-      return _getWindowsDns();
-    }
     if (Platform.isLinux) {
       return _getLinuxDns();
     }
     return [];
-  }
-
-  Future<List<String>> _getWindowsDns() async {
-    try {
-      final result = await Process.run('powershell', [
-        '-NoProfile',
-        '-Command',
-        r'$route = Get-NetRoute -DestinationPrefix "0.0.0.0/0" | Where-Object { $_.InterfaceAlias -notmatch "(?i)(tun|tap|wintun|meta|clash|vpn)" -and $_.NextHop -ne "0.0.0.0" } | Sort-Object RouteMetric | Select-Object -First 1; if ($route) { (Get-DnsClientServerAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4).ServerAddresses } else { (Get-DnsClientServerAddress -AddressFamily IPv4).ServerAddresses }',
-      ]);
-      if (result.exitCode != 0) return [];
-      final servers = <String>{};
-      for (final line in result.stdout.toString().split('\n')) {
-        final server = line.trim();
-        if (server.isEmpty) continue;
-        if (!RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(server)) continue;
-        if (server.startsWith('198.18.') || server == '127.0.0.1') continue;
-        servers.add(server);
-      }
-      return servers.toList();
-    } catch (e) {
-      commonPrint.log('Windows DNS error: $e');
-      return [];
-    }
   }
 
   Future<List<String>> _getLinuxDns() async {
@@ -1336,6 +1364,12 @@ class Utils {
     return patched.replaceAllMapped(regExp, (match) {
       return '${match.group(1)}false${match.group(3)}';
     });
+  }
+
+  Future<String?> getPrivateDnsServerName() async {
+    if (!system.isAndroid) return null;
+    final host = (await getAndroidPrivateDnsServerName())?.trim();
+    return host == null || host.isEmpty ? null : host;
   }
 }
 

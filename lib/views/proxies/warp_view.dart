@@ -1,9 +1,9 @@
+import 'dart:async';
+
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/manager/chain_proxy_manager.dart';
 import 'package:fluxora/manager/warp_manager.dart';
-import 'package:fluxora/models/chain_proxy.dart';
 import 'package:fluxora/models/warp_config.dart';
-import 'package:fluxora/providers/providers.dart';
 import 'package:fluxora/providers/warp.dart';
 import 'package:fluxora/widgets/widgets.dart';
 import 'package:flutter/material.dart';
@@ -11,6 +11,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:fluxora/manager/warp_clean_ip_scanner.dart';
 import 'package:fluxora/views/proxies/chain_hop_picker.dart';
+import 'package:fluxora/views/proxies/injection_groups.dart';
+import 'package:fluxora/views/proxies/notification_switch_card.dart';
 import 'package:fluxora/l10n/l10n.dart';
 
 String _modeLabel(WarpMode m, AppLocalizations l) => switch (m) {
@@ -19,16 +21,8 @@ String _modeLabel(WarpMode m, AppLocalizations l) => switch (m) {
   WarpMode.custom => l.warpModeCustom,
 };
 
-String _coloCityLabel(WarpStatusReport report) {
-  final city = report.coloCityName;
-  if (city.startsWith('边缘节点 ')) {
-    return appLocalizations.warpEdgeNode(report.colo);
-  }
-  if (city == '未知边缘节点') return appLocalizations.warpUnknownColo;
-  return city;
-}
-
 String _routingLabel(WarpRoutingMode m, AppLocalizations l) => switch (m) {
+  WarpRoutingMode.direct => l.uiDirectWARP,
   WarpRoutingMode.warpOverProxy => l.warpRouteWarpOverProxy,
   WarpRoutingMode.proxyOverWarp => l.warpRouteProxyOverWarp,
 };
@@ -50,6 +44,26 @@ class WarpView extends ConsumerStatefulWidget {
 class _WarpViewState extends ConsumerState<WarpView> {
   bool _isGuideExpanded = false;
 
+  Future<void> _applyChange(
+    Future<void> Function() change,
+    String Function(AppLocalizations)? message, {
+    BuildContext? dialog,
+  }) async {
+    try {
+      await change();
+      if (dialog != null && dialog.mounted) Navigator.of(dialog).pop();
+      if (mounted && message != null) {
+        context.showSnackBar(message(context.l10n));
+      }
+    } catch (_) {
+      if (mounted) {
+        context.showSnackBar(
+          warpManager.configError ?? appLocalizations.chainFailed,
+        );
+      }
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -59,252 +73,28 @@ class _WarpViewState extends ConsumerState<WarpView> {
   void _showHopPickerSheet({
     required WarpConfig config,
     required String currentHop,
-    required Function(String) onSelect,
+    required FutureOr<void> Function(String) onSelect,
   }) {
-    // B4.1: derive the internal group names from live state instead of
-    // hard-coding them — the chain group and the WARP exit group are both
-    // user-configurable (`ChainProxyConfig.dedicatedGroupName` /
-    // `WarpConfig.dedicatedGroupName`), so a literal would silently stop
-    // matching once the user renames them.
-    final chainGroupName = chainProxyManager.config.dedicatedGroupName;
-    final warpExitGroupName = config.dedicatedGroupName;
-    // The WARP hop group is the single exception: its only definition is a
-    // function-local `const` inside `warp_config.dart` that is not exported, so
-    // there is no accessible source to reference.
-    const warpHopGroupName = WarpConfig.warpHopGroupName;
-
-    bool isInternalGroup(String name) =>
-        name == chainGroupName ||
-        name == warpExitGroupName ||
-        name == warpHopGroupName;
-
-    final groups = ref.read(groupsProvider);
-    final groupNames = groups
-        .map((g) => g.name)
-        .where((name) => !isInternalGroup(name))
-        .toList();
-
-    final allProxies = <String>{};
-    for (final g in groups) {
-      if (isInternalGroup(g.name)) {
-        continue;
-      }
-      for (final p in g.all) {
-        // B4.1: reuse the shared classification rule — built-in policies
-        // (DIRECT / REJECT / PASS / COMPATIBLE …), proxy groups and chain shadow
-        // nodes are not ordinary nodes; unknown types are kept. The WARP-specific
-        // exclusion is retained, but against the LIVE `proxyName` so a renamed
-        // WARP outbound can never be offered as its own dialer.
-        if (ChainProxyConfig.isSelectableProxy(name: p.name, type: p.type) &&
-            p.name != config.proxyName) {
-          allProxies.add(p.name);
-        }
-      }
-    }
-    final proxyList = allProxies.toList()..sort();
-
-    showSheet(
+    showChainHopPicker(
       context: context,
-      props: SheetProps(isScrollControlled: true),
-      builder: (ctx, type) {
-        return AdaptiveSheetScaffold(
-          type: type,
-          title: appLocalizations.warpStr98,
-          body: CustomScrollView(
-            slivers: [
-              SliverPadding(
-                padding: const EdgeInsets.symmetric(
-                  vertical: FluxoraSpacing.sm,
-                ),
-                sliver: SliverList.list(
-                  children: [
-                    // 和链式跳板用同一套视觉：圆角卡片 + 带底色的图标块 + 右侧对勾。
-                    _hopOption(
-                      icon: Icons.grid_view_rounded,
-                      color: Colors.teal,
-                      title: appLocalizations.warpStr28,
-                      subtitle: appLocalizations.warpStr27,
-                      onTap: () {
-                        Navigator.of(ctx).pop();
-                        showChainHopPicker(
-                          context: context,
-                          title: appLocalizations.warpStr98,
-                          excludeNames: {config.proxyName},
-                          onSelect: onSelect,
-                        );
-                      },
-                    ),
-                    _hopOption(
-                      icon: Icons.auto_mode,
-                      color: Colors.blue,
-                      title: appLocalizations.warpStr20,
-                      subtitle: appLocalizations.warpStr86,
-                      selected: currentHop.isEmpty,
-                      onTap: () {
-                        onSelect('');
-                        Navigator.of(ctx).pop();
-                      },
-                    ),
-                    _hopOption(
-                      icon: Icons.directions,
-                      color: Colors.green,
-                      title: appLocalizations.warpStr6,
-                      subtitle: '不经过机场直接连接 WARP（需本地网络未屏蔽 CF Anycast IP）',
-                      selected: currentHop == 'DIRECT',
-                      onTap: () {
-                        onSelect('DIRECT');
-                        Navigator.of(ctx).pop();
-                      },
-                    ),
-                  ],
-                ),
-              ),
-              if (groupNames.isNotEmpty) ...[
-                SliverToBoxAdapter(
-                  child: _hopSection(appLocalizations.warpStr84),
-                ),
-                SliverList.builder(
-                  itemCount: groupNames.length,
-                  itemBuilder: (_, index) {
-                    final group = groupNames[index];
-                    return _hopOption(
-                      icon: Icons.folder_outlined,
-                      color: Colors.amber,
-                      title: group,
-                      selected: currentHop == group,
-                      onTap: () {
-                        onSelect(group);
-                        Navigator.of(ctx).pop();
-                      },
-                    );
-                  },
-                ),
-              ],
-              if (proxyList.isNotEmpty) ...[
-                SliverToBoxAdapter(
-                  child: _hopSection(appLocalizations.warpStr63),
-                ),
-                SliverList.builder(
-                  itemCount: proxyList.length,
-                  itemBuilder: (_, index) {
-                    final name = proxyList[index];
-                    return _hopOption(
-                      icon: Icons.flight_takeoff,
-                      color: Colors.indigo,
-                      title: name,
-                      selected: currentHop == name,
-                      onTap: () {
-                        onSelect(name);
-                        Navigator.of(ctx).pop();
-                      },
-                    );
-                  },
-                ),
-              ],
-            ],
-          ),
-        );
+      title: appLocalizations.warpStr98,
+      selectedName: currentHop,
+      allowPolicyGroups: true,
+      excludeNames: {
+        config.proxyName,
+        ?config.exitGroupName,
+        WarpConfig.warpHopGroupName,
+        chainProxyManager.config.dedicatedGroupName,
+        '✈️ 链式跳板',
       },
-    );
-  }
-
-  /// 分区标题：和卡片之间的间距保持一致。
-  Widget _hopSection(String title) {
-    final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
-      child: Text(
-        title,
-        style: TextStyle(
-          fontSize: 12,
-          fontWeight: FontWeight.w600,
-          color: scheme.onSurfaceVariant,
+      specialOptions: [
+        SwitchCardSpecialOption(
+          label: appLocalizations.warpStr6,
+          value: 'DIRECT',
+          icon: Icons.directions,
         ),
-      ),
-    );
-  }
-
-  /// 单个可选项：圆角卡片 + 带底色的图标块，和链式跳板的 SwitchCard 一致。
-  Widget _hopOption({
-    required IconData icon,
-    required Color color,
-    required String title,
-    String? subtitle,
-    bool selected = false,
-    required VoidCallback onTap,
-  }) {
-    final scheme = Theme.of(context).colorScheme;
-    final radius = BorderRadius.circular(FluxoraRadius.md);
-    return Padding(
-      padding: const EdgeInsets.symmetric(
-        horizontal: FluxoraSpacing.md,
-        vertical: FluxoraSpacing.xs,
-      ),
-      child: Material(
-        color: selected
-            ? scheme.primary.withValues(alpha: 0.10)
-            : scheme.surfaceContainerHighest.withValues(alpha: 0.45),
-        borderRadius: radius,
-        child: InkWell(
-          borderRadius: radius,
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            child: Row(
-              children: [
-                Container(
-                  width: 34,
-                  height: 34,
-                  decoration: BoxDecoration(
-                    color: color.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(FluxoraRadius.icon),
-                  ),
-                  child: Icon(icon, size: 18, color: color),
-                ),
-                const SizedBox(width: FluxoraSpacing.md),
-                Expanded(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                      if (subtitle != null && subtitle.isNotEmpty) ...[
-                        const SizedBox(height: FluxoraSpacing.xxs),
-                        Text(
-                          subtitle,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: scheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-                if (selected)
-                  Padding(
-                    padding: const EdgeInsets.only(left: FluxoraSpacing.sm),
-                    child: Icon(
-                      Icons.check_circle,
-                      size: 18,
-                      color: scheme.primary,
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        ),
-      ),
+      ],
+      onSelect: onSelect,
     );
   }
 
@@ -316,6 +106,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
         return StatefulBuilder(
           builder: (context, setDlgState) {
             return GlassAlertDialog(
+              scrollable: true,
               title: Text(
                 appLocalizations.warpStr13,
                 style: TextStyle(fontWeight: FontWeight.bold),
@@ -331,6 +122,13 @@ class _WarpViewState extends ConsumerState<WarpView> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     RadioListTile<WarpRoutingMode>(
+                      value: WarpRoutingMode.direct,
+                      title: Text(context.l10n.uiDirectWARP),
+                      subtitle: Text(
+                        context.l10n.uiConnectOverThisNetworkWithoutAProxyHop,
+                      ),
+                    ),
+                    RadioListTile<WarpRoutingMode>(
                       value: WarpRoutingMode.proxyOverWarp,
                       title: Text(appLocalizations.warpStr100),
                       subtitle: Text(appLocalizations.warpStr71),
@@ -345,11 +143,13 @@ class _WarpViewState extends ConsumerState<WarpView> {
               ),
               actions: [
                 TextButton(
-                  onPressed: () {
-                    warpManager.setRoutingMode(WarpRoutingMode.warpOverProxy);
-                    Navigator.of(ctx).pop();
-                    context.showSnackBar(appLocalizations.warpStr56);
-                  },
+                  onPressed: () => _applyChange(
+                    () => warpManager.setRoutingMode(
+                      WarpRoutingMode.warpOverProxy,
+                    ),
+                    (l10n) => l10n.warpStr56,
+                    dialog: ctx,
+                  ),
                   child: Text(appLocalizations.warpStr103),
                 ),
                 TextButton(
@@ -357,13 +157,12 @@ class _WarpViewState extends ConsumerState<WarpView> {
                   child: Text(appLocalizations.warpStr42),
                 ),
                 FilledButton(
-                  onPressed: () {
-                    warpManager.setRoutingMode(selected);
-                    Navigator.of(ctx).pop();
-                    context.showSnackBar(
-                      appLocalizations.warpSwitchedTo(selected.label),
-                    );
-                  },
+                  onPressed: () => _applyChange(
+                    () => warpManager.setRoutingMode(selected),
+                    (l10n) =>
+                        l10n.warpSwitchedTo(_routingLabel(selected, l10n)),
+                    dialog: ctx,
+                  ),
                   child: Text(appLocalizations.warpStr78),
                 ),
               ],
@@ -379,14 +178,45 @@ class _WarpViewState extends ConsumerState<WarpView> {
   /// Kept as a dialog rather than a background job: the numbers depend on the
   /// network at this moment, so a result the user did not just watch being
   /// measured would be misleading.
-  void _showCleanIpScanDialog(TextEditingController ctrl) {
+  Future<void> _showCleanIpScanDialog() async {
+    if (!warpManager.config.hasRegisteredIdentity &&
+        !await warpManager.registerCloudflareAccount()) {
+      if (mounted) {
+        context.showSnackBar(
+          warpManager.registrationError ?? appLocalizations.chainFailed,
+        );
+      }
+      return;
+    }
+    if (!mounted) return;
     var scanning = true;
     var started = false;
     var done = 0;
     var total = 0;
+    String? scanError;
     List<CleanIpResult> results = const [];
+    var cancelled = false;
+    Future<void> choose(BuildContext dialog, CleanIpResult selected) async {
+      try {
+        await warpManager.updateConfig(
+          (c) => c.copyWith(cleanIp: selected.ip, port: selected.port),
+        );
+        if (dialog.mounted) Navigator.of(dialog).pop();
+        if (mounted) {
+          context.showSnackBar(
+            appLocalizations.warpIpChosen('${selected.ip}:${selected.port}'),
+          );
+        }
+      } catch (_) {
+        if (mounted) {
+          context.showSnackBar(
+            warpManager.configError ?? appLocalizations.chainFailed,
+          );
+        }
+      }
+    }
 
-    showDialog(
+    await showDialog(
       context: context,
       barrierDismissible: false,
       builder: (ctx) {
@@ -394,23 +224,39 @@ class _WarpViewState extends ConsumerState<WarpView> {
           builder: (ctx, setDialogState) {
             if (scanning && !started) {
               started = true;
-              final candidates = WarpCleanIpScanner.defaultCandidates();
+              final candidates = {
+                warpManager.config.effectiveServer,
+                ...WarpCleanIpScanner.defaultCandidates(),
+              }.toList();
               total = candidates.length;
-              warpCleanIpScanner
-                  .scan(
-                    candidates,
-                    onProgress: (d, t) {
-                      if (!ctx.mounted) return;
-                      setDialogState(() {
-                        done = d;
-                        total = t;
-                      });
-                    },
+              warpManager
+                  .prepareEndpointScan()
+                  .then(
+                    (_) => warpCleanIpScanner.scan(
+                      candidates,
+                      preferredPort: warpManager.config.effectivePort,
+                      isCancelled: () => cancelled,
+                      onProgress: (d, t) {
+                        if (!ctx.mounted) return;
+                        setDialogState(() {
+                          done = d;
+                          total = t;
+                        });
+                      },
+                    ),
                   )
                   .then((value) {
                     if (!ctx.mounted) return;
                     setDialogState(() {
                       results = value;
+                      scanning = false;
+                    });
+                  })
+                  .catchError((Object _) {
+                    if (!ctx.mounted) return;
+                    setDialogState(() {
+                      scanError =
+                          context.l10n.uiUnableToStartTheProbeCheckThatThe;
                       scanning = false;
                     });
                   });
@@ -429,7 +275,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
                     Padding(
                       padding: EdgeInsets.only(bottom: 10),
                       child: Text(
-                        appLocalizations.warpStr60,
+                        context.l10n.uiScanForUpToSecondsCancelAnytimeOnly,
                         style: TextStyle(fontSize: 11, color: Colors.grey),
                       ),
                     ),
@@ -438,7 +284,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            '正在探测 Cloudflare 节点… $done/$total',
+                            context.l10n.uiWarpScanningEndpoints(done, total),
                             style: const TextStyle(fontSize: 13),
                           ),
                           const SizedBox(height: 10),
@@ -449,7 +295,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
                       )
                     else if (reachable.isEmpty)
                       Text(
-                        appLocalizations.warpStr70,
+                        scanError ?? appLocalizations.warpStr70,
                         style: TextStyle(fontSize: 13),
                       )
                     else
@@ -463,11 +309,11 @@ class _WarpViewState extends ConsumerState<WarpView> {
                                   dense: true,
                                   contentPadding: EdgeInsets.zero,
                                   title: Text(
-                                    r.ip,
+                                    '${r.ip}:${r.port}',
                                     style: const TextStyle(fontSize: 13),
                                   ),
                                   trailing: Text(
-                                    '${r.latencyMs} ms',
+                                    context.l10n.uiMilliseconds(r.latencyMs!),
                                     style: TextStyle(
                                       fontSize: FluxoraFontSize.compact,
                                       fontWeight: FontWeight.w600,
@@ -478,13 +324,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
                                           : Colors.red,
                                     ),
                                   ),
-                                  onTap: () {
-                                    ctrl.text = r.ip;
-                                    Navigator.of(ctx).pop();
-                                    context.showSnackBar(
-                                      appLocalizations.warpIpChosen(r.ip),
-                                    );
-                                  },
+                                  onTap: () => choose(ctx, r),
                                 ),
                             ],
                           ),
@@ -495,18 +335,15 @@ class _WarpViewState extends ConsumerState<WarpView> {
               ),
               actions: [
                 TextButton(
-                  onPressed: scanning ? null : () => Navigator.of(ctx).pop(),
+                  onPressed: () {
+                    cancelled = true;
+                    Navigator.of(ctx).pop();
+                  },
                   child: Text(appLocalizations.warpStr38),
                 ),
                 if (!scanning && reachable.isNotEmpty)
                   FilledButton(
-                    onPressed: () {
-                      ctrl.text = reachable.first.ip;
-                      Navigator.of(ctx).pop();
-                      context.showSnackBar(
-                        appLocalizations.warpFastestChosen(reachable.first.ip),
-                      );
-                    },
+                    onPressed: () => choose(ctx, reachable.first),
                     child: Text(appLocalizations.warpStr36),
                   ),
               ],
@@ -514,7 +351,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
           },
         );
       },
-    );
+    ).whenComplete(() => cancelled = true);
   }
 
   void _showCleanIpDialog(WarpConfig config) {
@@ -523,7 +360,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
       context: context,
       builder: (ctx) {
         return GlassAlertDialog(
-          title: const Text('优选 IP (Clean IP)'),
+          title: Text(context.l10n.warpStr29),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -571,17 +408,17 @@ class _WarpViewState extends ConsumerState<WarpView> {
           ),
           actions: [
             TextButton(
-              onPressed: () {
-                warpManager.setCleanIp('auto');
-                Navigator.of(ctx).pop();
-                context.showSnackBar(appLocalizations.warpStr32);
-              },
+              onPressed: () => _applyChange(
+                () => warpManager.setCleanIp('auto'),
+                (l10n) => l10n.warpStr32,
+                dialog: ctx,
+              ),
               child: Text(appLocalizations.warpStr103),
             ),
             TextButton(
               onPressed: () {
                 Navigator.of(ctx).pop();
-                _showCleanIpScanDialog(ctrl);
+                _showCleanIpScanDialog();
               },
               child: Text(appLocalizations.warpStr24),
             ),
@@ -592,9 +429,11 @@ class _WarpViewState extends ConsumerState<WarpView> {
             FilledButton(
               onPressed: () {
                 final val = ctrl.text.trim();
-                warpManager.setCleanIp(val.isEmpty ? 'auto' : val);
-                Navigator.of(ctx).pop();
-                context.showSnackBar(appLocalizations.warpStr31);
+                _applyChange(
+                  () => warpManager.setCleanIp(val.isEmpty ? 'auto' : val),
+                  (l10n) => l10n.warpStr31,
+                  dialog: ctx,
+                );
               },
               child: Text(appLocalizations.warpStr37),
             ),
@@ -661,9 +500,11 @@ class _WarpViewState extends ConsumerState<WarpView> {
           actions: [
             TextButton(
               onPressed: () {
-                warpManager.setPort(0);
-                Navigator.of(ctx).pop();
-                context.showSnackBar(appLocalizations.warpStr83);
+                _applyChange(
+                  () => warpManager.setPort(0),
+                  (l10n) => l10n.warpStr83,
+                  dialog: ctx,
+                );
               },
               child: Text(appLocalizations.warpStr103),
             ),
@@ -674,9 +515,11 @@ class _WarpViewState extends ConsumerState<WarpView> {
             FilledButton(
               onPressed: () {
                 final p = int.tryParse(ctrl.text.trim()) ?? 0;
-                warpManager.setPort(p);
-                Navigator.of(ctx).pop();
-                context.showSnackBar(appLocalizations.warpStr82);
+                _applyChange(
+                  () => warpManager.setPort(p),
+                  (l10n) => l10n.warpStr82,
+                  dialog: ctx,
+                );
               },
               child: Text(appLocalizations.warpStr37),
             ),
@@ -696,15 +539,16 @@ class _WarpViewState extends ConsumerState<WarpView> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              '输入您的 24 位 WARP+ License 密钥（例如通过 1.1.1.1 机器人、促销或购买获得）：',
-              style: TextStyle(fontSize: 13),
+            Text(
+              context.l10n.uiWarpLicensePrompt,
+              style: const TextStyle(fontSize: 13),
             ),
             const SizedBox(height: FluxoraSpacing.md),
             TextField(
               controller: ctrl,
-              decoration: const InputDecoration(
-                labelText: 'License Key (24 位字符)',
+              textDirection: TextDirection.ltr,
+              decoration: InputDecoration(
+                labelText: context.l10n.warpStr92,
                 hintText: 'xxxx-xxxx-xxxx-xxxx',
                 border: OutlineInputBorder(),
                 prefixIcon: Icon(Icons.vpn_key),
@@ -720,9 +564,11 @@ class _WarpViewState extends ConsumerState<WarpView> {
           if (config.licenseKey.isNotEmpty)
             TextButton(
               onPressed: () {
-                warpManager.setLicenseKey('');
-                Navigator.of(ctx).pop();
-                context.showSnackBar(appLocalizations.warpStr53);
+                _applyChange(
+                  () => warpManager.setLicenseKey(''),
+                  (l10n) => l10n.warpStr53,
+                  dialog: ctx,
+                );
               },
               child: Text(appLocalizations.warpStr91),
             ),
@@ -739,7 +585,6 @@ class _WarpViewState extends ConsumerState<WarpView> {
                   context.showSnackBar(appLocalizations.warpStr105);
                 } else {
                   context.showSnackBar(appLocalizations.warpStr49);
-                  warpManager.setLicenseKey(lic);
                 }
               }
             },
@@ -780,12 +625,17 @@ class _WarpViewState extends ConsumerState<WarpView> {
         actions: [
           TextButton(
             onPressed: () async {
-              await warpManager.generateNewKeys();
+              final ok = await warpManager.generateNewKeys();
               if (ctx.mounted) {
                 Navigator.of(ctx).pop();
               }
               if (mounted) {
-                context.showSnackBar(appLocalizations.warpStr55);
+                context.showSnackBar(
+                  ok
+                      ? appLocalizations.warpStr55
+                      : warpManager.registrationError ??
+                            appLocalizations.chainFailed,
+                );
               }
             },
             child: Text(appLocalizations.warpStr102),
@@ -812,7 +662,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
           decoration: BoxDecoration(
             color: Colors.grey.withValues(alpha: 0.1),
-            borderRadius: BorderRadius.circular(FluxoraRadius.sm),
+            borderRadius: FluxoraRadius.compactCardAll,
           ),
           child: Row(
             children: [
@@ -864,10 +714,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
         tooltip: appLocalizations.warpStr104,
         icon: const Icon(Icons.restart_alt),
         onPressed: () async {
-          await warpManager.resetConfig();
-          if (context.mounted) {
-            context.showSnackBar(appLocalizations.warpStr12);
-          }
+          await _applyChange(warpManager.resetConfig, (l10n) => l10n.warpStr12);
         },
       ),
       IconButton(
@@ -886,6 +733,15 @@ class _WarpViewState extends ConsumerState<WarpView> {
         vertical: FluxoraSpacing.md,
       ),
       children: [
+        if (manager.isApplying) const LinearProgressIndicator(),
+        if (manager.configError case final error?)
+          Padding(
+            padding: const EdgeInsets.only(bottom: FluxoraSpacing.md),
+            child: Semantics(
+              liveRegion: true,
+              child: Text(error, style: TextStyle(color: colorScheme.error)),
+            ),
+          ),
         // 1. Usage Guide Card (Collapsible)
         if (_isGuideExpanded) _buildGuideCard(colorScheme),
 
@@ -905,7 +761,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
           const SizedBox(height: FluxoraSpacing.lg),
           _buildModeSelectorCard(config, colorScheme),
           const SizedBox(height: FluxoraSpacing.lg),
-        ] else ...[
+        ] else if (config.routingMode == WarpRoutingMode.proxyOverWarp) ...[
           _buildProxyOverWarpNoticeCard(colorScheme),
           const SizedBox(height: FluxoraSpacing.lg),
         ],
@@ -951,23 +807,31 @@ class _WarpViewState extends ConsumerState<WarpView> {
                   size: 20,
                 ),
                 const SizedBox(width: FluxoraSpacing.sm),
-                Text(
-                  appLocalizations.warpStr108,
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 14,
-                    color: colorScheme.primary,
+                Flexible(
+                  child: Text(
+                    appLocalizations.warpStr108,
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 14,
+                      color: colorScheme.primary,
+                    ),
                   ),
                 ),
               ],
             ),
             const SizedBox(height: FluxoraSpacing.sm),
-            const Text(
-              '• 通过代理路由 WARP (推荐)：流量经机场节点中转后再接入 Cloudflare WireGuard 网络，隐藏机场落地机房 IP，获得干净 Anycast 出口，彻底规避 Google Captcha 人机验证并解锁 ChatGPT、Claude 及流媒体。\n'
-              '• 通过 WARP 路由代理：流量先通过 WARP 隧道穿透，再连向机场代理节点。当机场节点服务器 IP 在国内被封锁阻断时，WARP 作为前置穿透通道拯救被封节点！\n'
-              '• 优选 IP 支持：国内网络若直连官方 IP 缓慢，可在「优选 IP」输入低延迟 Cloudflare IP，实现流畅加速。\n'
-              '• 真实诊断核验：顶部卡片直连 Cloudflare cdn-cgi/trace 深度检测，实时显示 warp=on/plus 状态、出口 IP 与 Google 防送中评定。',
-              style: TextStyle(fontSize: FluxoraFontSize.compact, height: 1.5),
+            Text(
+              [
+                context.l10n.uiWarpGuideDirect,
+                context.l10n.uiWarpGuideOverProxy,
+                context.l10n.uiWarpGuideProxyOver,
+                context.l10n.uiWarpGuideEndpoints,
+                context.l10n.uiWarpGuideCheck,
+              ].join('\n'),
+              style: const TextStyle(
+                fontSize: FluxoraFontSize.compact,
+                height: 1.5,
+              ),
             ),
           ],
         ),
@@ -988,7 +852,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
         : (report?.isSuccess == true ? Colors.blue : Colors.grey);
 
     final statusText = isWarp
-        ? (isPlus ? appLocalizations.warpStr14 : 'WARP 正常接管保护中 (warp=on)')
+        ? (isPlus ? appLocalizations.warpStr14 : context.l10n.uiWarpActive)
         : (report == null
               ? appLocalizations.warpStr48
               : (report.isSuccess
@@ -1015,10 +879,13 @@ class _WarpViewState extends ConsumerState<WarpView> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             // Status Header
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            Wrap(
+              spacing: FluxoraSpacing.md,
+              runSpacing: FluxoraSpacing.sm,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 Row(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
                     Container(
                       width: 14,
@@ -1036,12 +903,14 @@ class _WarpViewState extends ConsumerState<WarpView> {
                       ),
                     ),
                     const SizedBox(width: 10),
-                    Text(
-                      statusText,
-                      style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 14,
-                        color: isWarp ? badgeColor : colorScheme.onSurface,
+                    Flexible(
+                      child: Text(
+                        statusText,
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 14,
+                          color: isWarp ? badgeColor : colorScheme.onSurface,
+                        ),
                       ),
                     ),
                   ],
@@ -1057,7 +926,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
                       borderRadius: BorderRadius.circular(FluxoraRadius.md),
                     ),
                     child: Text(
-                      '${report!.latencyMs} ms',
+                      context.l10n.uiMilliseconds(report!.latencyMs!),
                       style: const TextStyle(
                         fontWeight: FontWeight.bold,
                         color: Colors.green,
@@ -1090,14 +959,12 @@ class _WarpViewState extends ConsumerState<WarpView> {
                 Expanded(
                   child: _buildMetricTile(
                     title: appLocalizations.warpStr96,
-                    // 城市名保留模型里的中英对照；只有"未知/边缘节点"这种
-                    // 兜底文案需要跟随语言。
                     value: report?.colo.isNotEmpty == true
-                        ? '${report!.colo} (${_coloCityLabel(report)})'
+                        ? '${report!.colo} (${report.coloCityName})'
                         : appLocalizations.warpStr58,
                     subtitle: report?.loc.isNotEmpty == true
                         ? appLocalizations.warpRegion(report!.loc)
-                        : 'Anycast 节点',
+                        : context.l10n.uiWarpAnycastNode,
                     icon: Icons.business,
                   ),
                 ),
@@ -1151,9 +1018,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
                       padding: const EdgeInsets.symmetric(
                         vertical: FluxoraSpacing.md,
                       ),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
+                      shape: const StadiumBorder(),
                     ),
                     icon: isTesting
                         ? const SizedBox(
@@ -1223,7 +1088,6 @@ class _WarpViewState extends ConsumerState<WarpView> {
                 child: Text(
                   title,
                   style: const TextStyle(fontSize: 11, color: Colors.grey),
-                  overflow: TextOverflow.ellipsis,
                 ),
               ),
               if (onCopy != null)
@@ -1244,8 +1108,6 @@ class _WarpViewState extends ConsumerState<WarpView> {
               fontSize: FluxoraFontSize.compact,
               color: valueColor,
             ),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
           ),
           Text(
             subtitle,
@@ -1253,8 +1115,6 @@ class _WarpViewState extends ConsumerState<WarpView> {
               fontSize: FluxoraFontSize.micro,
               color: Colors.grey,
             ),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
           ),
         ],
       ),
@@ -1292,12 +1152,32 @@ class _WarpViewState extends ConsumerState<WarpView> {
               ),
             ),
             value: config.enable,
-            onChanged: (val) {
-              warpManager.setEnable(val);
-              context.showSnackBar(
-                val ? appLocalizations.warpStr52 : appLocalizations.warpStr50,
-              );
-            },
+            onChanged:
+                isRegistering ||
+                    warpManager.isApplying ||
+                    !warpManager.isInitialized
+                ? null
+                : (val) async {
+                    try {
+                      final ok = await warpManager.setEnable(val);
+                      if (!mounted) return;
+                      context.showSnackBar(
+                        ok
+                            ? (val
+                                  ? appLocalizations.warpStr52
+                                  : appLocalizations.warpStr50)
+                            : warpManager.registrationError ??
+                                  appLocalizations.chainFailed,
+                      );
+                    } catch (_) {
+                      if (mounted) {
+                        context.showSnackBar(
+                          warpManager.configError ??
+                              appLocalizations.chainFailed,
+                        );
+                      }
+                    }
+                  },
           ),
           const Divider(height: 1),
 
@@ -1312,7 +1192,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
                   )
                 : Text(
                     config.accountId.isNotEmpty
-                        ? '设备已就绪 (ID: ${config.accountId})，点击可重新生成'
+                        ? context.l10n.uiWarpDeviceReady(config.accountId)
                         : appLocalizations.warpStr25,
                     style: const TextStyle(fontSize: 12, color: Colors.grey),
                   ),
@@ -1332,7 +1212,10 @@ class _WarpViewState extends ConsumerState<WarpView> {
                       if (ok) {
                         context.showSnackBar(appLocalizations.warpStr106);
                       } else {
-                        context.showSnackBar(appLocalizations.warpStr76);
+                        context.showSnackBar(
+                          warpManager.registrationError ??
+                              appLocalizations.chainFailed,
+                        );
                       }
                     }
                   },
@@ -1351,8 +1234,62 @@ class _WarpViewState extends ConsumerState<WarpView> {
             onTap: () => _showRoutingModeDialog(config),
           ),
           const Divider(height: 1),
+          if (config.routingMode != WarpRoutingMode.proxyOverWarp) ...[
+            SwitchListTile(
+              key: const ValueKey('warp-dedicated-group'),
+              secondary: Icon(
+                Icons.layers_outlined,
+                color: colorScheme.primary,
+              ),
+              title: Text(context.l10n.warpDedicatedGroup),
+              subtitle: Text(
+                context.l10n.warpDedicatedGroupHint,
+                style: context.textTheme.bodySmall?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
+              value: config.createDedicatedGroup,
+              onChanged:
+                  isRegistering ||
+                      warpManager.isApplying ||
+                      !warpManager.isInitialized
+                  ? null
+                  : (value) => _applyChange(
+                      () => warpManager.setCreateDedicatedGroup(value),
+                      null,
+                    ),
+            ),
+            const Divider(height: 1),
+          ],
+          const InjectionGroupsTile.warp(),
+          const Divider(height: 1),
 
-          // 4. 许可证密钥
+          SwitchListTile(
+            key: const ValueKey('warp-handshake-compatibility'),
+            secondary: Icon(
+              Icons.network_check_rounded,
+              color: colorScheme.primary,
+            ),
+            title: Text(context.l10n.uiWarpHandshakeCompatibility),
+            subtitle: Text(
+              context.l10n.uiWarpHandshakeCompatibilityHint,
+              style: TextStyle(
+                fontSize: 12,
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+            value: config.handshakeCompatibility,
+            onChanged: warpManager.isApplying || !warpManager.isInitialized
+                ? null
+                : (value) => _applyChange(
+                    () => warpManager.updateConfig(
+                      (c) => c.copyWith(handshakeCompatibility: value),
+                    ),
+                    null,
+                  ),
+          ),
+          const Divider(height: 1),
+
           ListTile(
             leading: Icon(Icons.vpn_key_rounded, color: colorScheme.primary),
             title: Text(appLocalizations.warpStr92),
@@ -1360,7 +1297,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
               config.licenseKey.isEmpty
                   ? appLocalizations.warpStr62
                   : (config.accountType == 'plus'
-                        ? '👑 WARP+ (已激活): ${config.licenseKey}'
+                        ? context.l10n.uiWarpPlusActive(config.licenseKey)
                         : config.licenseKey),
               style: TextStyle(
                 fontSize: 12,
@@ -1384,7 +1321,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
             ),
             title: Text(appLocalizations.warpStr29),
             subtitle: Text(
-              config.cleanIp.isEmpty ? 'auto' : config.cleanIp,
+              config.cleanIp.isEmpty ? context.l10n.warpStr16 : config.cleanIp,
               style: TextStyle(fontSize: 12, color: colorScheme.primary),
             ),
             trailing: const Icon(Icons.arrow_forward_ios, size: 14),
@@ -1455,11 +1392,13 @@ class _WarpViewState extends ConsumerState<WarpView> {
               children: [
                 Icon(Icons.tune, color: colorScheme.primary, size: 20),
                 const SizedBox(width: FluxoraSpacing.sm),
-                Text(
-                  appLocalizations.warpModeTitle,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: FluxoraFontSize.section,
+                Flexible(
+                  child: Text(
+                    appLocalizations.warpModeTitle,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: FluxoraFontSize.section,
+                    ),
                   ),
                 ),
               ],
@@ -1469,9 +1408,9 @@ class _WarpViewState extends ConsumerState<WarpView> {
               groupValue: config.mode,
               onChanged: (val) {
                 if (val != null) {
-                  warpManager.setMode(val);
-                  context.showSnackBar(
-                    appLocalizations.warpSwitchedTo(val.label),
+                  _applyChange(
+                    () => warpManager.setMode(val),
+                    (l10n) => l10n.warpSwitchedTo(_modeLabel(val, l10n)),
                   );
                 }
               },
@@ -1508,7 +1447,9 @@ class _WarpViewState extends ConsumerState<WarpView> {
                 subtitle: Text(
                   config.customRules.isEmpty
                       ? appLocalizations.warpStr47
-                      : '已配置 ${config.customRules.length} 条规则',
+                      : context.l10n.uiWarpRulesConfigured(
+                          config.customRules.length,
+                        ),
                   style: const TextStyle(fontSize: 12, color: Colors.grey),
                 ),
                 trailing: const Icon(Icons.arrow_forward_ios, size: 14),
@@ -1521,14 +1462,10 @@ class _WarpViewState extends ConsumerState<WarpView> {
     );
   }
 
-  /// Editor for [WarpMode.custom] rules. One complete Clash rule per line —
-  /// the rules are prepended verbatim, so a half-written rule would be a
-  /// config error rather than a silently ignored preference.
+  /// Edit complete rules, keeping the original targets across group toggles.
   void _showCustomRulesDialog(WarpConfig config) {
     final ctrl = TextEditingController(text: config.customRules.join('\n'));
-    final group = config.dedicatedGroupName.trim().isEmpty
-        ? WarpConfig.defaultDedicatedGroupName
-        : config.dedicatedGroupName;
+    final group = config.ruleTarget;
     showDialog(
       context: context,
       builder: (ctx) {
@@ -1540,13 +1477,15 @@ class _WarpViewState extends ConsumerState<WarpView> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '每行一条完整 Clash 规则，例如：\n'
-                  'DOMAIN-SUFFIX,openai.com,$group',
+                  context.l10n.uiWarpRuleExample(
+                    'DOMAIN-SUFFIX,openai.com,$group',
+                  ),
                   style: const TextStyle(fontSize: 12, color: Colors.grey),
                 ),
                 const SizedBox(height: FluxoraSpacing.md),
                 TextField(
                   controller: ctrl,
+                  textDirection: TextDirection.ltr,
                   minLines: 5,
                   maxLines: 10,
                   decoration: InputDecoration(
@@ -1569,9 +1508,11 @@ class _WarpViewState extends ConsumerState<WarpView> {
                     .map((line) => line.trim())
                     .where((line) => line.isNotEmpty)
                     .toList();
-                warpManager.setCustomRules(lines);
-                Navigator.of(ctx).pop();
-                context.showSnackBar('已保存 ${lines.length} 条自定义规则');
+                _applyChange(
+                  () => warpManager.setCustomRules(lines),
+                  (l10n) => l10n.uiWarpRulesSaved(lines.length),
+                  dialog: ctx,
+                );
               },
               child: Text(appLocalizations.warpStr37),
             ),
@@ -1586,7 +1527,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
         ? appLocalizations.warpStr21
         : (config.defaultDialerProxy == 'DIRECT'
               ? appLocalizations.warpStr6
-              : '✈️ 指定前置节点: ${config.defaultDialerProxy}');
+              : context.l10n.uiWarpSelectedEntry(config.defaultDialerProxy));
 
     return Card(
       elevation: 0,
@@ -1604,7 +1545,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
           appLocalizations.warpStr41,
           style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
         ),
-        subtitle: Text(
+        subtitle: EmojiText(
           hopName,
           style: TextStyle(fontSize: 12, color: colorScheme.primary),
         ),
@@ -1613,14 +1554,7 @@ class _WarpViewState extends ConsumerState<WarpView> {
           _showHopPickerSheet(
             config: config,
             currentHop: config.defaultDialerProxy,
-            onSelect: (selected) {
-              warpManager.setDefaultDialer(selected);
-              context.showSnackBar(
-                selected.isEmpty
-                    ? appLocalizations.warpStr54
-                    : appLocalizations.warpDialerSet(selected),
-              );
-            },
+            onSelect: (selected) => warpManager.setDefaultDialer(selected),
           );
         },
       ),
@@ -1696,7 +1630,11 @@ class _WarpViewState extends ConsumerState<WarpView> {
             ),
             const SizedBox(height: FluxoraSpacing.sm),
             Text(
-              '端点: ${config.effectiveServer}:${config.effectivePort} | MTU: ${config.mtu} | Reserved: ${config.reserved}',
+              context.l10n.uiWarpEndpointDetails(
+                '${config.effectiveServer}:${config.effectivePort}',
+                config.mtu,
+                config.reserved,
+              ),
               style: const TextStyle(fontSize: 12, color: Colors.grey),
             ),
             const SizedBox(height: FluxoraSpacing.md),
@@ -1720,25 +1658,31 @@ class _WarpViewState extends ConsumerState<WarpView> {
                         children: [
                           SimpleDialogOption(
                             onPressed: () {
-                              warpManager.setMtu(1280);
-                              Navigator.of(ctx).pop();
-                              context.showSnackBar(appLocalizations.warpStr8);
+                              _applyChange(
+                                () => warpManager.setMtu(1280),
+                                (l10n) => l10n.warpStr8,
+                                dialog: ctx,
+                              );
                             },
                             child: Text(appLocalizations.warpStr1),
                           ),
                           SimpleDialogOption(
                             onPressed: () {
-                              warpManager.setMtu(1360);
-                              Navigator.of(ctx).pop();
-                              context.showSnackBar(appLocalizations.warpStr9);
+                              _applyChange(
+                                () => warpManager.setMtu(1360),
+                                (l10n) => l10n.warpStr9,
+                                dialog: ctx,
+                              );
                             },
                             child: Text(appLocalizations.warpStr2),
                           ),
                           SimpleDialogOption(
                             onPressed: () {
-                              warpManager.setMtu(1420);
-                              Navigator.of(ctx).pop();
-                              context.showSnackBar(appLocalizations.warpStr10);
+                              _applyChange(
+                                () => warpManager.setMtu(1420),
+                                (l10n) => l10n.warpStr10,
+                                dialog: ctx,
+                              );
                             },
                             child: Text(appLocalizations.warpStr3),
                           ),

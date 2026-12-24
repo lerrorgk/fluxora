@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:archive/archive_io.dart';
 import 'package:fluxora/common/archive.dart';
+import 'package:fluxora/common/backup_archive.dart';
 import 'package:fluxora/common/data_path.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -43,7 +44,7 @@ void main() {
           ArchiveFile.string('prior', 'changed'),
           ArchiveFile.string('profiles/sample.yaml', 'sample'),
         ], home.path),
-        throwsA(isA<FileSystemException>()),
+        throwsA(isA<BackupValidationException>()),
       );
       expect(await prior.readAsString(), 'original');
       expect(await actual.list().isEmpty, isTrue);
@@ -112,7 +113,10 @@ void main() {
       );
       expect(await fixedRoutes.readAsString(), '{"version":1,"routes":[]}');
       snapshot.add(ArchiveFile.string('profiles/a.yaml', 'conflicting'));
-      await expectLater(restore(true), throwsFormatException);
+      await expectLater(
+        restore(true),
+        throwsA(isA<BackupValidationException>()),
+      );
       expect(await canonical.readAsString(), 'original');
     },
   );

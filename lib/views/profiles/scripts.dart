@@ -19,10 +19,12 @@ import 'package:fluxora/widgets/scaffold.dart';
 import 'package:fluxora/widgets/scroll.dart';
 import 'package:fluxora/widgets/sheet.dart';
 import 'package:fluxora/widgets/text.dart';
+import 'package:fluxora/widgets/section_icon.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:dio/dio.dart';
 
-(Map<String, bool>, Map<String, String>) _processScriptData(
+(Map<String, bool>, Map<String, String>, Set<String>) _processScriptData(
   Map<String, dynamic> data,
   Script script,
 ) {
@@ -51,7 +53,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
       }
     });
   }
-  return (options, icons);
+  final declaredGroups = data['policyGroupOptions'];
+  final policyGroups = declaredGroups is List && declaredGroups.isNotEmpty
+      ? declaredGroups.whereType<String>().toSet()
+      : icons.keys.where(options.containsKey).toSet();
+  return (options, icons, policyGroups);
 }
 
 Future<void> showScriptCustomOptions(
@@ -65,15 +71,16 @@ Future<void> showScriptCustomOptions(
       type: type,
       load: () async {
         final content = await script.readContent();
-        final data =
-            JavaScriptRuntimeManager.getCachedOptions(content) ??
-            await JavaScriptRuntimeManager.extractScriptOptions(content);
-        final (options, icons) = _processScriptData(data, script);
+        final data = await JavaScriptRuntimeManager.extractScriptOptions(
+          content,
+        );
+        final (options, icons, policyGroups) = _processScriptData(data, script);
         return _ScriptCustomOptionsSheet(
           type: type,
           script: script,
           initialOptions: options,
           icons: icons,
+          policyGroups: policyGroups,
         );
       },
     ),
@@ -98,14 +105,13 @@ class _OptionsLoaderState extends State<_OptionsLoader> {
 
   @override
   Widget build(BuildContext context) {
-    final chinese = Localizations.localeOf(context).languageCode == 'zh';
     return FutureBuilder<Widget>(
       future: _future,
       builder: (context, snapshot) {
         if (snapshot.hasData) return snapshot.data!;
         return AdaptiveSheetScaffold(
           type: widget.type,
-          title: appLocalizations.custom,
+          title: context.l10n.custom,
           body: Center(
             child: SingleChildScrollView(
               padding: const EdgeInsets.all(24),
@@ -119,10 +125,8 @@ class _OptionsLoaderState extends State<_OptionsLoader> {
                   const SizedBox(height: 16),
                   Text(
                     snapshot.hasError
-                        ? (chinese ? '读取选项失败' : 'Unable to load options')
-                        : (chinese
-                              ? '正在读取配置选项'
-                              : 'Loading configuration options'),
+                        ? (context.l10n.uiUnableToLoadOptions)
+                        : (context.l10n.uiLoadingConfigurationOptions),
                   ),
                   if (snapshot.hasError) ...[
                     const SizedBox(height: 8),
@@ -140,7 +144,7 @@ class _OptionsLoaderState extends State<_OptionsLoader> {
                         );
                       }),
                       icon: const Icon(Icons.refresh_rounded),
-                      label: Text(appLocalizations.retry),
+                      label: Text(context.l10n.retry),
                     ),
                   ],
                 ],
@@ -175,6 +179,10 @@ class ScriptsView extends ConsumerStatefulWidget {
 }
 
 class _ScriptsViewState extends ConsumerState<ScriptsView> {
+  bool _hasCustomOptions(WidgetRef scope, Script script) =>
+      scope.watch(scriptOptionsAvailableProvider(script)).asData?.value ??
+      script.isCompatibleWithFluxora;
+
   Future<void> _handleDelScript(String label) async {
     final res = await globalState.showMessage(
       message: TextSpan(
@@ -188,9 +196,12 @@ class _ScriptsViewState extends ConsumerState<ScriptsView> {
   }
 
   Future<void> _handleSyncScript(String id) async {
-    await globalState.appController.safeRun(silence: false, () async {
-      await ref.read(scriptStateProvider.notifier).syncScript(id);
-      globalState.showNotifier(appLocalizations.success);
+    final result = await ref.read(scriptStateProvider.notifier).syncScript(id);
+    globalState.showNotifier(switch (result) {
+      ScriptSyncResult.updated => appLocalizations.success,
+      ScriptSyncResult.unchanged => appLocalizations.aggregateNoDiff,
+      ScriptSyncResult.rejected => appLocalizations.scriptSyncRejected,
+      ScriptSyncResult.failed => appLocalizations.syncFailed,
     });
   }
 
@@ -253,79 +264,80 @@ class _ScriptsViewState extends ConsumerState<ScriptsView> {
             itemBuilder: (_, index) {
               final script = scripts[index];
               final isSelected = script.id == currentId;
-              return Container(
-                padding: kTabLabelPadding,
-                margin: EdgeInsets.symmetric(vertical: 6),
-                child: CommonCard(
-                  type: CommonCardType.filled,
-                  radius: 16,
-                  child: ListItem(
-                    padding: const EdgeInsets.only(left: 12, right: 12),
-                    title: EmojiText(script.label),
-                    leading: Switch(
-                      value: isSelected,
-                      onChanged: (value) {
-                        if (value) {
-                          ref
-                              .read(scriptStateProvider.notifier)
-                              .setId(script.id);
-                        } else if (isSelected) {
-                          ref
-                              .read(scriptStateProvider.notifier)
-                              .setId(script.id);
-                        }
-                      },
-                    ),
-                    trailing: CommonPopupBox(
-                      targetBuilder: (open) {
-                        return IconButton(
-                          onPressed: () {
-                            open();
-                          },
-                          tooltip: appLocalizations.more,
-                          icon: Icon(Icons.more_vert),
-                        );
-                      },
-                      popup: CommonPopupMenu(
-                        items: [
-                          PopupMenuItemData(
-                            icon: Icons.edit,
-                            label: appLocalizations.edit,
+              return Consumer(
+                key: ValueKey('script-row-${script.id}'),
+                builder: (_, rowRef, _) => Container(
+                  padding: kTabLabelPadding,
+                  margin: EdgeInsets.symmetric(vertical: 6),
+                  child: CommonCard(
+                    type: CommonCardType.filled,
+                    radius: 16,
+                    child: ListItem(
+                      padding: const EdgeInsets.only(left: 12, right: 12),
+                      title: EmojiText(script.label),
+                      leading: Switch(
+                        value: isSelected,
+                        onChanged: (value) async {
+                          if (value || isSelected) {
+                            await globalState.appController.safeRun(
+                              () => ref
+                                  .read(scriptStateProvider.notifier)
+                                  .setId(script.id),
+                            );
+                          }
+                        },
+                      ),
+                      trailing: CommonPopupBox(
+                        targetBuilder: (open) {
+                          return IconButton(
                             onPressed: () {
-                              _handleToEditor(script: script);
+                              open();
                             },
-                          ),
-                          if (script.isCompatibleWithFluxora)
+                            tooltip: appLocalizations.more,
+                            icon: Icon(Icons.more_vert),
+                          );
+                        },
+                        popup: CommonPopupMenu(
+                          items: [
                             PopupMenuItemData(
-                              icon: Icons.tune,
-                              label: appLocalizations.custom,
+                              icon: Icons.edit,
+                              label: appLocalizations.edit,
                               onPressed: () {
-                                _handleCustomOptions(script);
+                                _handleToEditor(script: script);
                               },
                             ),
-                          if (script.url != null && script.url!.isNotEmpty)
+                            if (_hasCustomOptions(rowRef, script))
+                              PopupMenuItemData(
+                                icon: Icons.tune,
+                                label: appLocalizations.custom,
+                                onPressed: () {
+                                  _handleCustomOptions(script);
+                                },
+                              ),
+                            if (script.url != null && script.url!.isNotEmpty)
+                              PopupMenuItemData(
+                                icon: Icons.sync,
+                                label: appLocalizations.sync,
+                                onPressed: () {
+                                  _handleSyncScript(script.id);
+                                },
+                              ),
                             PopupMenuItemData(
-                              icon: Icons.sync,
-                              label: appLocalizations.sync,
+                              icon: Icons.file_copy_outlined,
+                              label: appLocalizations.exportFile,
                               onPressed: () {
-                                _handleSyncScript(script.id);
+                                _handleExportFile(script);
                               },
                             ),
-                          PopupMenuItemData(
-                            icon: Icons.file_copy_outlined,
-                            label: appLocalizations.exportFile,
-                            onPressed: () {
-                              _handleExportFile(script);
-                            },
-                          ),
-                          PopupMenuItemData(
-                            icon: Icons.delete_outline,
-                            label: appLocalizations.delete,
-                            onPressed: () {
-                              _handleDelScript(script.label);
-                            },
-                          ),
-                        ],
+                            PopupMenuItemData(
+                              icon: Icons.delete_outline,
+                              label: appLocalizations.delete,
+                              onPressed: () {
+                                _handleDelScript(script.label);
+                              },
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -345,10 +357,6 @@ class _ScriptsViewState extends ConsumerState<ScriptsView> {
     Script? script,
     String? url,
   }) async {
-    final oldContent = script == null ? null : await script.readContent();
-    if (oldContent != null && oldContent != content) {
-      JavaScriptRuntimeManager.invalidateCachedOptions(oldContent);
-    }
     var finalLabel = title.trim();
     if (finalLabel.isEmpty) {
       finalLabel = ref
@@ -374,10 +382,11 @@ class _ScriptsViewState extends ConsumerState<ScriptsView> {
     }
     final newScript = await globalState.appController.safeRun(
       silence: false,
-      () => draft.writeContent(content),
+      () => ref
+          .read(scriptStateProvider.notifier)
+          .saveEdited(draft, content, create: script == null),
     );
     if (newScript == null || !mounted) return;
-    ref.read(scriptStateProvider.notifier).setScript(newScript);
     Navigator.of(context).pop();
   }
 
@@ -497,25 +506,27 @@ class _ScriptsViewState extends ConsumerState<ScriptsView> {
       return;
     }
 
-    try {
-      final res = await request.getTextResponseForUrl(url);
-      if (!JavaScriptRuntimeManager.looksLikeScript(res.data)) {
-        // 直接进编辑器再存下来，只会在启用脚本时报一句看不懂的语法错误。
-        globalState.showMessage(
-          message: TextSpan(text: appLocalizations.scriptUrlNotAScript),
-          cancelable: false,
-        );
-        return;
-      }
-      if (mounted) {
-        _handleToEditor(initialContent: res.data, url: url);
-      }
-    } catch (e) {
+    final result = await globalState.showCommonDialog<_ScriptImportResult>(
+      child: _ScriptImportProgressDialog(url: url),
+    );
+    if (!mounted || result == null) return;
+    if (result.error != null) {
       globalState.showMessage(
-        message: TextSpan(text: '${appLocalizations.importFailed}: $e'),
+        message: TextSpan(
+          text: '${appLocalizations.importFailed}: ${result.error}',
+        ),
         cancelable: false,
       );
+      return;
     }
+    if (!JavaScriptRuntimeManager.looksLikeScript(result.content)) {
+      globalState.showMessage(
+        message: TextSpan(text: appLocalizations.scriptUrlNotAScript),
+        cancelable: false,
+      );
+      return;
+    }
+    _handleToEditor(initialContent: result.content, url: url);
   }
 
   Future<void> _handleFileImport() async {
@@ -535,22 +546,122 @@ class _ScriptsViewState extends ConsumerState<ScriptsView> {
 
   @override
   Widget build(BuildContext context) {
+    final currentScript = ref.watch(
+      scriptStateProvider.select((state) => state.currentScript),
+    );
     return CommonScaffold(
+      actionsInCapsule: true,
       floatingActionButton: FloatingActionButton(
         onPressed: () {
           _handleImport();
         },
-        child: Icon(Icons.add),
+        child: const Icon(Icons.add_rounded),
       ),
       actions: [
+        if (currentScript != null && _hasCustomOptions(ref, currentScript))
+          IconButton(
+            onPressed: () => _handleCustomOptions(currentScript),
+            tooltip: context.l10n.customScriptOptions,
+            icon: const Icon(Icons.tune),
+          ),
         IconButton(
           onPressed: _handleShowScriptSettings,
-          tooltip: appLocalizations.settings,
+          tooltip: context.l10n.settings,
           icon: Icon(Icons.settings),
         ),
       ],
       body: _buildContent(),
-      title: appLocalizations.script,
+      title: context.l10n.script,
+    );
+  }
+}
+
+class _ScriptImportResult {
+  const _ScriptImportResult({this.content = '', this.error});
+  final String content;
+  final Object? error;
+}
+
+class _ScriptImportProgressDialog extends StatefulWidget {
+  const _ScriptImportProgressDialog({required this.url});
+  final String url;
+
+  @override
+  State<_ScriptImportProgressDialog> createState() =>
+      _ScriptImportProgressDialogState();
+}
+
+class _ScriptImportProgressDialogState
+    extends State<_ScriptImportProgressDialog> {
+  final _cancelToken = CancelToken();
+  int? _received;
+  int? _total;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _download());
+  }
+
+  Future<void> _download() async {
+    try {
+      final response = await request.getTextResponseForUrl(
+        widget.url,
+        cancelToken: _cancelToken,
+        onProgress: (received, total) {
+          if (mounted) {
+            setState(() {
+              _received = received;
+              _total = total;
+            });
+          }
+        },
+      );
+      if (mounted) {
+        Navigator.of(
+          context,
+        ).pop(_ScriptImportResult(content: response.data as String));
+      }
+    } catch (error) {
+      if (mounted && !_cancelToken.isCancelled) {
+        Navigator.of(context).pop(_ScriptImportResult(error: error));
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _cancelToken.cancel('Script import cancelled');
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final total = _total;
+    final received = _received;
+    final progress = total == null || total <= 0 || received == null
+        ? null
+        : (received / total).clamp(0.0, 1.0);
+    return CommonDialog(
+      title: context.l10n.importUrl,
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text(context.l10n.cancel),
+        ),
+      ],
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        child: Row(
+          children: [
+            Expanded(child: LinearProgressIndicator(value: progress)),
+            if (progress != null) ...[
+              const SizedBox(width: 12),
+              Text('${(progress * 100).round()}%'),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }
@@ -567,7 +678,7 @@ class _ScriptSettingsSheet extends ConsumerWidget {
     return AdaptiveSheetScaffold(
       type: type,
       body: profiles.isEmpty
-          ? FluxoraEmptyState(title: appLocalizations.nullProfileDesc)
+          ? FluxoraEmptyState(title: context.l10n.nullProfileDesc)
           : ListView.builder(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
               itemCount: profiles.length,
@@ -593,6 +704,7 @@ class _ScriptSettingsSheet extends ConsumerWidget {
                                 profile.id,
                                 (p) => p.copyWith(useScriptOverride: value),
                               );
+                          await globalState.appController.savePreferences();
                           if (isCurrentProfile) {
                             await globalState.appController.applyProfile(
                               silence: true,
@@ -605,7 +717,7 @@ class _ScriptSettingsSheet extends ConsumerWidget {
                 );
               },
             ),
-      title: appLocalizations.useGlobalScriptOverride,
+      title: context.l10n.useGlobalScriptOverride,
     );
   }
 }
@@ -616,7 +728,7 @@ class _ScriptImportOptionsDialog extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return CommonDialog(
-      title: appLocalizations.import,
+      title: context.l10n.import,
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 16),
       child: Wrap(
         children: [
@@ -624,22 +736,22 @@ class _ScriptImportOptionsDialog extends StatelessWidget {
             onTap: () {
               Navigator.of(context).pop(ImportOption.code);
             },
-            leading: const Icon(Icons.code),
-            title: Text(appLocalizations.importFromCode),
+            leading: const SectionIcon(Icons.code_rounded),
+            title: Text(context.l10n.importFromCode),
           ),
           ListItem(
             onTap: () {
               Navigator.of(context).pop(ImportOption.url);
             },
-            leading: const Icon(Icons.link),
-            title: Text(appLocalizations.importUrl),
+            leading: const SectionIcon(Icons.add_link_rounded),
+            title: Text(context.l10n.importUrl),
           ),
           ListItem(
             onTap: () {
               Navigator.of(context).pop(ImportOption.file);
             },
-            leading: const Icon(Icons.file_open),
-            title: Text(appLocalizations.importFile),
+            leading: const SectionIcon(Icons.file_open_rounded),
+            title: Text(context.l10n.importFile),
           ),
         ],
       ),
@@ -647,17 +759,39 @@ class _ScriptImportOptionsDialog extends StatelessWidget {
   }
 }
 
+class _RuleOptionIcon extends StatelessWidget {
+  const _RuleOptionIcon();
+
+  @override
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: BoxDecoration(
+      color: context.colorScheme.secondaryContainer,
+      borderRadius: BorderRadius.circular(8),
+    ),
+    child: Padding(
+      padding: const EdgeInsets.all(5),
+      child: Icon(
+        Icons.rule_rounded,
+        size: 18,
+        color: context.colorScheme.onSecondaryContainer,
+      ),
+    ),
+  );
+}
+
 class _ScriptCustomOptionsSheet extends ConsumerStatefulWidget {
   final SheetType type;
   final Script script;
   final Map<String, bool> initialOptions;
   final Map<String, String> icons;
+  final Set<String> policyGroups;
 
   const _ScriptCustomOptionsSheet({
     required this.type,
     required this.script,
     required this.initialOptions,
     required this.icons,
+    required this.policyGroups,
   });
 
   @override
@@ -693,18 +827,22 @@ class __ScriptCustomOptionsSheetState
       customOptions: Map<String, bool>.from(_options),
     );
     ref.read(scriptStateProvider.notifier).setScript(updatedScript);
-    _dirty = false;
     if (mounted) setState(() => _isSaving = true);
     try {
+      await globalState.appController.savePreferences();
+      if (!mounted) return;
       final applyFuture =
           ref.read(scriptStateProvider).currentId == widget.script.id
           ? globalState.appController.applyProfile(silence: true)
           : Future.value();
       await Future.wait([applyFuture]);
+      _dirty = false;
+      if (mounted) Navigator.of(context).pop();
+    } catch (error) {
+      globalState.showNotifier(error.formatError);
     } finally {
       if (mounted) {
         setState(() => _isSaving = false);
-        Navigator.of(context).pop();
       }
     }
   }
@@ -749,21 +887,48 @@ class __ScriptCustomOptionsSheetState
         lower.startsWith('data:image/');
   }
 
+  Widget _optionTile(String key) {
+    final icon = widget.icons[key];
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: CommonCard(
+        type: CommonCardType.filled,
+        child: ListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+          leading: _isValidIconUrl(icon)
+              ? CommonTargetIcon(src: icon!, size: 24)
+              : const _RuleOptionIcon(),
+          title: Text(key),
+          trailing: Switch(
+            value: _options[key] ?? true,
+            onChanged: (value) => _onOptionChanged(key, value),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final keys = _options.keys.toList();
+    final groups = keys.where(widget.policyGroups.contains).toList();
+    final others = keys
+        .where((key) => !widget.policyGroups.contains(key))
+        .toList();
+    final split = groups.isNotEmpty && others.isNotEmpty;
+    final visibleKeys = split ? groups : keys;
     return CommonPopScope(
       onPop: _confirmDiscard,
       child: AbsorbPointer(
         absorbing: _isSaving,
         child: AdaptiveSheetScaffold(
           type: widget.type,
-          title: appLocalizations.customScriptOptions,
+          title: context.l10n.customScriptOptions,
           actions: [
             IconButton(
               onPressed: (_dirty && !_isSaving) ? _handleSave : null,
               icon: const Icon(Icons.save),
-              tooltip: appLocalizations.save,
+              tooltip: context.l10n.save,
             ),
           ],
           body: Column(
@@ -776,7 +941,7 @@ class __ScriptCustomOptionsSheetState
               Expanded(
                 child: keys.isEmpty
                     ? FluxoraEmptyState(
-                        title: appLocalizations.noStatusAvailable,
+                        title: context.l10n.noStatusAvailable,
                         compact: true,
                       )
                     : RepaintBoundary(
@@ -785,37 +950,26 @@ class __ScriptCustomOptionsSheetState
                             horizontal: 12,
                             vertical: 16,
                           ),
-                          itemCount: keys.length,
+                          itemCount: visibleKeys.length + (split ? 1 : 0),
                           itemBuilder: (_, index) {
-                            final key = keys[index];
-                            final val = _options[key] ?? true;
-                            final iconUrl = widget.icons[key];
-                            return RepaintBoundary(
-                              child: Container(
-                                margin: const EdgeInsets.symmetric(vertical: 4),
-                                child: CommonCard(
-                                  type: CommonCardType.filled,
-                                  child: ListTile(
-                                    contentPadding: const EdgeInsets.only(
-                                      left: 16,
-                                      right: 16,
-                                    ),
-                                    leading: _isValidIconUrl(iconUrl)
-                                        ? CommonTargetIcon(
-                                            src: iconUrl!,
-                                            size: 24,
-                                          )
-                                        : const Icon(Icons.alt_route),
-                                    title: Text(key),
-                                    trailing: Switch(
-                                      value: val,
-                                      onChanged: (v) {
-                                        _onOptionChanged(key, v);
-                                      },
-                                    ),
-                                  ),
-                                ),
+                            if (index < visibleKeys.length) {
+                              return _optionTile(visibleKeys[index]);
+                            }
+                            return ExpansionTile(
+                              key: const ValueKey('script-other-rules'),
+                              tilePadding: const EdgeInsets.symmetric(
+                                horizontal: 16,
                               ),
+                              leading: Icon(
+                                Icons.tune_rounded,
+                                color: context.colorScheme.onSurfaceVariant,
+                              ),
+                              title: Text(context.l10n.uiOtherRules),
+                              shape: const Border(),
+                              collapsedShape: const Border(),
+                              children: [
+                                for (final key in others) _optionTile(key),
+                              ],
                             );
                           },
                         ),
@@ -844,6 +998,7 @@ Future<void> showGroupSwitchOptions(
         final evaluated = await globalState.handleEvaluate(
           rawConfig,
           profile: globalState.config.profiles.getProfile(profileId),
+          preferCachedProviderNodes: true,
         );
         final rules = evaluated['rules'] as List? ?? [];
         final proxyGroups = evaluated['proxy-groups'] as List? ?? [];
@@ -862,11 +1017,11 @@ Future<void> showGroupSwitchOptions(
           profileId: profileId,
           matchTarget: matchTarget,
           mode: mode,
-          groupNames: [
+          groupIcons: {
             for (final group in proxyGroups)
               if (group is Map && group['name'] is String)
-                group['name'] as String,
-          ],
+                group['name'] as String: group['icon']?.toString() ?? '',
+          },
         );
       },
     ),
@@ -878,14 +1033,14 @@ class _GroupSwitchOptionsSheet extends ConsumerStatefulWidget {
   final String profileId;
   final String? matchTarget;
   final Mode mode;
-  final List<String> groupNames;
+  final Map<String, String> groupIcons;
 
   const _GroupSwitchOptionsSheet({
     required this.type,
     required this.profileId,
     required this.matchTarget,
     required this.mode,
-    required this.groupNames,
+    required this.groupIcons,
   });
 
   @override
@@ -909,7 +1064,7 @@ class _GroupSwitchOptionsSheetState
     final isGlobalMode = widget.mode == Mode.global;
 
     _options = {
-      for (final name in widget.groupNames)
+      for (final name in widget.groupIcons.keys)
         if (isGlobalMode || name != 'GLOBAL') name: groupSwitches[name] ?? true,
     };
     _originalOptions = Map<String, bool>.from(_options);
@@ -981,7 +1136,7 @@ class _GroupSwitchOptionsSheetState
 
     try {
       final validOptions = {
-        for (final name in widget.groupNames) name: _options[name] ?? true,
+        for (final name in widget.groupIcons.keys) name: _options[name] ?? true,
       };
 
       ref
@@ -994,6 +1149,7 @@ class _GroupSwitchOptionsSheetState
       final patchConfig = ref.read(patchClashConfigProvider);
       final rawConfig = await globalState.patchRawConfig(
         patchConfig: patchConfig,
+        preferCachedProviderNodes: true,
       );
 
       final configForValidation = Map<String, dynamic>.from(rawConfig);
@@ -1045,12 +1201,12 @@ class _GroupSwitchOptionsSheetState
         absorbing: _isSaving,
         child: AdaptiveSheetScaffold(
           type: widget.type,
-          title: appLocalizations.customScriptOptions,
+          title: context.l10n.customScriptOptions,
           actions: [
             IconButton(
               onPressed: (_dirty && !_isSaving) ? _handleSave : null,
               icon: const Icon(Icons.save),
-              tooltip: appLocalizations.save,
+              tooltip: context.l10n.save,
             ),
           ],
           body: Column(
@@ -1063,7 +1219,7 @@ class _GroupSwitchOptionsSheetState
               Expanded(
                 child: keys.isEmpty
                     ? FluxoraEmptyState(
-                        title: appLocalizations.noStatusAvailable,
+                        title: context.l10n.noStatusAvailable,
                         compact: true,
                       )
                     : RepaintBoundary(
@@ -1087,7 +1243,14 @@ class _GroupSwitchOptionsSheetState
                                       left: 16,
                                       right: 16,
                                     ),
-                                    leading: const Icon(Icons.alt_route),
+                                    leading:
+                                        widget.groupIcons[key]?.isNotEmpty ==
+                                            true
+                                        ? CommonTargetIcon(
+                                            src: widget.groupIcons[key]!,
+                                            size: 24,
+                                          )
+                                        : const _RuleOptionIcon(),
                                     title: Text(key),
                                     trailing: Switch(
                                       value: val,

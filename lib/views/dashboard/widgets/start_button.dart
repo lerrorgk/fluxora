@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:fluxora/common/common.dart';
+import 'package:fluxora/common/connection_timezone.dart';
+import 'package:fluxora/common/diagnostic_redaction.dart';
 import 'package:fluxora/enum/enum.dart';
-import 'package:fluxora/models/models.dart';
 import 'package:fluxora/providers/providers.dart';
 import 'package:fluxora/state.dart';
 import 'package:fluxora/widgets/widgets.dart';
@@ -8,17 +11,11 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:fluxora/views/profiles/add_profile.dart';
+import 'package:fluxora/views/proxies/common.dart' show isDelayTestableProxy;
 import 'package:fluxora/views/proxies/notification_switch_card.dart';
-
-/// How the connection Hero should be presented for the current core state.
-///
-/// Pure presentation data — derived from the same providers the previous
-/// implementation read, with no new data source and no new logic.
-typedef _HeroPresentation = ({
-  FluxoraStatusKind kind,
-  String label,
-  String value,
-});
+import 'connection_details.dart';
+import 'connection_presentation.dart';
+import 'network_detection.dart';
 
 /// A single token-driven entrance; reduced motion renders the final state.
 class _HeroEntrance extends StatefulWidget {
@@ -90,11 +87,43 @@ class StartButton extends ConsumerStatefulWidget {
 }
 
 class _StartButtonState extends ConsumerState<StartButton> {
+  final _actionUpdates = ValueNotifier<int>(0);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final tick = dashboardRefreshManager.tick1s;
+    tick.removeListener(_refreshLatency);
+    if (TickerMode.valuesOf(context).enabled) tick.addListener(_refreshLatency);
+  }
+
+  void _refreshLatency() {
+    if (!mounted || _testingLatency || ref.read(runTimeProvider) == null) {
+      return;
+    }
+    unawaited(globalState.appController.refreshDashboardDelay());
+  }
+
+  void _updateAction(VoidCallback update) {
+    if (!mounted) return;
+    setState(update);
+    _actionUpdates.value++;
+  }
+
+  @override
+  void dispose() {
+    dashboardRefreshManager.tick1s.removeListener(_refreshLatency);
+    _actionUpdates.dispose();
+    super.dispose();
+  }
+
   /// Restarts the core without touching the profile or the selected node.
-  ///
-  /// The service stays up throughout, which is why the notification does not
-  /// flicker: only the core behind it is replaced.
+  /// The shared controller preserves the session state and user's restart mode.
   Future<void> _handleRestartCore() async {
+    if (ref.read(connectionTargetProvider) != null ||
+        ref.read(isRestartingCoreProvider)) {
+      return;
+    }
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => GlassAlertDialog(
@@ -112,43 +141,83 @@ class _StartButtonState extends ConsumerState<StartButton> {
         ],
       ),
     );
-    if (confirmed != true) return;
+    // A notification or tray action may have started a transition while the
+    // confirmation was open; do not queue another restart behind that intent.
+    if (!mounted ||
+        confirmed != true ||
+        ref.read(connectionTargetProvider) != null ||
+        ref.read(isRestartingCoreProvider)) {
+      return;
+    }
     try {
       await globalState.appController.restartCore();
     } catch (e) {
       if (!mounted) return;
       // Success is already visible in the status row.
-      context.showSnackBar('$e');
+      context.showSnackBar(redactDiagnosticText(e.formatError));
     }
   }
 
   bool _isDisabled = false;
   bool? _requestedStart;
+  bool _testingLatency = false;
+
+  Future<void> _retryInitialization() async {
+    if (_isDisabled) return;
+    _updateAction(() {
+      _isDisabled = true;
+      _operationError = null;
+    });
+    try {
+      await globalState.appController.init(retry: true);
+    } catch (error) {
+      if (mounted) {
+        context.showSnackBar(redactDiagnosticText(error.formatError));
+      }
+    } finally {
+      if (mounted) _updateAction(() => _isDisabled = false);
+    }
+  }
+
+  Future<void> _testLatency() async {
+    if (_testingLatency) return;
+    setState(() => _testingLatency = true);
+    try {
+      await globalState.appController.refreshDashboardDelay(manual: true);
+    } finally {
+      if (mounted) setState(() => _testingLatency = false);
+    }
+  }
 
   void _handleStart({bool forceStart = false}) async {
     if (_isDisabled) return;
     final isStart = ref.read(runTimeProvider) != null;
     if (forceStart && isStart) return;
     final newState = !isStart;
-    setState(() {
+    _updateAction(() {
       _isDisabled = true;
       _requestedStart = newState;
+      _operationError = null;
     });
 
     try {
       await globalState.appController.updateStatus(newState);
     } catch (e) {
-      commonPrint.log('updateStatus failed: $e');
+      final message = redactDiagnosticText(e.formatError);
+      commonPrint.log('updateStatus failed: $message');
       // The primary action used to fail silently: the optimistic toggle was
       // rolled back in `finally`, so the card simply snapped back with no
       // explanation. The sibling restart path already reports failures through
       // a snackbar, and this is the more important of the two — a user who
       // taps "connect" and sees nothing happen has no way to tell a failure
       // from a missed tap.
-      if (mounted) context.showSnackBar(e.formatError);
+      if (mounted) {
+        _updateAction(() => _operationError = message);
+        context.showSnackBar(message);
+      }
     } finally {
       if (mounted) {
-        setState(() {
+        _updateAction(() {
           _isDisabled = false;
           _requestedStart = null;
         });
@@ -188,9 +257,11 @@ class _StartButtonState extends ConsumerState<StartButton> {
         await globalState.appController.restartCore();
         globalState.showNotifier(appLocalizations.success);
       } catch (e) {
-        commonPrint.log('restartCore failed: $e');
+        commonPrint.log(
+          'restartCore failed: ${redactDiagnosticText(e.formatError)}',
+        );
         if (!mounted) return;
-        context.showSnackBar('$e');
+        context.showSnackBar(redactDiagnosticText(e.formatError));
       }
     }
   }
@@ -208,417 +279,394 @@ class _StartButtonState extends ConsumerState<StartButton> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final state = ref.watch(startButtonSelectorStateProvider);
-    final target = ref.watch(connectionTargetProvider);
-    final connectionCheck = ref.watch(connectionCheckProvider);
-    final systemProxyApplied = ref.watch(systemProxyAppliedProvider);
-    final wantsSystemProxy = ref.watch(
-      networkSettingProvider.select((state) => state.systemProxy),
-    );
-    final systemProxyFailed = systemProxyApplied == false && wantsSystemProxy;
-    final systemProxyPending =
-        system.isWindows && wantsSystemProxy && systemProxyApplied == null;
-    final isSmartStopped = ref.watch(isSmartStoppedProvider);
-    final isRestarting = ref.watch(isRestartingCoreProvider);
-    final isApplying = ref.watch(isApplyingProfileProvider);
-    final canPress =
-        state.isInit &&
-        state.hasProfile &&
-        target == null &&
-        !_isDisabled &&
-        !isRestarting && !isApplying &&
-        !isSmartStopped;
-    final hasNoProfile =
-        state.isInit &&
-        !state.hasProfile &&
-        target == null &&
-        !_isDisabled &&
-        !isRestarting && !isApplying &&
-        !isSmartStopped;
-    final runTime = ref.watch(runTimeProvider);
-    final profile = ref.watch(currentProfileProvider);
-    final selectedMap = ref.watch(selectedMapProvider);
-    final mode = ref.watch(patchClashConfigProvider.select((s) => s.mode));
-    final groupName = mode == Mode.global
-        ? GroupName.GLOBAL.name
-        : profile?.currentGroupName;
-    final group = ref.watch(
-      groupsProvider.select(
-        (groups) => groupName == null ? null : groups.getGroup(groupName),
+  String? _operationError;
+
+  void _showDetails() {
+    // A probe normally prewarms this database. Only use the synchronous
+    // fallback when the current result actually carries an IANA zone.
+    final timezone = detectionState.state.value.ipInfo?.timezone;
+    if (timezone?.contains('/') == true ||
+        timezone == 'UTC' ||
+        timezone == 'Etc/UTC') {
+      ensureConnectionTimeZones();
+    }
+    showExtend(
+      context,
+      props: ConnectionDetails.sheetProps,
+      builder: (_, type) => ConnectionDetails(
+        type: type,
+        actionUpdates: _actionUpdates,
+        presentation: (ref) => connectionPresentation(
+          ref,
+          busy: _isDisabled,
+          requestedStart: _requestedStart,
+          error: _operationError,
+        ),
+        operationError: () => _operationError,
+        onRestart: _handleRestartCore,
       ),
     );
-    final savedNode = selectedMap[groupName] ?? '';
-    final activeNode = group?.realNow ?? '';
-    final displayNode = runTime != null
-        ? activeNode.getSafeValue(savedNode)
-        : savedNode.getSafeValue(activeNode);
-    final selectedName =
-        (mode == Mode.direct ? Intl.message(mode.name) : null) ??
-        displayNode.getSafeValue(profile?.label ?? appLocalizations.profiles);
+  }
 
-    // item — the Hero's one-shot entrance. Wrapping the scroll content keeps the
-    // 1 s tick listener untouched: `_HeroEntrance` passes its child through and
-    // never rebuilds it, so per-second updates cost nothing extra.
-    return _HeroEntrance(
-      child: ValueListenableBuilder<int>(
-        valueListenable: TickerMode.valuesOf(context).enabled
-            ? dashboardRefreshManager.tick1s
-            : dashboardRefreshManager.paused,
-        builder: (_, _, _) {
-          final isStart = runTime != null;
-          final displayStart = !isSmartStopped && isStart;
-          // Busy means initialization or a real operation still awaiting completion.
-          final busy =
-              !state.isInit || target != null || _isDisabled || isRestarting || isApplying;
+  void _refreshIp() => detectionState.manualRefresh();
 
-          final hero = _isDisabled || target != null
-              ? (
-                  kind: FluxoraStatusKind.connecting,
-                  label: (target ?? _requestedStart) == true
-                      ? appLocalizations.startVpn
-                      : appLocalizations.stopVpn,
-                  value: '',
-                )
-              : _resolveHero(
-                  isInit: state.isInit,
-                  hasProfile: state.hasProfile,
-                  isRestarting: isRestarting,
-                  isApplying: isApplying,
-                  isSmartStopped: isSmartStopped,
-                  started: displayStart,
-                  runTime: runTime,
-                  connectionCheck: systemProxyPending
-                      ? ConnectionCheck.checking
-                      : connectionCheck,
-                  systemProxyFailed: systemProxyFailed,
-                );
-
-          // The header names the *control*; `hero.label` names the *state*.
-          // `_resolveHero` reuses `powerSwitch` as its idle state label, which is
-          // the same string the header now shows — in that one case the read-out
-          // is promoted into the status slot so the card never prints it twice.
-          final isIdleState = hero.label == appLocalizations.powerSwitch;
-          final statusLabel = isIdleState ? hero.value : hero.label;
-          final readOut = isIdleState ? '' : hero.value;
-
-          final scheme = context.colorScheme;
-          final material = FluxoraMaterial.of(context);
-          final action = canPress
+  @override
+  Widget build(BuildContext context) {
+    ref.listen(connectionTargetProvider, (_, next) {
+      if (next != null && _operationError != null) {
+        _updateAction(() => _operationError = null);
+      }
+    });
+    final state = ref.watch(startButtonSelectorStateProvider);
+    final target = ref.watch(connectionTargetProvider);
+    final restarting = ref.watch(isRestartingCoreProvider);
+    final suspended = ref.watch(isSmartStoppedProvider);
+    final running = ref.watch(runTimeProvider.select((value) => value != null));
+    final initializationFailed =
+        !state.isInit && ref.watch(connectionOperationErrorProvider) != null;
+    final busy =
+        (!state.isInit && !initializationFailed) ||
+        target != null ||
+        _isDisabled ||
+        restarting;
+    final canPress = !busy && !suspended;
+    final selection = connectionSelection(ref);
+    final path = ref.watch(runtimeOutboundProvider);
+    final canTest =
+        !busy &&
+        !suspended &&
+        !_testingLatency &&
+        !ref.watch(runtimeDelayTestingProvider) &&
+        running &&
+        (path == null
+            ? selection.mode == Mode.rule &&
+                  ref.watch(connectionCheckProvider) != ConnectionCheck.checking
+            : path.canProbe && isDelayTestableProxy(path.proxy));
+    final hero = connectionPresentation(
+      ref,
+      busy: _isDisabled,
+      requestedStart: _requestedStart,
+      error: _operationError,
+    );
+    final scheme = context.colorScheme;
+    final material = FluxoraMaterial.of(context);
+    final motion = FluxoraMotion.ofContext(context);
+    final cancel =
+        target == true || (restarting && state.isInit && target != false);
+    final action = canPress
+        ? (initializationFailed
+              ? _retryInitialization
+              : state.hasProfile
               ? _handleStart
-              : hasNoProfile
-              ? _handleShowAddProfile
-              : null;
-          final largeText =
-              MediaQuery.textScalerOf(context).scale(16) > 22 &&
-              MediaQuery.sizeOf(context).width < 600;
-          final control = DecoratedBox(
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              border: Border.all(color: scheme.primary.withValues(alpha: .3)),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.all(6),
-              child: SizedBox(
-                width: 56,
-                height: 56,
-                child: AnimatedSwitcher(
-                  duration: FluxoraMotion.ofContext(context).fast,
-                  child: target == true
-                      ? IconButton.outlined(
-                          key: const ValueKey('cancel-connection'),
-                          tooltip: appLocalizations.cancel,
-                          onPressed: globalState.appController.updateStart,
-                          icon: const Icon(Icons.close),
-                        )
-                      : busy
-                      ? Padding(
-                          key: const ValueKey('connection-pending'),
-                          padding: EdgeInsets.all(16),
-                          child: FluxoraMotion.ofContext(context).reduceMotion
-                              ? const Icon(
-                                  Icons.hourglass_top_rounded,
-                                  size: 24,
-                                )
-                              : const CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : IconButton.filled(
-                          key: ValueKey(displayStart),
-                          onPressed: action,
-                          tooltip: hasNoProfile
-                              ? appLocalizations.checkOrAddProfile
-                              : appLocalizations.powerSwitch,
-                          style: IconButton.styleFrom(
-                            fixedSize: const Size(56, 56),
-                            backgroundColor: scheme.primary,
-                            foregroundColor: scheme.onPrimary,
-                          ),
-                          icon: Icon(
-                            hasNoProfile
-                                ? Icons.add_rounded
-                                : displayStart
-                                ? Icons.pause_rounded
-                                : Icons.power_settings_new_rounded,
-                            size: 28,
-                          ),
-                        ),
-                ),
-              ),
-            ),
-          );
-          return SizedBox(
-            height: getWidgetHeight(largeText ? 2.4 : 2),
-            child: FluxoraCard(
-              filled: true,
-              onTap: action,
-              onLongPress: canPress ? _handleLongPress : null,
-              semanticLabel: hero.label,
-              padding: EdgeInsets.zero,
-              child: AnimatedContainer(
-                duration: FluxoraMotion.ofContext(context).base,
-                curve: FluxoraMotion.standard,
-                decoration: BoxDecoration(
-                  borderRadius: FluxoraRadius.cardAll,
-                  border: Border.all(
-                    color: displayStart
-                        ? FluxoraStatus.colorOf(
-                            context,
-                            FluxoraStatusKind.connected,
-                          ).withValues(alpha: .4)
-                        : material.isObsidian && material.blurEnabled
-                        ? material.border(scheme)
-                        : Colors.transparent,
-                  ),
-                  color: scheme.surfaceContainerHigh,
-                  gradient: material.blurEnabled
-                      ? material.isObsidian
-                            ? LinearGradient(
-                                begin: Alignment.topLeft,
-                                end: Alignment.bottomRight,
-                                colors: [
-                                  Color.alphaBlend(
-                                    const Color(0xFF6478FF).withValues(
-                                      alpha:
-                                          scheme.brightness == Brightness.dark
-                                          ? .40
-                                          : .12,
-                                    ),
-                                    scheme.surfaceContainerHigh,
-                                  ),
-                                  Color.alphaBlend(
-                                    const Color(0xFF6174D6).withValues(
-                                      alpha:
-                                          scheme.brightness == Brightness.dark
-                                          ? .26
-                                          : .04,
-                                    ),
-                                    scheme.surfaceContainer,
-                                  ),
-                                  scheme.surfaceContainer,
-                                ],
-                                stops: const [0, .48, 1],
-                              )
-                            : LinearGradient(
-                                begin: Alignment.topLeft,
-                                end: Alignment.bottomRight,
-                                colors: [
-                                  Color.alphaBlend(
-                                    FluxoraColors.flowViolet.withValues(
-                                      alpha:
-                                          scheme.brightness == Brightness.light
-                                          ? .10
-                                          : .22,
-                                    ),
-                                    scheme.surfaceContainer,
-                                  ),
-                                  Color.alphaBlend(
-                                    FluxoraColors.auroraBlue.withValues(
-                                      alpha: .06,
-                                    ),
-                                    scheme.surfaceContainer,
-                                  ),
-                                ],
-                              )
-                      : null,
-                ),
-                foregroundDecoration:
-                    material.isObsidian && material.blurEnabled
-                    ? BoxDecoration(
-                        borderRadius: FluxoraRadius.cardAll,
-                        border: Border.all(
-                          color: Colors.white.withValues(
-                            alpha: scheme.brightness == Brightness.dark
-                                ? .25
-                                : .9,
-                          ),
-                        ),
-                      )
-                    : null,
-                child: Padding(
-                  padding: const EdgeInsets.all(FluxoraSpacing.lg),
+              : _handleShowAddProfile)
+        : null;
+    return _HeroEntrance(
+      child: LayoutBuilder(
+        builder: (context, box) {
+          final textScale = MediaQuery.textScalerOf(context);
+          final largeText = textScale.scale(14) > 19;
+          final compact = box.maxWidth < 320 || largeText;
+          final padding = box.maxWidth < 320 ? 14.0 : FluxoraSpacing.lg;
+          return FluxoraCard(
+            key: const ValueKey('connection-card'),
+            filled: !material.liquid,
+            padding: EdgeInsets.zero,
+            child: CustomPaint(
+              painter: ConnectionGlass(scheme, material),
+              child: animatedSizeForMotion(
+                context,
+                Padding(
+                  padding: EdgeInsets.fromLTRB(padding, 12, padding, 4),
                   child: Column(
+                    mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Expanded(
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  context.l10n.connectionStatus,
+                                  style: context.textTheme.labelMedium
+                                      ?.copyWith(
+                                        color: scheme.onSurfaceVariant,
+                                      ),
+                                ),
+                                const SizedBox(height: 6),
+                                Semantics(
+                                  liveRegion: true,
+                                  child: Row(
                                     children: [
                                       ExcludeSemantics(
-                                        child: FluxoraStatus(
-                                          status: hero.kind,
-                                          showLabel: false,
-                                        ),
+                                        child:
+                                            hero.kind ==
+                                                FluxoraStatusKind.disconnected
+                                            ? Container(
+                                                width: 16,
+                                                height: 16,
+                                                decoration: BoxDecoration(
+                                                  shape: BoxShape.circle,
+                                                  border: Border.all(
+                                                    color: scheme.primary
+                                                        .withValues(alpha: .72),
+                                                    width: 2.5,
+                                                  ),
+                                                ),
+                                              )
+                                            : FluxoraStatus(
+                                                status: hero.kind,
+                                                showLabel: false,
+                                                dotSize: 8,
+                                              ),
                                       ),
                                       const SizedBox(width: FluxoraSpacing.sm),
-                                      Flexible(
-                                        child: Text(
-                                          displayStart
-                                              ? appLocalizations
-                                                    .networkDetection
-                                              : appLocalizations.connections,
-                                          style: context.textTheme.labelMedium
+                                      Expanded(
+                                        child: AnimatedDefaultTextStyle(
+                                          duration: motion.fast,
+                                          style: context.textTheme.titleLarge!
+                                              .copyWith(
+                                                fontSize: 21,
+                                                fontWeight: FontWeight.w700,
+                                                color: scheme.onSurface,
+                                              ),
+                                          child: Text(
+                                            hero.label,
+                                            key: const ValueKey(
+                                              'connection-status',
+                                            ),
+                                            maxLines: largeText ? null : 2,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: FluxoraSpacing.md),
+                          RepaintBoundary(
+                            child: _ConnectionPower(
+                              busy: busy,
+                              status: hero.kind,
+                              tooltip: cancel
+                                  ? context.l10n.cancel
+                                  : initializationFailed
+                                  ? context.l10n.retry
+                                  : !state.hasProfile && state.isInit
+                                  ? context.l10n.checkOrAddProfile
+                                  : running
+                                  ? context.l10n.stop
+                                  : context.l10n.start,
+                              icon: cancel
+                                  ? Icons.close_rounded
+                                  : initializationFailed
+                                  ? Icons.refresh_rounded
+                                  : !state.hasProfile && state.isInit
+                                  ? Icons.add_rounded
+                                  : Icons.power_settings_new_rounded,
+                              onPressed: cancel
+                                  ? () => globalState.appController
+                                        .updateStatus(false)
+                                        .catchError(
+                                          (Object error) => globalState
+                                              .showNotifier(error.formatError),
+                                        )
+                                  : action,
+                              onLongPress: canPress && running
+                                  ? _handleLongPress
+                                  : null,
+                            ),
+                          ),
+                        ],
+                      ),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Tooltip(
+                              message: selection.name,
+                              child: InkWell(
+                                key: const ValueKey('connection-node-picker'),
+                                borderRadius: FluxoraRadius.smAll,
+                                onTap: busy || !state.isInit
+                                    ? null
+                                    : !state.hasProfile
+                                    ? _handleShowAddProfile
+                                    : () => showNotificationSwitchCard(
+                                        context,
+                                        initialGroupName: path?.group,
+                                        onStart: () =>
+                                            _handleStart(forceStart: true),
+                                      ),
+                                child: ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    minHeight: 48,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        Icons.dns_rounded,
+                                        size: 18,
+                                        color: scheme.primary,
+                                      ),
+                                      const SizedBox(width: FluxoraSpacing.sm),
+                                      Expanded(
+                                        child: EmojiText(
+                                          selection.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: context.textTheme.bodyMedium
                                               ?.copyWith(
-                                                color: scheme.onSurfaceVariant,
+                                                fontWeight: FontWeight.w600,
                                               ),
                                         ),
                                       ),
                                     ],
                                   ),
-                                  const SizedBox(height: FluxoraSpacing.sm),
-                                  Text(
-                                    statusLabel,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: context.textTheme.titleLarge
-                                        ?.copyWith(
-                                          fontWeight: FontWeight.w700,
-                                          color: scheme.onSurface,
-                                        ),
-                                  ),
-                                  if (readOut.isNotEmpty) ...[
-                                    const SizedBox(height: FluxoraSpacing.xs),
-                                    Text(
-                                      readOut,
-                                      style: FluxoraTypography.numericLabel
-                                          .copyWith(
-                                            color: scheme.onSurfaceVariant,
-                                          ),
-                                    ),
-                                  ],
-                                ],
+                                ),
                               ),
                             ),
-                            if (!largeText) ...[
-                              const SizedBox(width: FluxoraSpacing.md),
-                              control,
-                            ],
-                          ],
-                        ),
-                      ),
-                      Divider(
-                        color: scheme.onSurface.withValues(alpha: .1),
-                        height: FluxoraSpacing.lg,
-                      ),
-                      Row(
-                        children: [
-                          ExcludeSemantics(
-                            child: Icon(
-                              Icons.route_outlined,
-                              size: 18,
-                              color: scheme.onSurfaceVariant,
-                            ),
                           ),
-                          const SizedBox(width: FluxoraSpacing.sm),
-                          Expanded(
-                            child: InkWell(
-                              key: const ValueKey('connection-node-picker'),
-                              borderRadius: FluxoraRadius.smAll,
-                              onTap: busy
-                                  ? null
-                                  : hasNoProfile
-                                  ? _handleShowAddProfile
-                                  : () => showNotificationSwitchCard(
-                                      context,
-                                      onStart: () =>
-                                          _handleStart(forceStart: true),
-                                    ),
+                          if (!compact) ...[
+                            const SizedBox(width: FluxoraSpacing.sm),
+                            DecoratedBox(
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                  colors: [
+                                    scheme.primary.withValues(alpha: .21),
+                                    scheme.primary.withValues(alpha: .08),
+                                  ],
+                                ),
+                                border: Border.all(
+                                  color: scheme.primary.withValues(alpha: .18),
+                                ),
+                                borderRadius: BorderRadius.circular(
+                                  FluxoraRadius.full,
+                                ),
+                              ),
                               child: Padding(
                                 padding: const EdgeInsets.symmetric(
-                                  vertical: 12,
+                                  horizontal: 10,
+                                  vertical: 5,
                                 ),
                                 child: Row(
+                                  mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    Expanded(
-                                      child: EmojiText(
-                                        selectedName,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: context.textTheme.bodyMedium
-                                            ?.copyWith(color: scheme.onSurface),
-                                      ),
+                                    Icon(
+                                      Icons.layers_outlined,
+                                      size: 16,
+                                      color: scheme.primary,
                                     ),
-                                    if (!busy)
-                                      const Icon(
-                                        Icons.expand_more_rounded,
-                                        size: 18,
-                                      ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      Intl.message(selection.mode.name),
+                                      style: context.textTheme.labelMedium
+                                          ?.copyWith(color: scheme.primary),
+                                    ),
                                   ],
                                 ),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: FluxoraSpacing.sm),
-                          Text(
-                            Intl.message(mode.name),
-                            style: context.textTheme.labelMedium?.copyWith(
-                              color: scheme.onSurfaceVariant,
-                            ),
-                          ),
-                          if (largeText) ...[
-                            const SizedBox(width: FluxoraSpacing.sm),
-                            control,
                           ],
-                          if (displayStart)
-                            SizedBox(
-                              width: 48,
-                              height: 48,
-                              child:
-                                  connectionCheck == ConnectionCheck.limited &&
-                                      !systemProxyFailed &&
-                                      !systemProxyPending
-                                  ? IconButton(
-                                      key: const ValueKey('connection-retry'),
-                                      onPressed: busy
-                                          ? null
-                                          : () => globalState.appController
-                                                .refreshConnectionCheck(
-                                                  immediate: true,
-                                                ),
-                                      tooltip: appLocalizations.retest,
-                                      icon: const Icon(
-                                        Icons.refresh_rounded,
-                                        size: 22,
-                                      ),
-                                    )
-                                  : IconButton(
-                                      onPressed: busy
-                                          ? null
-                                          : _handleRestartCore,
-                                      tooltip: appLocalizations.restartCore,
-                                      icon: const Icon(
-                                        Icons.restart_alt,
-                                        size: 22,
-                                      ),
-                                    ),
+                          const SizedBox(width: 4),
+                          IconButton(
+                            tooltip: context.l10n.switchProxy,
+                            onPressed: busy
+                                ? null
+                                : !state.hasProfile
+                                ? _handleShowAddProfile
+                                : () => showNotificationSwitchCard(
+                                    context,
+                                    onStart: () =>
+                                        _handleStart(forceStart: true),
+                                  ),
+                            icon: const Icon(
+                              Icons.expand_more_rounded,
+                              size: 18,
                             ),
+                            style: IconButton.styleFrom(
+                              minimumSize: const Size(48, 48),
+                            ),
+                          ),
                         ],
+                      ),
+                      Divider(
+                        height: 1,
+                        color: scheme.outlineVariant.withValues(alpha: .45),
+                      ),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 48),
+                        child: Row(
+                          children: [
+                            ConnectionLatency(
+                              builder: (label, description, tierDelay) {
+                                final delayColor = FluxoraLatencyBadge.colorOf(
+                                  context,
+                                  FluxoraLatencyBadge.tierOf(tierDelay),
+                                );
+                                return Tooltip(
+                                  message: canTest
+                                      ? '$description · ${context.l10n.startTest}'
+                                      : description,
+                                  child: TextButton(
+                                    key: const ValueKey('connection-latency'),
+                                    onPressed: canTest ? _testLatency : null,
+                                    style: TextButton.styleFrom(
+                                      minimumSize: const Size(48, 48),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 4,
+                                      ),
+                                      foregroundColor: delayColor,
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.signal_cellular_alt_rounded,
+                                          size: 16,
+                                          color: delayColor,
+                                        ),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          label,
+                                          style: context.textTheme.labelMedium
+                                              ?.copyWith(color: delayColor),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: ConnectionIpLabel(onTap: _refreshIp),
+                            ),
+                            const SizedBox(width: 4),
+                            TextButton.icon(
+                              key: const ValueKey('connection-details'),
+                              onPressed: _showDetails,
+                              icon: const Icon(
+                                Icons.chevron_right_rounded,
+                                size: 18,
+                              ),
+                              iconAlignment: IconAlignment.end,
+                              style: TextButton.styleFrom(
+                                minimumSize: const Size(48, 48),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                ),
+                              ),
+                              label: Text(context.l10n.details),
+                            ),
+                          ],
+                        ),
                       ),
                     ],
                   ),
@@ -630,108 +678,173 @@ class _StartButtonState extends ConsumerState<StartButton> {
       ),
     );
   }
+}
 
-  /// Maps the existing core state onto Fluxora flow / status / text.
-  ///
-  /// Labels reuse existing localisation keys only — no new strings, so no
-  /// l10n regeneration was needed.
-  _HeroPresentation _resolveHero({
-    required bool isInit,
-    required bool hasProfile,
-    required bool isRestarting,
-    required bool isApplying,
-    required bool isSmartStopped,
-    required bool started,
-    required int? runTime,
-    required ConnectionCheck connectionCheck,
-    required bool systemProxyFailed,
-  }) {
-    if (!isInit) {
-      return (
-        kind: FluxoraStatusKind.connecting,
-        label: appLocalizations.init,
-        value: '',
-      );
-    }
-    if (isRestarting) {
-      return (
-        kind: FluxoraStatusKind.connecting,
-        label: appLocalizations.restartCoreTitle,
-        value: '',
-      );
-    }
-    if (isApplying) {
-      return (
-        kind: FluxoraStatusKind.connecting,
-        label: appLocalizations.applyingConfiguration,
-        value: '',
-      );
-    }
-    if (isSmartStopped) {
-      return (
-        kind: FluxoraStatusKind.disconnected,
-        label: appLocalizations.coreSuspended,
-        value: appLocalizations.serviceReady,
-      );
-    }
-    if (!hasProfile) {
-      return (
-        kind: FluxoraStatusKind.warning,
-        label: appLocalizations.checkOrAddProfile,
-        value: '',
-      );
-    }
-    if (started) {
-      if (systemProxyFailed) {
-        return (
-          kind: FluxoraStatusKind.warning,
-          label: appLocalizations.systemProxyMismatchOn,
-          value: _formatRunTime(runTime),
-        );
-      }
-      return (
-        kind: switch (connectionCheck) {
-          ConnectionCheck.untested => FluxoraStatusKind.unknown,
-          ConnectionCheck.checking => FluxoraStatusKind.connecting,
-          ConnectionCheck.reachable => FluxoraStatusKind.connected,
-          ConnectionCheck.limited => FluxoraStatusKind.warning,
-        },
-        label: switch (connectionCheck) {
-          ConnectionCheck.untested => appLocalizations.serviceRunning,
-          ConnectionCheck.checking => appLocalizations.checking,
-          ConnectionCheck.reachable => appLocalizations.healthHealthy,
-          ConnectionCheck.limited => appLocalizations.checkError,
-        },
-        value: _formatRunTime(runTime),
-      );
-    }
-    return (
-      kind: FluxoraStatusKind.disconnected,
-      label: appLocalizations.powerSwitch,
-      value: appLocalizations.serviceReady,
+class _ConnectionPower extends StatefulWidget {
+  const _ConnectionPower({
+    required this.status,
+    required this.busy,
+    required this.tooltip,
+    required this.icon,
+    this.onPressed,
+    this.onLongPress,
+  });
+  final FluxoraStatusKind status;
+  final bool busy;
+  final String tooltip;
+  final IconData icon;
+  final VoidCallback? onPressed;
+  final VoidCallback? onLongPress;
+
+  @override
+  State<_ConnectionPower> createState() => _ConnectionPowerState();
+}
+
+class _ConnectionPowerState extends State<_ConnectionPower> {
+  bool _pressed = false;
+  bool _hover = false;
+  bool _focus = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = context.colorScheme;
+    final material = FluxoraMaterial.of(context);
+    final motion = FluxoraMotion.ofContext(context);
+    final dark = scheme.brightness == Brightness.dark;
+    final accent = widget.status == FluxoraStatusKind.error
+        ? (dark ? scheme.errorContainer : scheme.error)
+        : Color.lerp(
+            FluxoraColors.brandSeed,
+            dark ? scheme.inversePrimary : scheme.primary,
+            .3,
+          )!;
+    const foreground = Colors.white;
+    return Tooltip(
+      message: widget.tooltip,
+      child: Semantics(
+        button: true,
+        enabled: widget.onPressed != null,
+        label: widget.tooltip,
+        child: AnimatedScale(
+          scale: _pressed && !motion.reduceMotion ? .96 : 1,
+          duration: motion.fast,
+          child: AnimatedContainer(
+            duration: motion.fast,
+            width: 60,
+            height: 60,
+            padding: const EdgeInsets.all(4),
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  scheme.primary.withValues(alpha: .06),
+                  scheme.primary.withValues(alpha: .25),
+                ],
+              ),
+              border: Border.all(
+                color: _focus
+                    ? scheme.onSurface
+                    : scheme.primary.withValues(alpha: _hover ? .7 : .24),
+                width: _focus ? 2 : 1,
+              ),
+              boxShadow: material.blurEnabled
+                  ? [
+                      BoxShadow(
+                        color: accent.withValues(alpha: .24),
+                        blurRadius: 16,
+                        offset: const Offset(0, 3),
+                      ),
+                    ]
+                  : null,
+            ),
+            child: Material(
+              type: MaterialType.transparency,
+              child: Ink(
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: foreground.withValues(alpha: .62),
+                    width: .8,
+                  ),
+                  gradient: RadialGradient(
+                    center: const Alignment(0, -.28),
+                    radius: .7,
+                    colors: [
+                      Color.lerp(accent, FluxoraColors.flowViolet, .25)!,
+                      accent,
+                      Color.lerp(accent, foreground, .48)!,
+                    ],
+                    stops: const [0, .58, 1],
+                  ),
+                ),
+                child: InkResponse(
+                  key: const ValueKey('connection-power'),
+                  onTap: widget.onPressed,
+                  onLongPress: widget.onLongPress,
+                  onHighlightChanged: (value) =>
+                      setState(() => _pressed = value),
+                  onHover: (value) => setState(() => _hover = value),
+                  onFocusChange: (value) => setState(() => _focus = value),
+                  customBorder: const CircleBorder(),
+                  containedInkWell: true,
+                  child: ExcludeSemantics(
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        if (material.blurEnabled)
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  gradient: RadialGradient(
+                                    center: const Alignment(-.2, -1),
+                                    radius: .9,
+                                    colors: [
+                                      foreground.withValues(alpha: .46),
+                                      Colors.transparent,
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        Icon(
+                          widget.icon,
+                          size: 28,
+                          color: foreground.withValues(
+                            alpha: widget.onPressed == null && !widget.busy
+                                ? .55
+                                : 1,
+                          ),
+                        ),
+                        if (widget.busy)
+                          Positioned.fill(
+                            child: Padding(
+                              padding: const EdgeInsets.all(2),
+                              child: CircularProgressIndicator(
+                                value:
+                                    motion.reduceMotion ||
+                                        material.style ==
+                                            FluxoraSurfaceStyle.reduced
+                                    ? .65
+                                    : null,
+                                strokeWidth: 1.5,
+                                color: foreground.withValues(alpha: .7),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
-  }
-
-  String _formatRunTime(int? timeStamp) {
-    if (timeStamp == null) return '00:00:00';
-
-    final diff = timeStamp / 1000;
-    int inHours = (diff / 3600).floor();
-    int inMinutes = (diff / 60 % 60).floor();
-    int inSeconds = (diff % 60).floor();
-
-    // Limit maximum display to 999:59:59
-    if (inHours > 999) {
-      inHours = 999;
-      inMinutes = 59;
-      inSeconds = 59;
-    }
-
-    // If less than 100 hours, show 2 digits; otherwise 3
-    final hourStr = inHours < 100
-        ? inHours.toString().padLeft(2, '0')
-        : inHours.toString().padLeft(3, '0');
-
-    return '$hourStr:${inMinutes.toString().padLeft(2, '0')}:${inSeconds.toString().padLeft(2, '0')}';
   }
 }

@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/l10n/l10n.dart';
 import 'package:fluxora/views/dashboard/widgets/speed_test_card.dart';
+import '../../support/test_localizations.dart';
 
 /// Phase 00.6-F10 — `SpeedTestCard`'s reduced-motion contract.
 ///
@@ -37,6 +38,9 @@ void main() {
     );
     await tester.pumpWidget(
       MaterialApp(
+        locale: testLocale,
+        supportedLocales: testSupportedLocales,
+        localizationsDelegates: testLocalizationsDelegates,
         themeAnimationDuration: Duration.zero,
         theme: ThemeData(
           extensions: [
@@ -118,20 +122,27 @@ void main() {
     expect(headlineTweenDuration(tester), Duration.zero);
   });
 
-  testWidgets('explicit fluid motion and off work independently of the OS', (
-    tester,
-  ) async {
-    await pumpCard(
-      tester,
-      disableAnimations: true,
-      motionStyle: FluxoraMotionStyle.fluid,
-    );
-    expect(headlineTweenDuration(tester), const Duration(milliseconds: 400));
-    await pumpCard(
-      tester,
-      disableAnimations: false,
-      motionStyle: FluxoraMotionStyle.off,
-    );
-    expect(headlineTweenDuration(tester), Duration.zero);
-  });
+  testWidgets(
+    'explicit fluid motion respects system reduction and motion off',
+    (tester) async {
+      await pumpCard(
+        tester,
+        disableAnimations: false,
+        motionStyle: FluxoraMotionStyle.fluid,
+      );
+      expect(headlineTweenDuration(tester), const Duration(milliseconds: 400));
+      await pumpCard(
+        tester,
+        disableAnimations: true,
+        motionStyle: FluxoraMotionStyle.fluid,
+      );
+      expect(headlineTweenDuration(tester), Duration.zero);
+      await pumpCard(
+        tester,
+        disableAnimations: false,
+        motionStyle: FluxoraMotionStyle.off,
+      );
+      expect(headlineTweenDuration(tester), Duration.zero);
+    },
+  );
 }

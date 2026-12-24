@@ -71,7 +71,7 @@ final class LogsProvider extends $NotifierProvider<Logs, FixedList<Log>> {
         argument: null,
         retry: null,
         name: r'logsProvider',
-        isAutoDispose: true,
+        isAutoDispose: false,
         dependencies: null,
         $allTransitiveDependencies: null,
       );
@@ -92,7 +92,7 @@ final class LogsProvider extends $NotifierProvider<Logs, FixedList<Log>> {
   }
 }
 
-String _$logsHash() => r'a5db35cd587f2ba418701630e30597f7e0b84edb';
+String _$logsHash() => r'a0a2101f613228c2a937944744db5173484d8f98';
 
 abstract class _$Logs extends $Notifier<FixedList<Log>> {
   FixedList<Log> build();
@@ -123,7 +123,7 @@ final class RequestsProvider
         argument: null,
         retry: null,
         name: r'requestsProvider',
-        isAutoDispose: true,
+        isAutoDispose: false,
         dependencies: null,
         $allTransitiveDependencies: null,
       );
@@ -144,7 +144,7 @@ final class RequestsProvider
   }
 }
 
-String _$requestsHash() => r'aa96444ea6fb8b4f6e0d87b80b410dc50d1d45e2';
+String _$requestsHash() => r'5f16cba47ab957d820218d6fbe495b6e9e9dab24';
 
 abstract class _$Requests extends $Notifier<FixedList<TrackerInfo>> {
   FixedList<TrackerInfo> build();
@@ -1216,7 +1216,7 @@ final class DelayDataSourceProvider
   }
 }
 
-String _$delayDataSourceHash() => r'2503ed66511b71ef5ea7d31fc26daa0ec0a6b5c8';
+String _$delayDataSourceHash() => r'24b350936308b25a6d67ab74cffa8e168856b709';
 
 abstract class _$DelayDataSource extends $Notifier<DelayMap> {
   DelayMap build();

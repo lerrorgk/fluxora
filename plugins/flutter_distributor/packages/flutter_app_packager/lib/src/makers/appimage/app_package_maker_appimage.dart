@@ -248,13 +248,12 @@ class AppPackageMakerAppImage extends AppPackageMaker {
       final allReferencedSharedLibs = <String>{};
       for (final so in appSOLibs) {
         final referencedSharedLibs = await _getSharedDependencies(so.path).then(
-          (d) =>
-              d.difference(libFlutterGtkDeps)
-                ..removeWhere((lib) {
-                  final libName = path.basename(lib);
-                  return libName.contains('libflutter_linux_gtk.so') ||
-                      _excludedLibraryPatterns.any((p) => p.hasMatch(libName));
-                }),
+          (d) => d.difference(libFlutterGtkDeps)
+            ..removeWhere((lib) {
+              final libName = path.basename(lib);
+              return libName.contains('libflutter_linux_gtk.so') ||
+                  _excludedLibraryPatterns.any((p) => p.hasMatch(libName));
+            }),
         );
         allReferencedSharedLibs.addAll(referencedSharedLibs);
       }
@@ -303,15 +302,37 @@ class AppPackageMakerAppImage extends AppPackageMaker {
         }),
       );
 
+      final output = File(
+        makeConfig.outputFile.path.replaceAll('.appimage', '.AppImage'),
+      );
+      final outputDirectory = output.absolute.parent;
+      final appDir = Directory(
+        path.join(
+          makeConfig.packagingDirectory.path,
+          '${makeConfig.appName}.AppDir',
+        ),
+      ).absolute.path;
+      final updateInformation =
+          Platform.environment['APPIMAGE_UPDATE_INFORMATION'];
       await $(
-        'appimagetool',
+        Platform.environment['APPIMAGETOOL'] ?? 'appimagetool',
         [
-          path.join(
-            makeConfig.packagingDirectory.path,
-            '${makeConfig.appName}.AppDir',
-          ),
-          makeConfig.outputFile.path.replaceAll('.appimage', '.AppImage'),
+          if (updateInformation != null && updateInformation.isNotEmpty) ...[
+            '--updateinformation',
+            updateInformation,
+          ],
+          if (Platform.environment['APPIMAGETOOL_RUNTIME_FILE'] != null) ...[
+            '--runtime-file',
+            Platform.environment['APPIMAGETOOL_RUNTIME_FILE']!,
+          ],
+          appDir,
+          output.absolute.path,
         ],
+        // appimagetool runs `zsyncmake -u <basename> <destination>` without -o,
+        // and zsyncmake writes `<basename>.zsync` into its working directory.
+        // Run it from the output directory so the metadata lands next to the
+        // AppImage instead of in the caller's working directory.
+        workingDirectory: outputDirectory.path,
         environment: {'ARCH': 'x86_64'},
       ).then((value) {
         if (value.exitCode != 0) {
@@ -319,8 +340,23 @@ class AppPackageMakerAppImage extends AppPackageMaker {
         }
       });
 
+      if (!output.existsSync() || output.lengthSync() == 0) {
+        throw MakeError('AppImage output is missing: ${output.path}');
+      }
+      final updateFile = File('${output.path}.zsync');
+      final hasUpdate =
+          updateInformation != null && updateInformation.isNotEmpty;
+      if (hasUpdate &&
+          (!updateFile.existsSync() || updateFile.lengthSync() == 0)) {
+        throw MakeError(
+          'AppImage update metadata is missing; install zsyncmake',
+        );
+      }
       makeConfig.packagingDirectory.deleteSync(recursive: true);
-      return MakeResult(makeConfig);
+      return MakeResult(
+        makeConfig,
+        artifacts: [output, if (hasUpdate) updateFile],
+      );
     } catch (e) {
       if (e is MakeError) rethrow;
       throw MakeError(e.toString());

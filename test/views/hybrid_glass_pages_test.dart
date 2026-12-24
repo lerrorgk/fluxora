@@ -28,6 +28,7 @@ import 'package:fluxora/views/logs.dart';
 import 'package:fluxora/views/connection/requests.dart';
 import 'package:fluxora/views/proxies/notification_switch_card.dart';
 import 'package:fluxora/widgets/widgets.dart';
+import 'package:fluxora/widgets/liquid_backdrop.dart';
 
 import '../support/recording_app_controller.dart';
 import '../theme/hybrid_glass_test.dart' show glassTestTheme;
@@ -141,49 +142,158 @@ void main() {
           children: [
             const StartButton(),
             const SizedBox(height: 16),
-            const NetworkDetection(),
+            const ConnectionIpLabel(),
           ],
         ),
       ),
     ),
   };
 
-  void expectOnlyPreviewBlur() {
-    final previewFilters = find
-        .descendant(
-          of: find.byKey(const ValueKey('glass-preview')),
-          matching: find.byType(BackdropFilter),
-        )
-        .evaluate()
-        .toSet();
-    expect(previewFilters.length, lessThanOrEqualTo(1));
+  testWidgets('IP information fields update immediately and can be restored', (
+    tester,
+  ) async {
+    final container = await pump(
+      tester,
+      const NetworkIpInfoDialog(
+        info: IpInfo(
+          ip: '192.0.2.1',
+          countryCode: 'JP',
+          country: 'Japan',
+          city: 'Tokyo',
+          isp: 'Example ISP',
+          asn: 'AS64500',
+        ),
+      ),
+      size: const Size(360, 780),
+    );
+    expect(find.text('Example ISP'), findsOneWidget);
+    await tester.tap(find.text(appLocalizations.ipInfoFieldsTitle));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('ip-info-field-isp')));
+    await tester.pump();
+    expect(
+      container.read(appSettingProvider).networkInfoFields,
+      isNot(contains('isp')),
+    );
+    await tester.tap(find.text(appLocalizations.confirm).last);
+    await tester.pumpAndSettle();
+    expect(find.text('Example ISP'), findsNothing);
+    expect(find.text('192.0.2.1'), findsOneWidget);
+    await tester.tap(find.text(appLocalizations.ipInfoFieldsTitle));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(appLocalizations.reset));
+    await tester.pump();
+    expect(
+      container.read(appSettingProvider).networkInfoFields,
+      defaultAppSettingProps.networkInfoFields,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  void expectOnlyPreviewBlur(WidgetTester tester) {
+    final previewFilters = <Element>{};
+    // Both previews use the production material; keep their optical work local
+    // to a single short surface, including when the navigation preview is offscreen.
+    for (final (key, maxHeight) in [
+      ('glass-preview', 130.0),
+      ('motion-preview', 120.0),
+    ]) {
+      final filters = find
+          .descendant(
+            of: find.byKey(ValueKey(key)),
+            matching: find.byType(BackdropFilter),
+          )
+          .evaluate()
+          .toList();
+      expect(filters.length, lessThanOrEqualTo(1), reason: key);
+      for (final filter in filters) {
+        final size = tester.getSize(find.byWidget(filter.widget));
+        expect(size.height, lessThanOrEqualTo(maxHeight), reason: key);
+        expect(
+          size.width,
+          lessThanOrEqualTo(
+            tester.view.physicalSize.width / tester.view.devicePixelRatio,
+          ),
+          reason: key,
+        );
+      }
+      previewFilters.addAll(filters);
+    }
     expect(
       find
           .byType(BackdropFilter)
           .evaluate()
           .where((e) => !previewFilters.contains(e)),
       isEmpty,
-      reason: 'Only the bounded material preview may filter the backdrop',
+      reason: 'Only the bounded material and navigation previews may blur',
     );
   }
 
   for (final entry in pages.entries) {
-    for (final brightness in Brightness.values) {
-      for (final size in [const Size(1200, 800), const Size(360, 780)]) {
-        testWidgets('${entry.key} $brightness at $size', (tester) async {
-          await pump(tester, entry.value(), brightness: brightness, size: size);
-          expect(tester.takeException(), isNull);
-          expectOnlyPreviewBlur();
-          if (const bool.fromEnvironment('GLASS_CAPTURE') &&
-              size.width == 1200) {
-            await _capture(tester, '${entry.key}-${brightness.name}');
-          }
-          await tester.pumpWidget(const SizedBox());
-          await tester.pump();
-        });
+    for (final style in [
+      FluxoraSurfaceStyle.hybrid,
+      FluxoraSurfaceStyle.liquid,
+    ]) {
+      for (final brightness in Brightness.values) {
+        for (final size in [const Size(1200, 800), const Size(360, 780)]) {
+          testWidgets('${entry.key} $style $brightness at $size', (
+            tester,
+          ) async {
+            await pump(
+              tester,
+              entry.value(),
+              brightness: brightness,
+              style: style,
+              size: size,
+            );
+            expect(tester.takeException(), isNull);
+            expectOnlyPreviewBlur(tester);
+            if (const bool.fromEnvironment('GLASS_CAPTURE') &&
+                size.width == 1200) {
+              await _capture(
+                tester,
+                '${entry.key}-${style.name}-${brightness.name}',
+              );
+            }
+            if (const bool.fromEnvironment('GLASS_CAPTURE') &&
+                size.width == 360) {
+              await _capture(
+                tester,
+                'mobile-${entry.key}-${style.name}-${brightness.name}',
+              );
+            }
+            await tester.pumpWidget(const SizedBox());
+            await tester.pump();
+          });
+        }
       }
     }
   }
+
+  testWidgets('liquid dashboard retains its surface without a live filter', (
+    tester,
+  ) async {
+    await pump(
+      tester,
+      pages['connection']!(),
+      style: FluxoraSurfaceStyle.liquid,
+      size: const Size(360, 780),
+    );
+    expect(
+      FluxoraMaterial.of(tester.element(find.byType(StartButton))).liquid,
+      isTrue,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(StartButton),
+        matching: find.byType(GlassSurface),
+      ),
+      findsWidgets,
+    );
+    expect(find.byType(LiquidBackdrop), findsNothing);
+    expect(find.byType(BackdropFilter), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'theme material selection uses existing config persistence model',
@@ -250,10 +360,11 @@ void main() {
       tester.view.physicalSize = const Size(640, 700);
       await tester.pump(const Duration(milliseconds: 250));
       expect(tester.takeException(), isNull);
-      expectOnlyPreviewBlur();
+      expectOnlyPreviewBlur(tester);
       if (const bool.fromEnvironment('GLASS_CAPTURE')) {
         tester.view.physicalSize = const Size(1200, 800);
         await tester.pump(const Duration(milliseconds: 250));
+        await _capture(tester, 'sidebar-collapsed-${brightness.name}');
         await tester.tap(find.byKey(const ValueKey('toggle-desktop-sidebar')));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 250));

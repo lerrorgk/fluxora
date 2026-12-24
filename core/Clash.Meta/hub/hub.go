@@ -53,19 +53,20 @@ func WithSecret(secret string) Option {
 
 // ApplyConfig dispatch configure to all parts include ExternalController
 func ApplyConfig(cfg *config.Config) error {
-	if err := ApplyRoute(cfg); err != nil {
-		return err
-	}
-	executor.ApplyConfig(cfg, true)
-	return nil
+	return ApplyConfigWithCommit(cfg, nil, nil)
+}
+
+func ApplyConfigWithCommit(cfg, previous *config.Config, beforeCommit func() error) error {
+	return executor.ApplyConfigWithController(cfg, previous, true, beforeCommit, ApplyRoute)
 }
 
 func ApplyRoute(cfg *config.Config) error {
-	if cfg.Controller.ExternalUI != "" {
-		route.SetUIPath(cfg.Controller.ExternalUI)
+	if cfg == nil {
+		return route.ReCreateServer(&route.Config{})
 	}
-	return route.ReCreateServer(&route.Config{
+	if err := route.ReCreateServer(&route.Config{
 		Addr:           cfg.Controller.ExternalController,
+		ExternalUI:     cfg.Controller.ExternalUI,
 		TLSAddr:        cfg.Controller.ExternalControllerTLS,
 		UnixAddr:       cfg.Controller.ExternalControllerUnix,
 		PipeAddr:       cfg.Controller.ExternalControllerPipe,
@@ -82,7 +83,10 @@ func ApplyRoute(cfg *config.Config) error {
 			AllowOrigins:        cfg.Controller.Cors.AllowOrigins,
 			AllowPrivateNetwork: cfg.Controller.Cors.AllowPrivateNetwork,
 		},
-	})
+	}); err != nil {
+		return err
+	}
+	return nil
 }
 
 // Parse call at the beginning of mihomo
@@ -104,5 +108,9 @@ func Parse(configBytes []byte, options ...Option) error {
 		option(cfg)
 	}
 
-	return ApplyConfig(cfg)
+	if err := ApplyConfig(cfg); err != nil {
+		cfg.CloseMeshCandidates()
+		return err
+	}
+	return nil
 }

@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:intl/intl.dart';
+import 'package:intl/intl.dart' show Intl;
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/enum/enum.dart';
 import 'package:fluxora/l10n/l10n.dart';
@@ -63,16 +63,21 @@ void main() {
     Brightness brightness = Brightness.dark,
     int selectedIndex = 0,
     ValueChanged<int>? onTabChange,
+    FluxoraMaterial material = const FluxoraMaterial(),
+    TextDirection direction = TextDirection.ltr,
   }) async {
     await tester.pumpWidget(
       ProviderScope(
         child: MaterialApp(
           theme: ThemeData(
+            extensions: [material],
             colorScheme: ColorScheme.fromSeed(
               seedColor: const Color(0xFF29D6C7),
               brightness: brightness,
             ),
           ),
+          builder: (_, child) =>
+              Directionality(textDirection: direction, child: child!),
           home: Scaffold(
             body: AuroraBottomNavBar(
               navigationItems: items(),
@@ -177,6 +182,21 @@ void main() {
         Colors.transparent,
         reason: 'an unselected destination stays quiet',
       );
+    });
+
+    testWidgets('Fluxora dark glass selection carries the brand light', (
+      tester,
+    ) async {
+      const material = FluxoraMaterial(style: FluxoraSurfaceStyle.hybrid);
+      await pumpNavBar(tester, material: material);
+      final scheme = schemeOf(tester);
+
+      expect(
+        material.selectionSheen(scheme).colors.first,
+        isNot(scheme.surfaceContainer),
+      );
+      expect(material.selectionFill(scheme).a, .20);
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('only the current page carries the selection highlight', (
@@ -291,6 +311,118 @@ void main() {
   });
 
   group('behaviour', () {
+    for (final style in FluxoraSurfaceStyle.values) {
+      testWidgets('navigation drag switches tabs with ${style.name} material', (
+        tester,
+      ) async {
+        final taps = <int>[];
+        await pumpNavBar(
+          tester,
+          material: FluxoraMaterial(style: style),
+          onTabChange: taps.add,
+        );
+
+        await tester.dragFrom(
+          tester.getCenter(find.byIcon(Icons.dashboard)),
+          const Offset(240, 0),
+        );
+        await tester.pumpAndSettle();
+
+        expect(taps, [1]);
+        expect(tester.takeException(), isNull);
+      });
+    }
+
+    testWidgets('motion intensity changes capsule travel in classic material', (
+      tester,
+    ) async {
+      final lens = find.byKey(const ValueKey('aurora-dock-lens'));
+
+      Future<double> centerAfterMotionAt(double intensity) async {
+        final material = FluxoraMaterial(
+          style: FluxoraSurfaceStyle.classic,
+          motionIntensity: intensity,
+        );
+        await pumpNavBar(tester, material: material);
+        await tester.pumpAndSettle();
+        await pumpNavBar(tester, material: material, selectedIndex: 1);
+        await tester.pump(const Duration(milliseconds: 80));
+        final center = tester.getCenter(lens).dx;
+        await tester.pumpAndSettle();
+        return center;
+      }
+
+      final gentle = await centerAfterMotionAt(0);
+      final lively = await centerAfterMotionAt(1);
+
+      expect(gentle, isNot(closeTo(lively, 1)));
+    });
+
+    testWidgets('light selection foreground follows the moving capsule', (
+      tester,
+    ) async {
+      const material = FluxoraMaterial(style: FluxoraSurfaceStyle.liquid);
+      await pumpNavBar(
+        tester,
+        brightness: Brightness.light,
+        material: material,
+      );
+      await tester.pumpAndSettle();
+      await pumpNavBar(
+        tester,
+        brightness: Brightness.light,
+        material: material,
+        selectedIndex: 1,
+      );
+      final scheme = schemeOf(tester);
+      expect(
+        tester.widget<Icon>(find.byIcon(Icons.dashboard)).color,
+        scheme.primary,
+      );
+      expect(
+        tester.widget<Icon>(find.byIcon(Icons.folder)).color,
+        scheme.onSurfaceVariant,
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<Icon>(find.byIcon(Icons.folder)).color,
+        scheme.primary,
+      );
+      expect(
+        tester.widget<Icon>(find.byIcon(Icons.dashboard)).color,
+        scheme.onSurfaceVariant,
+      );
+    });
+
+    testWidgets('a reduced-motion long press follows RTL and commits once', (
+      tester,
+    ) async {
+      final taps = <int>[];
+      await pumpNavBar(
+        tester,
+        material: const FluxoraMaterial(
+          style: FluxoraSurfaceStyle.liquid,
+          motionStyle: FluxoraMotionStyle.off,
+        ),
+        direction: TextDirection.rtl,
+        onTabChange: taps.add,
+      );
+      final lens = find.byKey(const ValueKey('aurora-dock-lens'));
+      final rest = tester.getRect(lens);
+      final target = tester.getCenter(find.byIcon(Icons.folder));
+      final hold = await tester.startGesture(rest.center);
+      await tester.pump(kLongPressTimeout);
+      await hold.moveTo(Offset(target.dx, rest.center.dy));
+      await tester.pump();
+      expect(tester.getRect(lens).width, rest.width);
+      expect(tester.getCenter(lens).dx, closeTo(target.dx, 1));
+      expect(taps, isEmpty);
+      await hold.up();
+      await tester.pumpAndSettle();
+      expect(taps, [1]);
+      expect(tester.hasRunningAnimations, isFalse);
+    });
+
     testWidgets('a tap reports the tapped index', (tester) async {
       final taps = <int>[];
       await pumpNavBar(tester, onTabChange: taps.add);

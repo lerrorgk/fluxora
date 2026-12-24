@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -46,6 +47,15 @@ void main() {
     );
   });
 
+  test('reports a core transport that never became ready', () async {
+    final error = await runStartupTasks(
+      initApp: () async {},
+      preload: () async => false,
+    );
+
+    expect(error, isA<StateError>());
+  });
+
   test('returns the initApp error instead of throwing', () async {
     final failure = StateError('preferences unavailable');
 
@@ -92,19 +102,80 @@ void main() {
     );
   });
 
-  test('a later failure still surfaces after the other task finished', () async {
-    final completed = <String>[];
-    final failure = const SocketException('late bind failure');
+  test(
+    'can render after local state while Core transport is still starting',
+    () async {
+      final preload = Completer<bool>();
+      Object? preloadError;
+      var startupReturned = false;
+      final startup = runStartupTasks(
+        initApp: () async {},
+        preload: () => preload.future,
+        waitForPreload: false,
+        onPreloadError: (error) => preloadError = error,
+      ).whenComplete(() => startupReturned = true);
 
-    final error = await runStartupTasks(
-      initApp: () async => completed.add('initApp'),
-      preload: () async {
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-        throw failure;
-      },
-    );
+      await Future<void>.delayed(Duration.zero);
 
-    expect(error, same(failure));
-    expect(completed, contains('initApp'));
-  });
+      expect(startupReturned, isTrue);
+      expect(preloadError, isNull);
+      preload.complete(false);
+      await Future<void>.delayed(Duration.zero);
+      expect(preloadError, isA<StateError>());
+      await startup;
+    },
+  );
+
+  test(
+    'a later failure still surfaces after the other task finished',
+    () async {
+      final completed = <String>[];
+      final failure = const SocketException('late bind failure');
+
+      final error = await runStartupTasks(
+        initApp: () async => completed.add('initApp'),
+        preload: () async {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          throw failure;
+        },
+      );
+
+      expect(error, same(failure));
+      expect(completed, contains('initApp'));
+    },
+  );
+
+  test(
+    'optional resources never download or extract during application startup',
+    () {
+      final application = File('lib/application.dart').readAsStringSync();
+      final main = File('lib/main.dart').readAsStringSync();
+      final initStateStart = application.indexOf('void initState()');
+      final initStart = application.indexOf('Future<void> _initApp() async {');
+      final postFrameStart = application.indexOf(
+        'addPostFrameCallback((_) {',
+        initStateStart,
+      );
+      final initEnd = application.indexOf(
+        'void didChangeAppLifecycleState',
+        initStart,
+      );
+      final initBody = application.substring(initStart, initEnd);
+      final controllerInit = initBody.indexOf(
+        'await globalState.appController.init()',
+      );
+
+      expect(initStart, greaterThanOrEqualTo(0));
+      expect(postFrameStart, greaterThanOrEqualTo(initStateStart));
+      expect(postFrameStart, lessThan(initStart));
+      expect(
+        application.substring(postFrameStart, initStart),
+        contains('unawaited(_initApp())'),
+      );
+      expect(initBody, isNot(contains('optionalResources.ensure(')));
+      expect(initBody, isNot(contains('uiManager.initializeUI()')));
+      expect(controllerInit, greaterThanOrEqualTo(0));
+      expect(main, isNot(contains('uiManager.initializeUI()')));
+    },
+  );
 }

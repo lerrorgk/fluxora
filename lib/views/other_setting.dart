@@ -1,5 +1,7 @@
 import 'package:fluxora/common/common.dart';
+import 'package:fluxora/views/quick_control.dart';
 import 'package:fluxora/common/network_matcher.dart';
+import 'package:fluxora/common/windows_network_fix.dart';
 import 'package:fluxora/enum/enum.dart';
 import 'package:fluxora/plugins/app.dart';
 import 'package:fluxora/plugins/service.dart';
@@ -26,8 +28,8 @@ class SmartAutoStopSection extends ConsumerWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         ListItem.switchItem(
-          title: Text(appLocalizations.smartAutoStop),
-          subtitle: Text(appLocalizations.smartAutoStopDesc),
+          title: Text(context.l10n.smartAutoStop),
+          subtitle: Text(context.l10n.smartAutoStopDesc),
           delegate: SwitchDelegate(
             value: smartAutoStop,
             onChanged: (bool value) async {
@@ -50,22 +52,21 @@ class SmartAutoStopSection extends ConsumerWidget {
             endIndent: 16,
           ),
           ListItem.input(
-            title: Text(appLocalizations.networkMatch),
+            title: Text(context.l10n.networkMatch),
             subtitle: Text(
               smartAutoStopNetworks.isEmpty
-                  ? appLocalizations.networkMatchHint
+                  ? context.l10n.networkMatchHint
                   : smartAutoStopNetworks,
             ),
             delegate: InputDelegate(
-              title: appLocalizations.networkMatch,
+              title: context.l10n.networkMatch,
               value: smartAutoStopNetworks,
               onChanged: (String? value) {
                 if (value != null) {
                   ref
                       .read(vpnSettingProvider.notifier)
                       .updateState(
-                        (state) =>
-                            state.copyWith(smartAutoStopNetworks: value),
+                        (state) => state.copyWith(smartAutoStopNetworks: value),
                       );
                 }
               },
@@ -73,8 +74,8 @@ class SmartAutoStopSection extends ConsumerWidget {
                 if (value == null || value.isEmpty) return null;
                 return NetworkMatcher.getValidationError(
                   value,
-                  invalidFormatMsg: appLocalizations.invalidIpFormat,
-                  tooManyRulesMsg: appLocalizations.tooManyRules,
+                  invalidFormatMsg: context.l10n.invalidIpFormat,
+                  tooManyRulesMsg: context.l10n.tooManyRules,
                 );
               },
             ),
@@ -94,8 +95,8 @@ class DozeSuspendItem extends ConsumerWidget {
       vpnSettingProvider.select((state) => state.dozeSuspend),
     );
     return ListItem.switchItem(
-      title: Text(appLocalizations.dozeSuspend),
-      subtitle: Text(appLocalizations.dozeSuspendDesc),
+      title: Text(context.l10n.dozeSuspend),
+      subtitle: Text(context.l10n.dozeSuspendDesc),
       delegate: SwitchDelegate(
         value: dozeSuspend,
         onChanged: (bool value) {
@@ -117,8 +118,8 @@ class StoreFixItem extends ConsumerWidget {
       vpnSettingProvider.select((state) => state.storeFix),
     );
     return ListItem.switchItem(
-      title: Text(appLocalizations.storeFix),
-      subtitle: Text(appLocalizations.storeFixDesc),
+      title: Text(context.l10n.storeFix),
+      subtitle: Text(context.l10n.storeFixDesc),
       delegate: SwitchDelegate(
         value: storeFix,
         onChanged: (bool value) async {
@@ -155,8 +156,8 @@ class QuickResponseItem extends ConsumerWidget {
     );
 
     return ListItem.switchItem(
-      title: Text(appLocalizations.quickResponse),
-      subtitle: Text(appLocalizations.quickResponseDesc),
+      title: Text(context.l10n.quickResponse),
+      subtitle: Text(context.l10n.quickResponseDesc),
       delegate: SwitchDelegate(
         value: quickResponse,
         onChanged: (bool value) async {
@@ -173,92 +174,158 @@ class QuickResponseItem extends ConsumerWidget {
   }
 }
 
-class NetworkFixItem extends ConsumerWidget {
-  const NetworkFixItem({super.key});
+class NetworkFixItem extends ConsumerStatefulWidget {
+  const NetworkFixItem({
+    super.key,
+    this.readStatus = WindowsNetworkFix.read,
+    this.run,
+  });
 
-  Future<void> _applyNetworkFix(bool enable) async {
+  final NetworkFixStatus Function() readStatus;
+  final Future<int?> Function(bool)? run;
+
+  @override
+  ConsumerState<NetworkFixItem> createState() => _NetworkFixItemState();
+}
+
+class _NetworkFixItemState extends ConsumerState<NetworkFixItem>
+    with WidgetsBindingObserver {
+  late NetworkFixStatus _status = widget.readStatus();
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && !_busy) _refresh();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  void _refresh() => setState(() => _status = widget.readStatus());
+
+  Future<void> _change(bool enable) async {
+    if (_busy) return;
+    final before = _status;
+    setState(() => _busy = true);
     try {
-      const regPath =
-          r'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet';
-
-      if (enable) {
-        final commands = [
-          'reg add "$regPath" /v ActiveDnsProbeContent /t REG_SZ /d "131.107.255.255" /f',
-          'reg add "$regPath" /v ActiveDnsProbeContentV6 /t REG_SZ /d "fd3e:4f5a:5b81::1" /f',
-          'reg add "$regPath" /v ActiveDnsProbeHost /t REG_SZ /d "dns.msftncsi.com" /f',
-          'reg add "$regPath" /v ActiveDnsProbeHostV6 /t REG_SZ /d "dns.msftncsi.com" /f',
-          'reg add "$regPath" /v ActiveWebProbeContent /t REG_SZ /d "" /f',
-          'reg add "$regPath" /v ActiveWebProbeContentV6 /t REG_SZ /d "" /f',
-          'reg add "$regPath" /v ActiveWebProbeHost /t REG_SZ /d "dns.alidns.com" /f',
-          'reg add "$regPath" /v ActiveWebProbeHostV6 /t REG_SZ /d "dns.alidns.com" /f',
-          'reg add "$regPath" /v ActiveWebProbePath /t REG_SZ /d "dns-query" /f',
-          'reg add "$regPath" /v ActiveWebProbePathV6 /t REG_SZ /d "dns-query" /f',
-          'reg add "$regPath" /v CaptivePortalTimer /t REG_DWORD /d 0x00000000 /f',
-          'reg add "$regPath" /v CaptivePortalTimerBackOffIncrementsInSeconds /t REG_DWORD /d 0x00000001 /f',
-          'reg add "$regPath" /v CaptivePortalTimerMaxInSeconds /t REG_DWORD /d 0x0000001e /f',
-          'reg add "$regPath" /v EnableActiveProbing /t REG_DWORD /d 0x00000001 /f',
-          'reg add "$regPath" /v PassivePollPeriod /t REG_DWORD /d 0x0000000f /f',
-          'reg add "$regPath" /v StaleThreshold /t REG_DWORD /d 0x0000001e /f',
-          'reg add "$regPath" /v WebTimeout /t REG_DWORD /d 0x00000023 /f',
-        ];
-
-        for (final cmd in commands) {
-          windows?.runas(cmd, '', showWindow: false);
-        }
-      } else {
-        final commands = [
-          'reg add "$regPath" /v ActiveDnsProbeContent /t REG_SZ /d "131.107.255.255" /f',
-          'reg add "$regPath" /v ActiveDnsProbeContentV6 /t REG_SZ /d "fd3e:4f5a:5b81::1" /f',
-          'reg add "$regPath" /v ActiveDnsProbeHost /t REG_SZ /d "dns.msftncsi.com" /f',
-          'reg add "$regPath" /v ActiveDnsProbeHostV6 /t REG_SZ /d "dns.msftncsi.com" /f',
-          'reg add "$regPath" /v ActiveWebProbeContent /t REG_SZ /d "Microsoft NCSI" /f',
-          'reg add "$regPath" /v ActiveWebProbeContentV6 /t REG_SZ /d "Microsoft NCSI" /f',
-          'reg add "$regPath" /v ActiveWebProbeHost /t REG_SZ /d "www.msftncsi.com" /f',
-          'reg add "$regPath" /v ActiveWebProbeHostV6 /t REG_SZ /d "ipv6.msftncsi.com" /f',
-          'reg add "$regPath" /v ActiveWebProbePath /t REG_SZ /d "ncsi.txt" /f',
-          'reg add "$regPath" /v ActiveWebProbePathV6 /t REG_SZ /d "ncsi.txt" /f',
-          'reg add "$regPath" /v CaptivePortalTimer /t REG_DWORD /d 0x00000000 /f',
-          'reg add "$regPath" /v CaptivePortalTimerBackOffIncrementsInSeconds /t REG_DWORD /d 0x00000001 /f',
-          'reg add "$regPath" /v CaptivePortalTimerMaxInSeconds /t REG_DWORD /d 0x0000001e /f',
-          'reg add "$regPath" /v EnableActiveProbing /t REG_DWORD /d 0x00000001 /f',
-          'reg add "$regPath" /v PassivePollPeriod /t REG_DWORD /d 0x0000000f /f',
-          'reg add "$regPath" /v StaleThreshold /t REG_DWORD /d 0x0000001e /f',
-          'reg add "$regPath" /v WebTimeout /t REG_DWORD /d 0x00000023 /f',
-        ];
-
-        for (final cmd in commands) {
-          windows?.runas(cmd, '', showWindow: false);
-        }
+      final l10n = context.l10n;
+      final confirmed = await globalState.showMessage(
+        title: l10n.networkFix,
+        confirmText: enable ? l10n.confirm : l10n.restore,
+        message: TextSpan(
+          text: enable
+              ? [
+                  l10n.networkFixConfirm,
+                  '',
+                  for (final entry in WindowsNetworkFix.targets.entries)
+                    '${entry.key} = ${entry.value == '' ? '""' : entry.value}',
+                ].join('\n')
+              : '${l10n.uiConfirmRestore}\n${l10n.writeToSystemDesc}',
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+      if (widget.readStatus() != before) {
+        context.showSnackBar(l10n.networkFixUnverified);
+        return;
       }
-    } catch (e) {
-      commonPrint.log('Network fix error: $e');
-      rethrow;
+      final exit = await (widget.run ?? windows?.runNetworkFix)?.call(enable);
+      if (!mounted) return;
+      final live = widget.readStatus();
+      switch (WindowsNetworkFix.result(enable, exit, live)) {
+        case NetworkFixResult.verified:
+        case NetworkFixResult.externalChange:
+          ref
+              .read(vpnSettingProvider.notifier)
+              .updateState((state) => state.copyWith(networkFix: enable));
+          if (exit == 4) context.showSnackBar(l10n.networkFixExternal);
+        case NetworkFixResult.denied:
+          context.showSnackBar(l10n.networkFixDenied);
+        case NetworkFixResult.noSnapshot:
+          context.showSnackBar(l10n.networkFixNoSnapshot);
+        case NetworkFixResult.failed:
+          context.showSnackBar(l10n.networkFixUnverified);
+      }
+    } catch (_) {
+      if (mounted) context.showSnackBar(context.l10n.networkFixUnverified);
+    } finally {
+      if (mounted) {
+        _busy = false;
+        _refresh();
+      }
     }
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final networkFix = ref.watch(
-      vpnSettingProvider.select((state) => state.networkFix),
-    );
+  Widget build(BuildContext context) {
+    final requested = ref.watch(vpnSettingProvider.select((s) => s.networkFix));
+    final l10n = context.l10n;
+    final title = Text(l10n.networkFix);
+    final restoring = _status == NetworkFixStatus.recovery;
+    final message = switch (_status) {
+      NetworkFixStatus.recovery => l10n.networkFixRecovery,
+      NetworkFixStatus.noSnapshot => l10n.networkFixNoSnapshot,
+      NetworkFixStatus.off when requested => l10n.networkFixNoSnapshot,
+      NetworkFixStatus.unknown => l10n.networkFixUnverified,
+      NetworkFixStatus.applied when !requested => l10n.systemProxyActualStatus,
+      _ => l10n.networkFixDesc,
+    };
+    // Legacy preferences can outlive a machine or an older install. Forgetting
+    // that preference must neither request elevation nor claim a restore.
+    if (requested &&
+        (_status == NetworkFixStatus.off ||
+            _status == NetworkFixStatus.noSnapshot)) {
+      return ListItem(
+        title: title,
+        subtitle: Text(message),
+        trailing: TextButton(
+          onPressed: _busy
+              ? null
+              : () {
+                  if (widget.readStatus() != _status) {
+                    _refresh();
+                    return;
+                  }
+                  ref
+                      .read(vpnSettingProvider.notifier)
+                      .updateState(
+                        (state) => state.copyWith(networkFix: false),
+                      );
+                },
+          child: Text(l10n.networkFixClearFlag),
+        ),
+      );
+    }
+    if (restoring ||
+        _status == NetworkFixStatus.unknown ||
+        _status == NetworkFixStatus.noSnapshot) {
+      return ListItem(
+        title: title,
+        subtitle: Text(message),
+        trailing: TextButton(
+          onPressed: _busy
+              ? null
+              : restoring
+              ? () => _change(false)
+              : _refresh,
+          child: Text(restoring ? l10n.restore : l10n.refresh),
+        ),
+      );
+    }
     return ListItem.switchItem(
-      title: Text(appLocalizations.networkFix),
-      subtitle: Text(appLocalizations.networkFixDesc),
+      title: title,
+      subtitle: Text(message),
       delegate: SwitchDelegate(
-        value: networkFix,
-        onChanged: (bool value) async {
-          try {
-            await _applyNetworkFix(value);
-
-            ref
-                .read(vpnSettingProvider.notifier)
-                .updateState((state) => state.copyWith(networkFix: value));
-          } catch (e) {
-            if (context.mounted) {
-              context.showSnackBar('Network fix failed: $e');
-            }
-          }
-        },
+        value: _status == NetworkFixStatus.applied,
+        onChanged: _busy ? null : _change,
       ),
     );
   }
@@ -274,8 +341,8 @@ class HighPriorityItem extends ConsumerWidget {
     );
 
     return ListItem.switchItem(
-      title: Text(appLocalizations.highPriority),
-      subtitle: Text(appLocalizations.highPriorityDesc),
+      title: Text(context.l10n.highPriority),
+      subtitle: Text(context.l10n.highPriorityDesc),
       delegate: SwitchDelegate(
         value: enableHighPriority,
         onChanged: (bool value) async {
@@ -291,7 +358,7 @@ class HighPriorityItem extends ConsumerWidget {
             } catch (e) {
               commonPrint.log('Set process priority error: $e');
               if (context.mounted) {
-                context.showSnackBar('Failed to set process priority: $e');
+                context.showSnackBar(context.l10n.uiPriorityFailed(e));
               }
             }
           }
@@ -309,7 +376,8 @@ class BatteryOptimizationItem extends ConsumerStatefulWidget {
       _BatteryOptimizationItemState();
 }
 
-class _BatteryOptimizationItemState extends ConsumerState<BatteryOptimizationItem>
+class _BatteryOptimizationItemState
+    extends ConsumerState<BatteryOptimizationItem>
     with WidgetsBindingObserver {
   bool? _isIgnoring;
   bool _isWaitingForSettings = false;
@@ -385,8 +453,8 @@ class _BatteryOptimizationItemState extends ConsumerState<BatteryOptimizationIte
     final isIgnoring = _isIgnoring;
 
     return ListItem.switchItem(
-      title: Text(appLocalizations.batteryOptimization),
-      subtitle: Text(appLocalizations.batteryOptimizationDesc),
+      title: Text(context.l10n.batteryOptimization),
+      subtitle: Text(context.l10n.batteryOptimizationDesc),
       delegate: SwitchDelegate(
         value: isIgnoring ?? false,
         onChanged: (value) => _handleSwitchChanged(context, value),
@@ -406,14 +474,16 @@ class LoopbackProtectionSection extends ConsumerWidget {
       vpnSettingProvider.select((state) => state.loopbackProtection),
     );
     return ListItem.switchItem(
-      title: Text(appLocalizations.loopbackProtection),
-      subtitle: Text(appLocalizations.loopbackProtectionDesc),
+      title: Text(context.l10n.loopbackProtection),
+      subtitle: Text(context.l10n.loopbackProtectionDesc),
       delegate: SwitchDelegate(
         value: loopbackProtection,
         onChanged: (bool value) async {
           ref
               .read(vpnSettingProvider.notifier)
-              .updateState((state) => state.copyWith(loopbackProtection: value));
+              .updateState(
+                (state) => state.copyWith(loopbackProtection: value),
+              );
         },
       ),
     );
@@ -436,15 +506,15 @@ class DisableQuicSection extends ConsumerWidget {
     // Resolve "follow system" / unset before the language check.
     final isRussian =
         (utils.getLocaleForString(locale) ?? utils.getSystemLocale())
-                .languageCode ==
-            'ru';
+            .languageCode ==
+        'ru';
 
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         ListItem.switchItem(
-          title: Text(appLocalizations.disableQuic),
-          subtitle: Text(appLocalizations.disableQuicDesc),
+          title: Text(context.l10n.disableQuic),
+          subtitle: Text(context.l10n.disableQuicDesc),
           delegate: SwitchDelegate(
             value: disableQuic,
             onChanged: (bool value) async {
@@ -468,14 +538,16 @@ class DisableQuicSection extends ConsumerWidget {
             endIndent: 16,
           ),
           ListItem.switchItem(
-            title: Text(appLocalizations.excludeChina),
-            subtitle: Text(appLocalizations.excludeChinaDesc),
+            title: Text(context.l10n.excludeChina),
+            subtitle: Text(context.l10n.excludeChinaDesc),
             delegate: SwitchDelegate(
               value: excludeChina,
               onChanged: (bool value) async {
                 ref
                     .read(vpnSettingProvider.notifier)
-                    .updateState((state) => state.copyWith(excludeChina: value));
+                    .updateState(
+                      (state) => state.copyWith(excludeChina: value),
+                    );
                 globalState.appController.setupClashConfigDebounce();
               },
             ),
@@ -519,8 +591,8 @@ class HighPriorityNotificationItem extends ConsumerWidget {
       vpnSettingProvider.select((state) => state.highPriorityNotification),
     );
     return ListItem.switchItem(
-      title: Text(appLocalizations.notificationHighPriority),
-      subtitle: Text(appLocalizations.notificationHighPriorityDesc),
+      title: Text(context.l10n.notificationHighPriority),
+      subtitle: Text(context.l10n.notificationHighPriorityDesc),
       delegate: SwitchDelegate(
         value: highPriority,
         onChanged: (bool value) async {
@@ -549,21 +621,12 @@ class NotificationContentSection extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final settings = ref.watch(vpnSettingProvider);
     final notifier = ref.read(vpnSettingProvider.notifier);
-    final locale = Localizations.localeOf(context);
-    String label(String zh, String zhTw, String en) =>
-        locale.languageCode != 'zh'
-        ? en
-        : locale.countryCode == 'TW' || locale.scriptCode == 'Hant'
-        ? zhTw
-        : zh;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         ListItem.switchItem(
-          title: Text(
-            label('通知栏显示订阅', '通知列顯示訂閱', 'Show subscription in notification'),
-          ),
+          title: Text(context.l10n.uiShowSubscriptionInNotification),
           delegate: SwitchDelegate(
             value: settings.notificationShowProfile,
             onChanged: (value) => notifier.updateState(
@@ -572,13 +635,7 @@ class NotificationContentSection extends ConsumerWidget {
           ),
         ),
         ListItem.switchItem(
-          title: Text(
-            label(
-              '通知栏显示当前节点',
-              '通知列顯示目前節點',
-              'Show selected node in notification',
-            ),
-          ),
+          title: Text(context.l10n.uiShowSelectedNodeInNotification),
           delegate: SwitchDelegate(
             value: settings.notificationShowNode,
             onChanged: (value) => notifier.updateState(
@@ -587,7 +644,7 @@ class NotificationContentSection extends ConsumerWidget {
           ),
         ),
         ListItem.switchItem(
-          title: Text(appLocalizations.networkSpeedNotification),
+          title: Text(context.l10n.networkSpeedNotification),
           delegate: SwitchDelegate(
             value: settings.networkSpeedNotification,
             onChanged: (value) => notifier.updateState(
@@ -649,15 +706,20 @@ class TraySection extends ConsumerWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
+        ListItem(
+          title: Text(context.l10n.quickControlSettings),
+          leading: const Icon(Icons.tune_rounded),
+          onTap: showQuickControlSettings,
+        ),
         ListItem.switchItem(
           title: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text(appLocalizations.trayEnhancement),
+              Text(context.l10n.trayEnhancement),
               if (showClickBehaviorSetting) ...[
                 const SizedBox(width: 6),
                 Tooltip(
-                  message: appLocalizations.trayClickBehavior,
+                  message: context.l10n.trayClickBehavior,
                   child: InkResponse(
                     radius: 16,
                     onTap: () => _showTrayClickBehaviorDialog(
@@ -676,13 +738,15 @@ class TraySection extends ConsumerWidget {
               ],
             ],
           ),
-          subtitle: Text(appLocalizations.trayEnhancementDesc),
+          subtitle: Text(context.l10n.trayEnhancementDesc),
           delegate: SwitchDelegate(
             value: trayEnhancement,
             onChanged: (bool value) async {
               ref
                   .read(vpnSettingProvider.notifier)
-                  .updateState((state) => state.copyWith(trayEnhancement: value));
+                  .updateState(
+                    (state) => state.copyWith(trayEnhancement: value),
+                  );
               await globalState.appController.updateTray();
             },
           ),
@@ -700,14 +764,16 @@ class TraySection extends ConsumerWidget {
             endIndent: 16,
           ),
           ListItem.switchItem(
-            title: Text(appLocalizations.enableTraySpeed),
-            subtitle: Text(appLocalizations.enableTraySpeedDesc),
+            title: Text(context.l10n.enableTraySpeed),
+            subtitle: Text(context.l10n.enableTraySpeedDesc),
             delegate: SwitchDelegate(
               value: enableTraySpeed,
               onChanged: (bool value) async {
                 ref
                     .read(vpnSettingProvider.notifier)
-                    .updateState((state) => state.copyWith(enableTraySpeed: value));
+                    .updateState(
+                      (state) => state.copyWith(enableTraySpeed: value),
+                    );
                 await globalState.appController.updateTray();
               },
             ),
@@ -759,11 +825,11 @@ class _TrayClickBehaviorDialogState extends State<_TrayClickBehaviorDialog> {
   @override
   Widget build(BuildContext context) {
     return CommonDialog(
-      title: appLocalizations.trayClickBehavior,
+      title: context.l10n.trayClickBehavior,
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
-          child: Text(appLocalizations.cancel),
+          child: Text(context.l10n.cancel),
         ),
         FilledButton(
           onPressed: () {
@@ -771,7 +837,7 @@ class _TrayClickBehaviorDialogState extends State<_TrayClickBehaviorDialog> {
               context,
             ).pop((leftBehavior: _leftBehavior, rightBehavior: _rightBehavior));
           },
-          child: Text(appLocalizations.confirm),
+          child: Text(context.l10n.confirm),
         ),
       ],
       child: Column(
@@ -779,7 +845,7 @@ class _TrayClickBehaviorDialogState extends State<_TrayClickBehaviorDialog> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            appLocalizations.leftClickBehavior,
+            context.l10n.leftClickBehavior,
             style: context.textTheme.titleSmall,
           ),
           const SizedBox(height: 8),
@@ -794,7 +860,7 @@ class _TrayClickBehaviorDialogState extends State<_TrayClickBehaviorDialog> {
           ),
           const SizedBox(height: 20),
           Text(
-            appLocalizations.rightClickBehavior,
+            context.l10n.rightClickBehavior,
             style: context.textTheme.titleSmall,
           ),
           const SizedBox(height: 8),
@@ -834,7 +900,7 @@ class OtherSettingView extends ConsumerWidget {
     ];
 
     if (items.isEmpty) {
-      return const Center(child: Text('No settings available'));
+      return Center(child: Text(context.l10n.uiNoSettings));
     }
 
     return generateListView(generateSection(items: items));

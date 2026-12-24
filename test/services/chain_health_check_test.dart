@@ -1,4 +1,5 @@
 import 'package:dio/dio.dart';
+import 'package:fluxora/common/app_localizations.dart';
 import 'package:fluxora/models/chain_proxy.dart';
 import 'package:fluxora/models/public_ip_info.dart';
 import 'package:fluxora/services/chain_probe_service.dart';
@@ -113,7 +114,12 @@ void main() {
         expect(report.isOverallHealthy, isTrue); // 传输层畅通！
         expect(report.errorCode, ChainProbeErrorCodes.ipApiUnavailable);
         expect(report.finalExit?.ipStatus, IpObservationStatus.unavailable);
-        expect(report.rootCauseAnalysis, contains('公网 IP 查询服务超时或不可用'));
+        expect(
+          report.rootCauseAnalysis,
+          appLocalizations.domainIpUnavailableTransportOk(
+            'Exception: IP API Gateway Timeout',
+          ),
+        );
       },
     );
 
@@ -189,7 +195,13 @@ void main() {
         expect(report.errorCode, ChainProbeErrorCodes.hop1Failed);
         expect(report.hops[0].healthStatus, ChainHealthStatus.failed);
         expect(report.hops[1].errorCode, ChainProbeErrorCodes.upstreamFailed);
-        expect(report.rootCauseAnalysis, contains('第一跳 [Bad-Hop1] 连通失败'));
+        expect(
+          report.rootCauseAnalysis,
+          appLocalizations.domainHopBlockedChain(
+            appLocalizations.domainNodeHandshakeFailed('Bad-Hop1'),
+            1,
+          ),
+        );
       },
     );
 
@@ -229,7 +241,7 @@ void main() {
 
       final service = ChainProbeService(
         customDelayTester: (node, url) async {
-          if (node == 'Bad-Exit') return -1;
+          if (node == ChainProxyConfig.exitProbeName('Bad-Exit')) return -1;
           return 40;
         },
       );
@@ -261,7 +273,7 @@ void main() {
 
       final service = ChainProbeService(
         customDelayTester: (node, url) async {
-          if (node == 'Hop2') return null; // Exit timeout to internet test URL
+          if (node == ChainProxyConfig.exitProbeName('Hop2')) return null;
           return 50;
         },
       );
@@ -310,7 +322,10 @@ void main() {
 
       expect(report.errorCode, ChainProbeErrorCodes.hop1Timeout);
       expect(report.hops[0].status, HopProbeStatus.timeout);
-      expect(report.hops[0].errorMessage, contains('连接超时'));
+      expect(
+        report.hops[0].errorMessage,
+        appLocalizations.domainNodeTimeout('Timeout-Hop1'),
+      );
     });
 
     // 13. cancellation
@@ -358,7 +373,12 @@ void main() {
 
       expect(report.healthStatus, ChainHealthStatus.failed);
       expect(report.errorCode, ChainProbeErrorCodes.topologyInvalid);
-      expect(report.rootCauseAnalysis, contains('链路拓扑非法'));
+      expect(
+        report.rootCauseAnalysis,
+        appLocalizations.domainProbeTopologyInvalid(
+          appLocalizations.domainHopsDuplicate(1, 'Same-Node', 2),
+        ),
+      );
       expect(report.hops, isEmpty);
     });
 
@@ -435,7 +455,7 @@ void main() {
       final service = ChainProbeService(
         customDelayTester: (node, url) async {
           if (node == 'HK') return 25;
-          if (node == 'US') return 145;
+          if (node == ChainProxyConfig.exitProbeName('US')) return 145;
           return null;
         },
       );
@@ -613,7 +633,10 @@ void main() {
       expect(cancelledReport.isCancelled, isTrue);
       expect(cancelledReport.healthStatus, ChainHealthStatus.cancelled);
       expect(cancelledReport.errorCode, ChainProbeErrorCodes.cancelled);
-      expect(cancelledReport.rootCauseAnalysis, contains('取消'));
+      expect(
+        cancelledReport.rootCauseAnalysis,
+        appLocalizations.domainProbeCancelled,
+      );
     });
   });
 }

@@ -8,20 +8,42 @@ import 'package:fluxora/clash/interface.dart';
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/enum/enum.dart';
 import 'package:fluxora/models/models.dart';
+import 'package:fluxora/models/traffic_insights.dart';
+import 'package:fluxora/models/mesh_status.dart';
+import 'package:fluxora/models/mesh_node.dart';
+import 'package:fluxora/manager/mesh_manager.dart';
 import 'package:fluxora/state.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart';
 
+const _connectionSnapshotIsolateThresholdCharacters = 512 * 1024;
+
+List<TrackerInfo> _decodeConnectionsSnapshot(String content) {
+  final connectionsData = json.decode(content) as Map;
+  if (!connectionsData.containsKey('connections')) {
+    throw const FormatException('Missing connections snapshot');
+  }
+  final connectionsRaw = connectionsData['connections'] as List? ?? [];
+  return connectionsRaw
+      .map((item) => TrackerInfo.fromJson(item as Map<String, Object?>))
+      .toList(growable: false);
+}
+
+int _countConnectionsSnapshot(String content) {
+  final snapshot = json.decode(content) as Map;
+  return (snapshot['connections'] as List?)?.length ?? 0;
+}
+
 /// item 6 — map one Go-side `logEntry` to a Fluxora [Log].
 ///
-/// The Go bridge stamps every history entry with `Time` (ms since epoch),
+/// The Go bridge stamps every history entry with `time` (ms since epoch),
 /// because mihomo's own `log.Event` carries no timestamp. `Log.fromJson` cannot
 /// be used here: its `dateTime` converter ignores the input and returns
 /// "now" (`_logDateTime` in models/common.dart), which would make the whole
 /// history look like it just happened. Top-level so `Isolate.run` can capture
 /// it.
 Log _logFromHistoryEntry(Map<String, Object?> entry) {
-  final timeMs = entry['Time'];
+  final timeMs = entry['time'] ?? entry['Time'];
   final dateTime = timeMs is int
       ? DateTime.fromMillisecondsSinceEpoch(timeMs).showFull
       : DateTime.now().showFull;
@@ -60,6 +82,9 @@ void clashCoreForget(FutureOr<Object?> request, String name) {
 class ClashCore {
   static ClashCore? _instance;
   late ClashHandlerInterface clashInterface;
+  // Only one local Mesh can be active. Invalidate pending keychain reads
+  // before stop reaches the transport, even when the Core restarts quickly.
+  int _meshActivation = 0;
 
   ClashCore._internal() {
     if (system.isAndroid) {
@@ -84,12 +109,7 @@ class ClashCore {
     if (!await homeDir.exists()) {
       await homeDir.create(recursive: true);
     }
-    const geoFileNameList = [
-      mmdbFileName,
-      geoSiteFileName,
-      asnFileName,
-      bundleMRSFileName,
-    ];
+    const geoFileNameList = [mmdbFileName, geoSiteFileName, asnFileName];
     try {
       for (final geoFileName in geoFileNameList) {
         final geoFile = File(join(homePath, geoFileName));
@@ -120,7 +140,10 @@ class ClashCore {
   }
 
   Future<void> shutdown() async {
-    await clashInterface.shutdown();
+    _meshActivation++;
+    if (!await clashInterface.shutdown()) {
+      throw StateError('Core did not acknowledge shutdown');
+    }
   }
 
   FutureOr<bool> get isInit => clashInterface.isInit;
@@ -135,8 +158,14 @@ class ClashCore {
     return clashInterface.decryptAgeConfig(data, ageSecretKey);
   }
 
-  Future<String> updateConfig(UpdateParams updateParams, {String? controllerAddress}) async {
-    return await clashInterface.updateConfig(updateParams, controllerAddress: controllerAddress);
+  Future<String> updateConfig(
+    UpdateParams updateParams, {
+    String? externalController,
+  }) async {
+    return await clashInterface.updateConfig(
+      updateParams,
+      externalController: externalController,
+    );
   }
 
   Future<String> setupConfig(SetupParams setupParams) async {
@@ -183,16 +212,7 @@ class ClashCore {
       final allList = globalProxy['all'] as List?;
       if (allList == null) return [];
 
-      final groupNames = [
-        UsedProxy.GLOBAL.name,
-        ...allList.where((e) {
-          final proxy = allProxies[e];
-          if (proxy is Map) {
-            return GroupTypeExtension.valueList.contains(proxy['type']);
-          }
-          return false;
-        }),
-      ];
+      final groupNames = orderedProxyGroupNames(allProxies);
       final groupsRaw = groupNames
           .map((groupName) {
             final proxyData = allProxies[groupName] as Map?;
@@ -237,25 +257,37 @@ class ClashCore {
     );
   }
 
-  Future<List<TrackerInfo>> getConnections() async {
+  Future<List<TrackerInfo>> getConnections({bool throwOnError = false}) async {
     final res = await clashInterface.getConnections();
     if (res.isEmpty) {
+      if (throwOnError) throw const FormatException('Empty connections reply');
       return [];
     }
     try {
-      final connectionsData = json.decode(res) as Map;
-      final connectionsRaw = connectionsData['connections'] as List? ?? [];
-      return connectionsRaw.map((e) => TrackerInfo.fromJson(e)).toList();
+      if (res.length >= _connectionSnapshotIsolateThresholdCharacters) {
+        return await Isolate.run(() => _decodeConnectionsSnapshot(res));
+      }
+      return _decodeConnectionsSnapshot(res);
     } catch (e) {
-      commonPrint.log('Failed to parse connections: $e');
+      // A malformed reply can contain private destinations; do not log it.
+      commonPrint.log('Failed to parse connections');
+      if (throwOnError) rethrow;
       return [];
     }
   }
 
   Future<int> getConnectionCount() async {
-    final response = await clashInterface.getConnections();
+    final response = await clashInterface.getConnectionCount();
+    if (response is int) return response;
+    if (response is num) return response.toInt();
+    if (response is! String) {
+      throw const FormatException('Invalid connection count reply');
+    }
     if (response.isEmpty) return 0;
-    return (json.decode(response)['connections'] as List?)?.length ?? 0;
+    if (response.length >= _connectionSnapshotIsolateThresholdCharacters) {
+      return Isolate.run(() => _countConnectionsSnapshot(response));
+    }
+    return _countConnectionsSnapshot(response);
   }
 
   void closeConnection(String id) {
@@ -313,7 +345,7 @@ class ClashCore {
 
   Future<String> sideLoadExternalProvider({
     required String providerName,
-    required List<int> data,
+    required String data,
   }) {
     return clashInterface.sideLoadExternalProvider(
       providerName: providerName,
@@ -329,10 +361,89 @@ class ClashCore {
     return clashInterface.parseExternalProviderContent(providerName);
   }
 
+  /// Reuse the active configuration's profile-specific HTTP cache.
+  static Future<List<Map<String, dynamic>>> readProfileProviderNodes(
+    Map definition,
+    String? profileId, {
+    bool preferCache = false,
+  }) async {
+    final provider = Map<String, dynamic>.from(definition);
+    if (profileId != null &&
+        provider['type'] == 'http' &&
+        provider['url'] is String) {
+      provider['path'] = await appPath.getProvidersFilePath(
+        profileId,
+        'proxies',
+        provider['url'],
+      );
+    }
+    return readProviderNodes(provider, preferCache: preferCache);
+  }
+
+  // The headless service owns its FFI handler and has no UI bridge to construct.
+  static Future<List<Map<String, dynamic>>> readProviderNodes(
+    Map definition, {
+    bool preferCache = false,
+  }) async {
+    final data = jsonEncode(
+      preferCache
+          ? {'definition': definition, 'prefer-cache': true}
+          : definition,
+    );
+    final Result result;
+    if (clashLibHandler case final handler?) {
+      final raw = await handler.invokeAction(
+        jsonEncode(
+          Action(
+            id: 'provider-nodes-${utils.id}',
+            method: ActionMethod.readProviderNodes,
+            data: data,
+          ),
+        ),
+        timeout: const Duration(seconds: 22),
+      );
+      result = ActionResult.fromJson(jsonDecode(raw)).toResult;
+    } else {
+      result = await clashCore.clashInterface.invoke<Result>(
+        method: ActionMethod.readProviderNodes,
+        data: data,
+        timeout: const Duration(seconds: 22),
+        onTimeout: () => throw TimeoutException('Provider node read timed out'),
+      );
+    }
+    if (!result.isSuccess) throw StateError(result.message);
+    return (result.data as List)
+        .whereType<Map>()
+        .map((node) => Map<String, dynamic>.from(node))
+        .toList();
+  }
+
   Future<bool> startListener() => clashInterface.startListener();
 
+  Future<Map<String, dynamic>> probeWarp({
+    String? name,
+    Map<String, dynamic>? proxy,
+    bool probeOnly = false,
+  }) async {
+    final data = await clashInterface.invoke<String>(
+      method: ActionMethod.probeWarp,
+      data: jsonEncode({'name': name, 'proxy': proxy, 'probeOnly': probeOnly}),
+      timeout: Duration(seconds: probeOnly ? 8 : 18),
+      onTimeout: () => throw TimeoutException('WARP probe timed out'),
+    );
+    if (data.isEmpty) throw StateError('WARP probe unavailable');
+    final result = jsonDecode(data) as Map<String, dynamic>;
+    if (result['error'] case final String error when error.isNotEmpty) {
+      throw StateError(error);
+    }
+    return result;
+  }
+
   Future<void> stopListener() async {
-    await clashInterface.stopListener();
+    _meshActivation++;
+    if (!await clashInterface.stopListener()) {
+      throw StateError('Core did not acknowledge listener shutdown');
+    }
   }
 
   Future<Delay> getDelay(String url, String proxyName) async {
@@ -346,6 +457,87 @@ class ClashCore {
       commonPrint.log('Failed to parse delay: $e');
       rethrow;
     }
+  }
+
+  Future<List<Delay>> getDelays(
+    List<({String name, String url, String? groupName})> targets, {
+    required int concurrency,
+    String? batchId,
+  }) async {
+    if (targets.isEmpty) return const [];
+
+    final effectiveConcurrency = concurrency
+        .clamp(1, maxConcurrentDelayTests)
+        .toInt();
+    final configuredTimeout = globalState.config.healthCheckTimeout;
+    final probeTimeout = Duration(
+      milliseconds: configuredTimeout > delayTestTimeout.inMilliseconds
+          ? configuredTimeout
+          : delayTestTimeout.inMilliseconds,
+    );
+    final rounds = (targets.length / effectiveConcurrency).ceil();
+    final response = await clashInterface.asyncTestDelays(
+      json.encode({
+        'batchId': ?batchId,
+        'targets': [
+          for (final target in targets)
+            {
+              'name': target.name,
+              'url': target.url,
+              'group-name': target.groupName ?? '',
+            },
+        ],
+        'timeout': probeTimeout.inMilliseconds,
+        'concurrency': effectiveConcurrency,
+      }),
+      (probeTimeout + const Duration(seconds: 2)) * rounds +
+          const Duration(seconds: 10),
+    );
+    if (response.isEmpty) return const [];
+    final decoded = json.decode(response);
+    if (decoded is! List || decoded.length != targets.length) return const [];
+    final results = <Delay>[];
+    for (var index = 0; index < decoded.length; index++) {
+      final result = Delay.fromJson(decoded[index] as Map<String, dynamic>);
+      final target = targets[index];
+      if (result.name != target.name ||
+          (target.url.isNotEmpty && result.url != target.url) ||
+          result.value == null ||
+          result.value == 0) {
+        return const [];
+      }
+      results.add(result);
+    }
+    return results;
+  }
+
+  bool get canProbeHop => switch (clashInterface) {
+    ClashLib bridge => bridge.sendPort != null,
+    ClashService bridge => bridge.hasLiveProcess && bridge.hasReadyTransport,
+    _ => hasLiveProcess,
+  };
+
+  Future<int?> getHopDelay(
+    String url,
+    String name,
+    String provider, {
+    required bool Function() isCurrent,
+  }) async {
+    if (!canProbeHop) return null;
+    final bridge = clashInterface;
+    final raw = await bridge.asyncTestHopDelay(
+      url,
+      name,
+      provider,
+      isCurrent: () =>
+          identical(bridge, clashInterface) && canProbeHop && isCurrent(),
+    );
+    if (raw.isEmpty) return null;
+    final delay = Delay.fromJson(jsonDecode(raw));
+    if (delay.name != name || delay.url != url) return null;
+    final value = delay.value;
+    if (value == 65535 || delay.timedOut == true) return -1;
+    return value != null && value > 0 ? value : null;
   }
 
   Future<Map<String, dynamic>> getConfig(
@@ -413,7 +605,17 @@ class ClashCore {
     }
     _emptyTrafficReads = 0;
     try {
-      final traffic = Traffic.fromMap(json.decode(totalTrafficString));
+      final decoded = json.decode(totalTrafficString);
+      final traffic = Traffic.fromMap(decoded);
+      try {
+        trafficSessionCounter.value = decoded['historySession'] is Map
+            ? TrafficBytes.fromJson(
+                Map<String, dynamic>.from(decoded['historySession']),
+              )
+            : null;
+      } on FormatException {
+        trafficSessionCounter.value = null;
+      }
       if (!_loggedNonZeroTraffic &&
           (traffic.up.value > 0 || traffic.down.value > 0)) {
         _loggedNonZeroTraffic = true;
@@ -495,6 +697,59 @@ class ClashCore {
     return SpeedTestProgress.fromJson(jsonDecode(raw));
   }
 
+  Future<MeshStatus> meshControl(
+    String op, {
+    String id = '',
+    String revision = '',
+  }) async {
+    if (op == 'cancel' || op == 'logout') _meshActivation++;
+    if (!hasLiveProcess) {
+      return MeshStatus(
+        id: id,
+        error: op == 'status' || op == 'capabilities' ? '' : 'serviceStopped',
+      );
+    }
+    final logoutRef = op == 'logout'
+        ? meshManager.nodes.where((n) => n.id == id).firstOrNull?.credentialRef
+        : null;
+    Map<String, String> activation = const {};
+    if (op == 'start' || op == 'login') {
+      final attempt = ++_meshActivation;
+      try {
+        activation = await meshManager.activation(id);
+      } on MeshCredentialException {
+        return MeshStatus(id: id, error: 'credential', state: 'failed');
+      }
+      if (attempt != _meshActivation) {
+        return MeshStatus(id: id, error: 'cancelled');
+      }
+      if (!hasLiveProcess) return MeshStatus(id: id, error: 'serviceStopped');
+    }
+    final raw = await clashInterface.invoke<String>(
+      method: ActionMethod.meshControl,
+      data: jsonEncode({
+        'op': op,
+        'id': id,
+        'revision': revision,
+        ...activation,
+      }),
+      timeout: Duration(seconds: op == 'status' ? 4 : 36),
+      onTimeout: () => throw TimeoutException('mesh timeout'),
+    );
+    final status = MeshStatus.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+    if (logoutRef != null &&
+        status.error.isEmpty &&
+        status.id == id &&
+        status.revision == revision) {
+      try {
+        await meshManager.retireAuthKey(id, logoutRef);
+      } catch (_) {
+        return MeshStatus(id: id, error: 'credential', state: 'failed');
+      }
+    }
+    return status;
+  }
+
   Future<String> speedTestStatusRaw() {
     return clashInterface.invoke<String>(
       method: ActionMethod.speedTestStatus,
@@ -540,6 +795,7 @@ class ClashCore {
   }
 
   Future<void> destroy() async {
+    _meshActivation++;
     await clashInterface.destroy();
   }
 }

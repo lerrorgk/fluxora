@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:fluxora/common/diagnostic_redaction.dart';
 
 /// 链式代理遥测事件类型
 enum ChainTelemetryEventType {
@@ -131,14 +132,11 @@ class ChainTelemetryEvent {
     for (final entry in raw.entries) {
       if (count >= maxMetadataEntries) break;
       final key = entry.key.trim();
-      if (_isSensitiveKey(key)) {
+      if (_isSensitiveKey(key) || isDiagnosticSecretKey(key)) {
         continue;
       }
       dynamic val = entry.value;
       if (val is String) {
-        if (val.length > maxMetadataStringLength) {
-          val = val.substring(0, maxMetadataStringLength);
-        }
         // 过滤疑似包含订阅链接或认证串的值
         final lower = val.toLowerCase();
         if ((lower.contains('http://') || lower.contains('https://')) &&
@@ -148,7 +146,17 @@ class ChainTelemetryEvent {
           continue;
         }
       }
-      sanitized[key] = val;
+      val = redactDiagnosticValue(val);
+      if (val is String && val.length > maxMetadataStringLength) {
+        val = val.substring(0, maxMetadataStringLength);
+      }
+      final safeKey = redactDiagnosticText(key);
+      var outputKey = safeKey;
+      var suffix = 1;
+      while (sanitized.containsKey(outputKey)) {
+        outputKey = '$safeKey (${++suffix})';
+      }
+      sanitized[outputKey] = val;
       count++;
     }
 

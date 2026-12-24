@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
 
 import 'models.dart';
+import 'quick_control.dart';
 
 part 'generated/config.freezed.dart';
 part 'generated/config.g.dart';
@@ -54,7 +55,6 @@ const List<DashboardWidget> defaultDashboardWidgets = [
   DashboardWidget.systemProxyButton,
   DashboardWidget.tunButton,
   DashboardWidget.outboundMode,
-  DashboardWidget.networkDetection,
   DashboardWidget.intranetIp,
   DashboardWidget.trafficUsage,
   DashboardWidget.memoryInfo,
@@ -67,7 +67,7 @@ const List<DashboardWidget> defaultAndroidDashboardWidgets = [
   DashboardWidget.outboundModeV2,
   DashboardWidget.networkSpeed,
   DashboardWidget.trafficUsage,
-  DashboardWidget.networkDetection,
+  DashboardWidget.intranetIp,
   DashboardWidget.connectionsCount,
   DashboardWidget.memoryInfo,
 ];
@@ -76,12 +76,14 @@ List<DashboardWidget> dashboardWidgetsSafeFromJson(
   List<dynamic>? dashboardWidgets,
 ) {
   try {
-    return dashboardWidgets
-            ?.map((e) => $enumDecode(_$DashboardWidgetEnumMap, e))
-            .toList() ??
-        (system.isAndroid
-            ? defaultAndroidDashboardWidgets
-            : defaultDashboardWidgets);
+    return DashboardWidget.unique(
+      dashboardWidgets
+              ?.map((e) => $enumDecode(_$DashboardWidgetEnumMap, e))
+              .toList() ??
+          (system.isAndroid
+              ? defaultAndroidDashboardWidgets
+              : defaultDashboardWidgets),
+    );
   } catch (_) {
     return system.isAndroid
         ? defaultAndroidDashboardWidgets
@@ -93,10 +95,12 @@ List<DashboardWidget> mobileDashboardWidgetsSafeFromJson(
   List<dynamic>? dashboardWidgets,
 ) {
   try {
-    return dashboardWidgets
-            ?.map((e) => $enumDecode(_$DashboardWidgetEnumMap, e))
-            .toList() ??
-        defaultAndroidDashboardWidgets;
+    return DashboardWidget.unique(
+      dashboardWidgets
+              ?.map((e) => $enumDecode(_$DashboardWidgetEnumMap, e))
+              .toList() ??
+          defaultAndroidDashboardWidgets,
+    );
   } catch (_) {
     return defaultAndroidDashboardWidgets;
   }
@@ -106,13 +110,40 @@ List<DashboardWidget> desktopDashboardWidgetsSafeFromJson(
   List<dynamic>? dashboardWidgets,
 ) {
   try {
-    return dashboardWidgets
-            ?.map((e) => $enumDecode(_$DashboardWidgetEnumMap, e))
-            .toList() ??
-        defaultDashboardWidgets;
+    return DashboardWidget.unique(
+      dashboardWidgets
+              ?.map((e) => $enumDecode(_$DashboardWidgetEnumMap, e))
+              .toList() ??
+          defaultDashboardWidgets,
+    );
   } catch (_) {
     return defaultDashboardWidgets;
   }
+}
+
+Map<String, String> dashboardWidgetLayoutsSafeFromJson(
+  Map<String, dynamic>? layouts,
+) {
+  if (layouts == null) return const {};
+  final widgetNames = DashboardWidget.values
+      .map((widget) => widget.name)
+      .toSet();
+  final result = <String, String>{};
+  for (final entry in layouts.entries) {
+    if (!widgetNames.contains(entry.key) ||
+        entry.key == DashboardWidget.startButton.name ||
+        entry.value is! String) {
+      continue;
+    }
+    final widget = DashboardWidget.values.byName(entry.key);
+    final layout = widget.resolveLayout(
+      DashboardWidgetLayout.fromName(entry.value as String),
+    );
+    if (layout != DashboardWidgetLayout.original) {
+      result[entry.key] = layout.name;
+    }
+  }
+  return result;
 }
 
 const List<MediaPlatform> defaultPinnedMediaPlatforms = [
@@ -146,6 +177,9 @@ List<MediaPlatform> pinnedMediaPlatformsSafeFromJson(
 abstract class AppSettingProps with _$AppSettingProps {
   const factory AppSettingProps({
     String? locale,
+    @Default(QuickControlPreferences())
+    @JsonKey(fromJson: QuickControlPreferences.fromJson)
+    QuickControlPreferences quickControl,
     @Default(defaultDashboardWidgets)
     @JsonKey(fromJson: dashboardWidgetsSafeFromJson)
     List<DashboardWidget> dashboardWidgets,
@@ -155,6 +189,9 @@ abstract class AppSettingProps with _$AppSettingProps {
     @Default(defaultDashboardWidgets)
     @JsonKey(fromJson: desktopDashboardWidgetsSafeFromJson)
     List<DashboardWidget> desktopDashboardWidgets,
+    @Default(<String, String>{})
+    @JsonKey(fromJson: dashboardWidgetLayoutsSafeFromJson)
+    Map<String, String> dashboardWidgetLayouts,
     @Default(defaultPinnedMediaPlatforms)
     @JsonKey(fromJson: pinnedMediaPlatformsSafeFromJson)
     List<MediaPlatform> pinnedMediaPlatforms,
@@ -163,13 +200,15 @@ abstract class AppSettingProps with _$AppSettingProps {
     @Default(true) bool mediaUnlockColorfulIcons,
     @Default(true) bool onlyStatisticsProxy,
     @Default(false) bool autoLaunch,
-    @Default(true) bool silentLaunch,
+    @Default(false) bool silentLaunch,
     @Default(false) bool smartDelayLaunch,
     @Default(false) bool autoRun,
     @Default(true) bool openLogs,
     @Default(true) bool closeConnections,
     @Default(defaultTestUrl) String testUrl,
     @Default(defaultNetworkDetectionUrl) String networkDetectionUrl,
+    @Default({'country', 'region', 'isp', 'asn', 'domain'})
+    Set<String> networkInfoFields,
     // P4 (E-5): the IP reputation section is opt-in. Default OFF means no
     // third-party lookup happens until the user explicitly turns it on.
     @Default(false) bool ipReputationEnabled,
@@ -296,14 +335,16 @@ abstract class VpnProps with _$VpnProps {
 
     /// item 6 — when the configured mixed proxy port is taken at cold start,
     /// start on the next free port for this session instead of failing.
-    /// On by default: the alternative is a core that simply will not start.
-    @Default(true) bool portFallback,
+    /// Disabled by default; when enabled, the alternative is a core that may
+    /// not start if another process already owns this port.
+    @Default(false) bool portFallback,
 
     /// 控制器端口（默认 9090）被占用时，本次会话换一个端口。
     ///
     /// 和 [portFallback] 分开：混合端口是给"上网"用的，控制器端口只服务于
     /// App 自己和通知栏卡片，有人希望前者自动避让、后者保持固定便于调试。
-    @Default(true) bool controllerPortFallback,
+    /// 默认关闭，避免未明确开启时改变本机控制器地址。
+    @Default(false) bool controllerPortFallback,
 
     /// 端口被占用、本次会话改用其他端口时，是否弹一条提示。
     ///
@@ -406,6 +447,16 @@ abstract class ProxiesStyle with _$ProxiesStyle {
       json == null ? defaultProxiesStyle : _$ProxiesStyleFromJson(json);
 }
 
+extension ProxiesStyleIconExtension on ProxiesStyle {
+  ProxiesStyle withGroupIcon(String group, String url) => copyWith(
+    iconStyle: iconStyle == ProxiesIconStyle.none
+        ? ProxiesIconStyle.standard
+        : iconStyle,
+    hasCustomizedStyle: true,
+    iconMap: setGroupIcon(iconMap, group, url),
+  );
+}
+
 @freezed
 abstract class TextScale with _$TextScale {
   const factory TextScale({
@@ -446,15 +497,23 @@ abstract class ThemeProps with _$ThemeProps {
     @Default(.5) double glassClarity,
     @Default(.5) double motionIntensity,
     @Default(true) bool launchAnimation,
-    @JsonKey(unknownEnumValue: FluxoraVisualStyle.fluxora)
-    @Default(FluxoraVisualStyle.fluxora)
-    FluxoraVisualStyle visualStyle,
+    @Default(false) bool autoHideNavigationBar,
+    @JsonKey(fromJson: ThemeProps.readBackgroundImage) String? backgroundImage,
+    @Default(.25) double backgroundBlur,
+    @Default(.35) double backgroundShade,
+    @Default(.82) double backgroundCardOpacity,
     @Default(false) bool useHarmonyFont,
     @Default(false) bool invertTrayIcon,
   }) = _ThemeProps;
 
   factory ThemeProps.fromJson(Map<String, Object?> json) =>
       _$ThemePropsFromJson(json);
+
+  // Store an app-owned filename, never a picker path or a remote URL.
+  static String? readBackgroundImage(Object? value) =>
+      value is String && RegExp(r'^background-[0-9]+\.png$').hasMatch(value)
+      ? value
+      : null;
 
   factory ThemeProps.safeFromJson(Map<String, Object?>? json) {
     if (json == null) {
@@ -576,24 +635,30 @@ extension ScriptPropsExt on ScriptProps {
   /// stays small no matter how large the scripts are. Runs on every config
   /// load; a no-op once migrated (idempotent: all content already empty).
   Future<ScriptProps> externalize() async {
-    if (scripts.every((script) => script.content.isEmpty)) return this;
     final next = <Script>[];
+    var changed = false;
     for (final script in scripts) {
       if (script.content.isEmpty) {
-        next.add(script);
+        final checked = script.id == currentId
+            ? await script.refreshCompatibility()
+            : script;
+        next.add(checked);
+        changed |= !identical(checked, script);
         continue;
       }
       try {
         next.add(await script.writeContent(script.content));
+        changed = true;
       } catch (e) {
-        commonPrint.log('Failed to store script ${script.label}: $e');
+        commonPrint.log('Failed to store script: ${e.runtimeType}');
         next.add(script);
       }
     }
-    return copyWith(scripts: next);
+    return changed ? copyWith(scripts: next) : this;
   }
 }
 
+// `full` remains readable for existing backups and maps to custom merging.
 enum AggregateMode { nodePool, full, custom }
 
 enum AggregateScriptTiming { before, after }
@@ -603,7 +668,10 @@ abstract class AggregateProfile with _$AggregateProfile {
   const factory AggregateProfile({
     required String id,
     required String name,
+    String? profileId,
+    String? baseProfileId,
     @Default([]) List<String> memberIds,
+    @Default(true) bool hideSourceProfiles,
     AggregateMode? mode,
     AggregateScriptTiming? scriptTiming,
     bool? mergeNodes,
@@ -717,32 +785,195 @@ abstract class Config with _$Config {
       }
     } catch (_) {}
 
-    return Config.fromJson(json);
+    return Config.fromJson({
+      ...json,
+      'proxiesStyle': _recoverDisplayFields(
+        json['proxiesStyle'],
+        ProxiesStyle.fromJson,
+      ),
+      'windowProps': _recoverDisplayFields(
+        json['windowProps'],
+        WindowProps.fromJson,
+      ),
+    });
+  }
+}
+
+// Only display preferences may recover field by field. Invalid network,
+// subscription and script data must still fail validation rather than disappear.
+Map<String, dynamic>? _recoverDisplayFields(
+  Object? value,
+  Object Function(Map<String, dynamic>) decode,
+) {
+  if (value == null) return null;
+  if (value is! Map<String, dynamic>) return {};
+  try {
+    decode(value);
+    return value;
+  } catch (_) {
+    final recovered = <String, dynamic>{};
+    for (final entry in value.entries) {
+      try {
+        decode({entry.key: entry.value});
+        recovered[entry.key] = entry.value;
+      } catch (_) {
+        // Omission restores this field's model default, preserving its siblings.
+      }
+    }
+    return recovered;
   }
 }
 
 extension ConfigExt on Config {
+  AggregateProfile? aggregateForProfile(String? profileId) {
+    if (profileId == null) return null;
+    for (final aggregate in aggregates) {
+      if (aggregate.profileId == profileId) return aggregate;
+    }
+    return null;
+  }
+
+  /// Give each aggregate a normal selectable profile, keeping its source intact.
+  /// Existing named/legacy aggregates are migrated once and remain editable.
+  Config withAggregateProfiles() {
+    var nextAggregates = aggregates;
+    if (nextAggregates.isEmpty && profiles.any((p) => p.joinAggregate)) {
+      nextAggregates = [
+        AggregateProfile(
+          id: utils.uuidV4,
+          name: (appSetting.locale ?? '').startsWith('zh')
+              ? '订阅聚合'
+              : 'Aggregate',
+          baseProfileId: currentProfileId,
+          memberIds: profiles
+              .where((p) => p.joinAggregate)
+              .map((p) => p.id)
+              .toList(),
+        ),
+      ];
+    }
+    if (nextAggregates.isEmpty) return this;
+    final nextProfiles = [...profiles];
+    final oldAggregate =
+        currentAggregateId ??
+        (aggregates.isEmpty ? nextAggregates.first.id : null);
+    final updated = <AggregateProfile>[];
+    final sourceIds = <String>{
+      for (final aggregate in nextAggregates) ...[
+        if (aggregate.baseProfileId != null) aggregate.baseProfileId!,
+        ...aggregate.memberIds,
+      ],
+    };
+    final claimedIds = <String>{};
+    for (final aggregate in nextAggregates) {
+      final mode = aggregate.mode ?? aggregateMode;
+      final independent = aggregate.copyWith(
+        mode: mode == AggregateMode.full ? AggregateMode.custom : mode,
+        scriptTiming: AggregateScriptTiming.after,
+        mergeNodes: mode == AggregateMode.full
+            ? false
+            : aggregate.mergeNodes ?? aggregateMergeNodes,
+        mergeGroups: aggregate.mergeGroups ?? aggregateMergeGroups,
+        mergeRules: aggregate.mergeRules ?? aggregateMergeRules,
+        mergeRuleProviders:
+            aggregate.mergeRuleProviders ?? aggregateMergeRuleProviders,
+        mergeMemberScripts: false,
+        applyNodeOverrides:
+            aggregate.applyNodeOverrides ?? aggregateApplyNodeOverrides,
+        overrideData: aggregate.overrideData ?? aggregateOverrideData,
+      );
+      final existing = nextProfiles.getProfile(aggregate.profileId);
+      if (existing != null &&
+          RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(existing.id) &&
+          existing.url.isEmpty &&
+          !sourceIds.contains(existing.id) &&
+          claimedIds.add(existing.id)) {
+        final index = nextProfiles.indexOf(existing);
+        nextProfiles[index] = existing.copyWith(label: aggregate.name);
+        updated.add(independent);
+        continue;
+      }
+      final baseId =
+          aggregate.baseProfileId ??
+          (aggregateForProfile(currentProfileId) == null
+              ? currentProfileId
+              : currentAggregate?.baseProfileId);
+      final base = profiles.getProfile(baseId);
+      // Missing sources remain visible and repairable. Never reuse an imported
+      // ID as a path or turn a source subscription into a generated profile.
+      final id = utils.uuidV4;
+      claimedIds.add(id);
+      nextProfiles.add(
+        (base ?? Profile.normal()).copyWith(
+          id: id,
+          label: aggregate.name,
+          url: '',
+          portalUrl: '',
+          portalLabel: '',
+          portalSource: ProfilePortalSource.unset,
+          subscriptionInfo: null,
+          autoUpdate: false,
+          joinAggregate: false,
+          ageSecretKey: null,
+        ),
+      );
+      updated.add(independent.copyWith(profileId: id, baseProfileId: baseId));
+    }
+    final oldSelection = nextAggregates
+        .where((a) => a.id == oldAggregate)
+        .firstOrNull;
+    final active =
+        updated.where((a) => a.profileId == currentProfileId).firstOrNull ??
+        (oldSelection != null &&
+                (oldSelection.profileId == null ||
+                    oldSelection.profileId == currentProfileId)
+            ? updated.where((a) => a.id == oldAggregate).firstOrNull
+            : null);
+    return copyWith(
+      aggregateMode: aggregateMode == AggregateMode.full
+          ? AggregateMode.custom
+          : aggregateMode,
+      aggregateScriptTiming: AggregateScriptTiming.after,
+      aggregateMergeNodes: aggregateMode == AggregateMode.full
+          ? false
+          : aggregateMergeNodes,
+      aggregateMergeMemberScripts: false,
+      profiles: nextProfiles
+          .map((p) => p.copyWith(joinAggregate: false))
+          .toList(),
+      aggregates: updated,
+      currentAggregateId: active?.id,
+      currentProfileId: active?.profileId ?? currentProfileId,
+    );
+  }
+
   Profile? get currentProfile {
     return profiles.getProfile(currentProfileId);
   }
 
   AggregateProfile? get currentAggregate {
+    final selected = aggregateForProfile(currentProfileId);
+    if (selected != null) return selected;
     final id = currentAggregateId;
     if (id == null || id.isEmpty) return null;
     for (final aggregate in aggregates) {
-      if (aggregate.id == id) return aggregate;
+      if (aggregate.id == id && aggregate.profileId == null) return aggregate;
     }
     return null;
   }
 
-  AggregateMode get effectiveAggregateMode =>
-      currentAggregate?.mode ?? aggregateMode;
+  AggregateMode get effectiveAggregateMode {
+    final mode = currentAggregate?.mode ?? aggregateMode;
+    return mode == AggregateMode.full ? AggregateMode.custom : mode;
+  }
 
   AggregateScriptTiming get effectiveScriptTiming =>
-      currentAggregate?.scriptTiming ?? aggregateScriptTiming;
+      AggregateScriptTiming.after;
 
   bool get effectiveMergeNodes =>
-      currentAggregate?.mergeNodes ?? aggregateMergeNodes;
+      (currentAggregate?.mode ?? aggregateMode) == AggregateMode.full
+      ? false
+      : currentAggregate?.mergeNodes ?? aggregateMergeNodes;
 
   bool get effectiveMergeGroups =>
       currentAggregate?.mergeGroups ?? aggregateMergeGroups;
@@ -752,9 +983,6 @@ extension ConfigExt on Config {
 
   bool get effectiveMergeRuleProviders =>
       currentAggregate?.mergeRuleProviders ?? aggregateMergeRuleProviders;
-
-  bool get effectiveMergeMemberScripts =>
-      currentAggregate?.mergeMemberScripts ?? aggregateMergeMemberScripts;
 
   bool get effectiveApplyNodeOverrides =>
       currentAggregate?.applyNodeOverrides ?? aggregateApplyNodeOverrides;

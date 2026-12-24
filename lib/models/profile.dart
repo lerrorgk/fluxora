@@ -4,12 +4,13 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:fluxora/clash/core.dart';
-import 'package:fluxora/common/archive.dart'
-    show profileFilesLock, replaceDataFiles;
+import 'package:fluxora/common/archive.dart' show replaceDataFiles;
+import 'package:fluxora/common/atomic_file.dart';
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/common/data_path.dart';
 import 'package:fluxora/enum/enum.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
+import 'package:synchronized/synchronized.dart';
 
 import 'clash_config.dart';
 
@@ -32,12 +33,22 @@ abstract class SubscriptionInfo with _$SubscriptionInfo {
 
   factory SubscriptionInfo.formHString(String? info) {
     if (info == null) return const SubscriptionInfo();
-    final map = <String, int>{};
-    for (final field in info.split(';')) {
-      final separator = field.indexOf('=');
-      if (separator < 1) continue;
-      final value = int.tryParse(field.substring(separator + 1).trim());
-      if (value != null) map[field.substring(0, separator).trim()] = value;
+    final list = info.split(';');
+    Map<String, int?> map = {};
+    for (final i in list) {
+      final keyValue = i.trim().split('=');
+      if (keyValue.length != 2) continue;
+      final key = keyValue[0].trim();
+      final raw = keyValue[1].trim();
+      final numeric = num.tryParse(raw);
+      if (numeric == null ||
+          !numeric.isFinite ||
+          numeric < 0 ||
+          numeric > 0x7fffffffffffffff ||
+          (key == 'expire' && numeric > 8640000000000)) {
+        continue;
+      }
+      map[key] = numeric.toInt();
     }
     return SubscriptionInfo(
       upload: map['upload'] ?? 0,
@@ -46,15 +57,23 @@ abstract class SubscriptionInfo with _$SubscriptionInfo {
       expire: map['expire'] ?? 0,
     );
   }
+
+  static SubscriptionInfo? fromHeaderOrPrevious(
+    String? info, {
+    SubscriptionInfo? previous,
+  }) {
+    if (info?.trim().isNotEmpty != true) return previous;
+    return SubscriptionInfo.formHString(info);
+  }
 }
 
 extension SubscriptionInfoExtension on SubscriptionInfo {
   String? get expireDesc {
     if (expire > 0) {
-      final expireDate =
-          DateTime.fromMillisecondsSinceEpoch(expire * 1000).show;
-      final isExpired =
-          expire * 1000 < DateTime.now().millisecondsSinceEpoch;
+      final expireDate = DateTime.fromMillisecondsSinceEpoch(
+        expire * 1000,
+      ).show;
+      final isExpired = expire * 1000 < DateTime.now().millisecondsSinceEpoch;
       return isExpired
           ? '${appLocalizations.expired} · $expireDate'
           : expireDate;
@@ -88,7 +107,11 @@ abstract class Profile with _$Profile {
     @Default(true) bool useScriptOverride,
     String? scriptId,
     String? ageSecretKey,
-    @JsonKey(name: 'group-switches') @Default({}) Map<String, bool> groupSwitches,
+    @Default(false) bool skipCertVerify,
+    String? userAgent,
+    @JsonKey(name: 'group-switches')
+    @Default({})
+    Map<String, bool> groupSwitches,
 
     /// 是否参与多订阅聚合。
     ///
@@ -103,7 +126,11 @@ abstract class Profile with _$Profile {
   factory Profile.fromJson(Map<String, Object?> json) =>
       _$ProfileFromJson(json);
 
-  factory Profile.normal({String? label, String url = '', String? ageSecretKey}) {
+  factory Profile.normal({
+    String? label,
+    String url = '',
+    String? ageSecretKey,
+  }) {
     return Profile(
       label: label,
       url: url,
@@ -147,6 +174,18 @@ abstract class OverrideRule with _$OverrideRule {
 }
 
 extension OverrideRuleExt on OverrideRule {
+  /// Keep the edited rule's priority; additional entries follow it in order.
+  OverrideRule upsertRules(List<Rule> replacements) {
+    if (replacements.isEmpty) return this;
+    return updateRules((rules) {
+      final index = rules.indexWhere(
+        (rule) => rule.id == replacements.first.id,
+      );
+      if (index < 0) return [...replacements, ...rules];
+      return [...rules.take(index), ...replacements, ...rules.skip(index + 1)];
+    });
+  }
+
   List<Rule> get rules => switch (type == OverrideRuleType.override) {
     true => overrideRules,
     false => addedRules,
@@ -168,6 +207,10 @@ extension ProfilesExt on List<Profile> {
 }
 
 extension ProfileExtension on Profile {
+  // Refreshes and edits share the final version check and file replacement.
+  // Network downloads and Core validation do not hold the publication lock.
+  static final _publishLocks = <String, Lock>{};
+
   ProfileType get type =>
       url.isEmpty == true ? ProfileType.file : ProfileType.url;
 
@@ -186,8 +229,7 @@ extension ProfileExtension on Profile {
   Profile withSubscriptionPortalHeader(String? header) {
     final normalized = header?.trim() ?? '';
     final adopt =
-        portalSource != ProfilePortalSource.manual &&
-        normalized.isSafeWebUrl;
+        portalSource != ProfilePortalSource.manual && normalized.isSafeWebUrl;
     if (!adopt) return this;
     return copyWith(
       portalUrl: normalized,
@@ -211,15 +253,30 @@ extension ProfileExtension on Profile {
   }
 
   Future<int> get profileLastModified async {
-    final file = await getFile();
-    return (await file.lastModified()).microsecondsSinceEpoch;
+    final file = File(await appPath.getProfilePath(id));
+    if (!await file.exists()) return 0;
+    return (await file.stat()).modified.microsecondsSinceEpoch;
+  }
+
+  Future<void> checkAndUpdate() async {
+    final isExists = await check();
+    if (!isExists) {
+      if (url.isNotEmpty) {
+        await update();
+      }
+    }
   }
 
   Future<Profile> update({
+    bool validate = true,
     bool Function()? canCommit,
     Future<String> Function(String)? mergeManualNodes,
   }) async {
-    final response = await request.getFileResponseForUrl(url);
+    final response = await request.getFileResponseForUrl(
+      url,
+      skipCertVerify: skipCertVerify,
+      userAgent: userAgent,
+    );
     if (canCommit?.call() == false) return this;
     final disposition = response.headers['content-disposition']?.firstOrNull;
     final userinfo = response.headers['subscription-userinfo']?.firstOrNull;
@@ -227,49 +284,90 @@ extension ProfileExtension on Profile {
         ?.trim();
     final updated = withSubscriptionPortalHeader(portalHeader).copyWith(
       label: label ?? utils.getFileNameForDisposition(disposition) ?? id,
-      subscriptionInfo: SubscriptionInfo.formHString(userinfo),
+      subscriptionInfo: SubscriptionInfo.fromHeaderOrPrevious(
+        userinfo,
+        previous: subscriptionInfo,
+      ),
     );
-    var content = await _validatedContent(utf8.decode(response.data));
-    return profileFilesLock.synchronized(() async {
-      if (canCommit?.call() == false) return this;
-      if (mergeManualNodes != null) {
-        final merged = await mergeManualNodes(content);
-        if (merged != content) content = await _validatedContent(merged);
+    var content = await updated._prepareContent(
+      utf8.decode(response.data),
+      validate: validate,
+      logLabel: 'Subscription',
+    );
+    if (canCommit?.call() == false) return this;
+    if (mergeManualNodes != null) {
+      final merged = await mergeManualNodes(content);
+      if (merged != content) {
+        content = await updated._prepareContent(
+          merged,
+          validate: validate,
+          logLabel: 'Subscription',
+        );
       }
-      return updated._writeContent(content, canCommit: canCommit);
-    });
+    }
+    return updated._writePreparedContent(
+      content,
+      canCommit: canCommit,
+      fallback: this,
+    );
   }
 
   Future<Profile> saveFile(
     Uint8List bytes, {
+    bool validate = true,
     bool Function()? canCommit,
   }) async {
-    final content = await _validatedContent(utf8.decode(bytes));
-    return profileFilesLock.synchronized(
-      () => _writeContent(content, canCommit: canCommit),
+    return _saveContent(
+      utf8.decode(bytes),
+      validate: validate,
+      logLabel: 'Subscription',
+      canCommit: canCommit,
     );
   }
 
   Future<Profile> saveFileWithString(
     String value, {
+    bool validate = true,
+    Future<void> Function()? beforeWrite,
+    List<Map<String, dynamic>>? manualNodes,
+  }) => _saveContent(
+    value,
+    validate: validate,
+    logLabel: 'Profile',
+    beforeWrite: beforeWrite,
+    manualNodes: manualNodes,
+  );
+
+  Future<Profile> _saveContent(
+    String rawContent, {
+    required bool validate,
+    required String logLabel,
+    Future<void> Function()? beforeWrite,
+    bool Function()? canCommit,
     List<Map<String, dynamic>>? manualNodes,
   }) async {
-    final content = await _validatedContent(value);
-    return profileFilesLock.synchronized(() async {
-      if (manualNodes == null) return _writeContent(content);
-      checkedDataPathSegment(id);
-      await replaceDataFiles(await appPath.homeDirPath, [
-        MapEntry('$profilesDirectoryName/$id.yaml', utf8.encode(content)),
-        MapEntry('manual_proxies_$id.json', utf8.encode(jsonEncode(manualNodes))),
-      ]);
-      return copyWith(lastUpdateDate: DateTime.now());
-    });
+    final content = await _prepareContent(
+      rawContent,
+      validate: validate,
+      logLabel: logLabel,
+    );
+    return _writePreparedContent(
+      content,
+      beforeWrite: beforeWrite,
+      canCommit: canCommit,
+      manualNodes: manualNodes,
+    );
   }
 
-  Future<String> _validatedContent(String content) async {
-    if (content.trim().isEmpty) {
+  Future<String> _prepareContent(
+    String rawContent, {
+    required bool validate,
+    required String logLabel,
+  }) async {
+    if (validate && rawContent.trim().isEmpty) {
       throw const FormatException('Subscription is empty');
     }
+    var content = rawContent;
     final key = ageSecretKey;
     if (key != null && key.isNotEmpty) {
       try {
@@ -280,41 +378,73 @@ extension ProfileExtension on Profile {
       } catch (_) {}
     }
     content = utils.patchYamlConfig(content);
-    final message = await clashCore.validateConfig(
+    final normalized = await normalizeDuplicateProxyNames(
       content,
-      ageSecretKey: ageSecretKey,
+      requireConfig: !validate,
     );
-    if (message.isEmpty) return content;
-    final patched = utils.patchValidateConfig(content);
-    if (patched != content &&
-        (await clashCore.validateConfig(
-          patched,
-          ageSecretKey: ageSecretKey,
-        )).isEmpty) {
-      return patched;
+    content = normalized.content;
+    if (normalized.renamedCount > 0) {
+      commonPrint.log(
+        '[$logLabel] assigned unique names to '
+        '${normalized.renamedCount} duplicate proxy nodes',
+      );
     }
-    throw message;
+    if (validate) {
+      final message = await clashCore.validateConfig(
+        content,
+        ageSecretKey: ageSecretKey,
+      );
+      if (message.isNotEmpty) {
+        final patched = await repairDefaultProxyYaml(
+          utils.patchValidateConfig(content),
+        );
+        if (patched != content) {
+          final patchedMessage = await clashCore.validateConfig(
+            patched,
+            ageSecretKey: ageSecretKey,
+          );
+          if (patchedMessage.isEmpty) {
+            content = patched;
+          } else {
+            throw message;
+          }
+        } else {
+          throw message;
+        }
+      }
+    }
+    return content;
   }
 
-  Future<Profile> _writeContent(
+  Future<Profile> _writePreparedContent(
     String content, {
+    Future<void> Function()? beforeWrite,
     bool Function()? canCommit,
+    List<Map<String, dynamic>>? manualNodes,
+    Profile? fallback,
   }) async {
-    final path = await appPath.getProfilePath(id);
-    final temporary = File('$path.${utils.uuidV4}.tmp');
-    await temporary.parent.create(recursive: true);
-    var published = false;
+    final file = File(await appPath.getProfilePath(id));
+    final lock = _publishLocks.putIfAbsent(id, Lock.new);
     try {
-      await temporary.writeAsString(content, flush: true);
-      // Keep the final stale-request check and the rename in one isolate turn.
-      if (canCommit?.call() == false) return this;
-      temporary.renameSync(path);
-      published = true;
-      return copyWith(lastUpdateDate: DateTime.now());
+      return await lock.synchronized(() async {
+        if (canCommit?.call() == false) return fallback ?? this;
+        if (beforeWrite != null) await beforeWrite();
+        if (manualNodes != null) {
+          checkedDataPathSegment(id);
+          await replaceDataFiles(await appPath.homeDirPath, [
+            MapEntry('$profilesDirectoryName/$id.yaml', utf8.encode(content)),
+            MapEntry(
+              'manual_proxies_$id.json',
+              utf8.encode(jsonEncode(manualNodes)),
+            ),
+          ]);
+        } else {
+          await writeTextAtomically(file, content);
+        }
+        return copyWith(lastUpdateDate: DateTime.now());
+      });
     } finally {
-      if (!published && await temporary.exists()) {
-        await temporary.delete();
-      }
+      if (!lock.locked) _publishLocks.remove(id);
     }
   }
 }

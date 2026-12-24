@@ -27,36 +27,40 @@ float roundedRectDistance(vec2 p, vec2 halfExtent, float radius) {
 
 void main() {
   vec2 uv = FlutterFragCoord().xy / u_size;
-  // The viewport may clip a scrolled lens. Sample only the texture the engine
-  // supplied, keeping the rounded geometry on the same pixel scale.
+  // A backdrop capture can extend beyond the widget. Keep optical edges at
+  // the capture boundary; the foreground painter draws the actual card rim.
   float pixelsPerUnit = u_size.x / max(u_extent.x, 1.0);
-  vec2 halfExtent = min(u_size / pixelsPerUnit, u_extent) * 0.5;
+  vec2 halfExtent = u_size / pixelsPerUnit * 0.5;
   vec2 p = (uv - 0.5) * u_size / pixelsPerUnit;
   float radius = min(u_radius, min(halfExtent.x, halfExtent.y));
-  float distance = roundedRectDistance(p, halfExtent, radius);
-  vec2 x = vec2(2.0, 0.0);
-  vec2 y = vec2(0.0, 2.0);
-  vec2 normal = vec2(
-    roundedRectDistance(p + x, halfExtent, radius) - roundedRectDistance(p - x, halfExtent, radius),
-    roundedRectDistance(p + y, halfExtent, radius) - roundedRectDistance(p - y, halfExtent, radius)
-  ) * 0.25;
+  float inset = -roundedRectDistance(p, halfExtent, radius);
+  vec2 q = abs(p) - halfExtent + radius;
+  vec2 corner = max(q, 0.0);
+  float cornerLength = length(corner);
+  vec2 normal = sign(p) * (cornerLength > 0.0
+      ? corner / cornerLength
+      : (q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0)));
   // A clipped capture has no reliable vertical centre for the lens.
   float coverage = u_size.y / max(u_extent.y * pixelsPerUnit, 1.0);
-  float rim = exp(-abs(distance) / (4.0 + 5.0 * u_strength))
+  // Build displacement inside the bevel and ease it out across the face.
+  // Leaving the silhouette undistorted avoids sampling along a hard clip.
+  float depth = min(halfExtent.x, halfExtent.y);
+  float bevel = min(3.0 + 5.0 * u_strength, depth * 0.48);
+  float rim = smoothstep(0.0, bevel, inset)
+      * (1.0 - smoothstep(bevel, max(bevel + 0.001, depth * 0.9), inset))
       * smoothstep(0.82, 0.99, coverage);
   vec2 pixel = pixelsPerUnit / u_size;
-  vec2 refracted = uv - normal * rim * u_strength * 8.0 * pixel;
+  vec2 refracted = uv + normal * rim * u_strength * 12.0 * pixel;
 
-  // One pass avoids mismatched blur and refraction bounds while softening text.
-  vec2 spread = (1.0 + 3.0 * (1.0 - u_clarity)) * pixel;
-  vec2 dx = vec2(spread.x, 0.0);
-  vec2 dy = vec2(0.0, spread.y);
-  vec4 color = sampleBackdrop(refracted) * 0.40;
-  color += sampleBackdrop(refracted + dx) * 0.15;
-  color += sampleBackdrop(refracted - dx) * 0.15;
-  color += sampleBackdrop(refracted + dy) * 0.15;
-  color += sampleBackdrop(refracted - dy) * 0.15;
-  vec3 rgb = mix(color.rgb / max(color.a, 0.0001), u_tint, 0.24 - 0.20 * u_clarity);
+  // The native Gaussian filter smooths this result without duplicating strokes.
+  vec4 color = sampleBackdrop(refracted);
+  vec3 rgb = mix(color.rgb / max(color.a, 0.0001), u_tint, 0.18 - 0.12 * u_clarity);
+  float coverageMask = smoothstep(0.82, 0.99, coverage);
+  float edgeShade = 1.0 - smoothstep(0.0, 1.25, inset);
+  float bevelLight = smoothstep(0.0, 0.8, inset)
+      * (1.0 - smoothstep(4.5, 6.0, inset));
+  edgeShade *= coverageMask;
+  bevelLight *= coverageMask;
   // Protect foreground contrast when bright/dark content passes underneath.
   vec3 linear = pow(max(rgb, 0.0), vec3(2.2));
   float luminance = dot(linear, vec3(0.2126, 0.7152, 0.0722));
@@ -64,11 +68,14 @@ void main() {
     float shoulder = 0.10 + 0.10 * (1.0 - exp(-(luminance - 0.10) * 2.0));
     linear *= shoulder / luminance;
   } else if (u_dark < 0.5) {
-    float minimum = 0.86 - 0.23 * u_clarity;
+    float minimum = 0.86 - 0.48 * u_clarity;
     if (luminance < minimum) {
       linear = mix(linear, vec3(1.0), (minimum - luminance) / max(1.0 - luminance, 0.001));
     }
   }
   rgb = pow(linear, vec3(1.0 / 2.2));
+  rgb *= 1.0 - edgeShade * (u_dark > 0.5 ? 0.075 : 0.055);
+  rgb += vec3(1.0) * bevelLight * (u_dark > 0.5 ? 0.075 : 0.085)
+      * (0.45 + 0.55 * u_strength);
   fragColor = vec4(rgb * color.a, color.a);
 }

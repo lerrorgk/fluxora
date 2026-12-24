@@ -892,7 +892,6 @@ extension _ControlRpcExtended on ControlRpcService {
     _RpcFlags flags,
   ) async {
     final controller = _requireController();
-    final ref = controller.ref;
     final profile = _resolveTargetProfile(params);
     final nodeName = ControlRpcService._requireString(params, 'node');
     final clear = params['clear'] == true;
@@ -1012,7 +1011,6 @@ extension _ControlRpcExtended on ControlRpcService {
     _RpcFlags flags,
   ) async {
     final controller = _requireController();
-    final ref = controller.ref;
     final profile = _resolveTargetProfile(params);
     await profileChainManager.init();
 
@@ -1190,7 +1188,9 @@ extension _ControlRpcExtended on ControlRpcService {
         'mergeGroups': config.effectiveMergeGroups,
         'mergeRules': config.effectiveMergeRules,
         'mergeRuleProviders': config.effectiveMergeRuleProviders,
-        'mergeMemberScripts': config.effectiveMergeMemberScripts,
+        'mergeMemberScripts':
+            config.currentAggregate?.mergeMemberScripts ??
+            config.aggregateMergeMemberScripts,
         'applyNodeOverrides': config.effectiveApplyNodeOverrides,
       },
       'globalDefaults': {
@@ -1699,9 +1699,18 @@ extension _ControlRpcExtended on ControlRpcService {
     }
 
     final bytes = await file.readAsBytes();
+    final String content;
+    try {
+      content = utf8.decode(bytes);
+    } on FormatException {
+      throw const ControlRpcException(
+        'INVALID_VALUE',
+        'Provider file must be valid UTF-8 text',
+      );
+    }
     final msg = await clashCore.sideLoadExternalProvider(
       providerName: name,
-      data: bytes,
+      data: content,
     );
     if (msg.isNotEmpty) {
       throw ControlRpcException('PROVIDER_SIDELOAD_FAILED', msg);
@@ -2917,10 +2926,10 @@ extension _ControlRpcExtended on ControlRpcService {
       };
     }
 
-    final rawZip = await controller.backupData();
-    final payload = encrypted
-        ? await BackupCrypto.encrypt(Uint8List.fromList(rawZip), password)
-        : rawZip;
+    final payload = await controller.backupData(
+      password: encrypted ? password : null,
+      allowUnencryptedSensitiveContent: !encrypted,
+    );
     if (payload.length > _maxBackupBytes) {
       throw const ControlRpcException(
         'INVALID_VALUE',
@@ -3172,15 +3181,12 @@ extension _ControlRpcExtended on ControlRpcService {
       };
     }
 
-    final bytes = await controller.backupData();
-    final uploadBytes = encrypted
-        ? await BackupCrypto.encrypt(Uint8List.fromList(bytes), password)
-        : Uint8List.fromList(bytes);
-    final client = DAVClient(dav);
-    final ok = await client.backup(
-      Uint8List.fromList(bytes),
+    final uploadBytes = await controller.backupData(
       password: encrypted ? password : null,
+      allowUnencryptedSensitiveContent: !encrypted,
     );
+    final client = DAVClient(dav);
+    final ok = await client.backup(uploadBytes);
     if (!ok) {
       throw const ControlRpcException(
         'WEBDAV_BACKUP_FAILED',

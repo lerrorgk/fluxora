@@ -150,6 +150,7 @@ class ClashService extends ClashHandlerInterface {
   Future<bool> abortFailedStartForTest({required bool viaHelper}) =>
       _abortFailedStart(viaHelper: viaHelper);
   bool _isDestroying = false;
+  bool _isShuttingDownCore = false;
 
   /// Set once [destroy] has run and **never cleared**.
   ///
@@ -161,11 +162,27 @@ class ClashService extends ClashHandlerInterface {
 
   Process? process;
 
+  bool _bridgeClosed = false;
+
+  bool get usesHelper =>
+      _coreStartedViaHelper &&
+      !_isDestroying &&
+      !isStarting &&
+      !_bridgeClosed &&
+      socketCompleter.isCompleted;
+
   @override
-  bool get hasLiveProcess => process != null ||
-      (_coreStartedViaHelper && !_isDestroying && socketCompleter.isCompleted);
+  bool get hasLiveProcess => process != null || usesHelper;
+
+  /// Passive statistics reads may only use an already attached transport.
+  bool get hasReadyTransport =>
+      !_isDestroying &&
+      !isStarting &&
+      !_bridgeClosed &&
+      socketCompleter.isCompleted;
 
   Completer<void>? _restartCompleter;
+  final _requestConnections = <String, Completer<Socket>>{};
 
   TransportType _transportType = TransportType.unixSocket;
   String? _socketPath;
@@ -211,7 +228,10 @@ class ClashService extends ClashHandlerInterface {
   /// `ClashService` (`core.dart:68`), which binds `%TEMP%\Fluxora_<n>.sock` and
   /// never unlinks it, because nothing under `test/` calls `destroy()`.
   /// See `PHASE_06_8_R7_6_SOCKET_LIFECYCLE_AUDIT_REPORT.md`.
-  static bool skipTransportForTest = false;
+  // Also covers standalone Flutter fixtures without test/flutter_test_config.
+  // Transport lifecycle tests can opt in before constructing the singleton.
+  static bool skipTransportForTest =
+      kDebugMode && Platform.environment['FLUTTER_TEST'] == 'true';
 
   /// Test-only: bind the socket for real but stop before spawning the core.
   ///
@@ -396,25 +416,42 @@ class ClashService extends ClashHandlerInterface {
     runZonedGuarded(
       () async {
         await for (final socket in server) {
+          if (_teardownRequested ||
+              _isDestroying ||
+              !identical(server, _server)) {
+            socket.destroy();
+            continue;
+          }
           await _destroySocket();
+          if (_teardownRequested ||
+              _isDestroying ||
+              !identical(server, _server)) {
+            socket.destroy();
+            continue;
+          }
           final connection = socketCompleter;
           connection.complete(socket);
+          _bridgeClosed = false;
 
           socket
               .transform(FrameDecoderTransformer())
               .listen(
                 (data) {
+                  if (!identical(connection, socketCompleter) ||
+                      _bridgeClosed) {
+                    return;
+                  }
                   handleResult(ActionResult.fromJson(json.decode(data)));
                 },
                 onError: (error) {
+                  _retireConnection(connection);
+                  socket.destroy();
                   if (_isDestroying || globalState.isExiting) return;
                   commonPrint.log('Frame decode error: $error');
                 },
                 onDone: () {
-                  if (identical(connection, socketCompleter)) {
-                    socketCompleter = Completer<Socket>();
-                    socket.destroy();
-                  }
+                  _retireConnection(connection);
+                  socket.destroy();
                   commonPrint.log('Socket connection closed');
                 },
               );
@@ -428,7 +465,8 @@ class ClashService extends ClashHandlerInterface {
   }
 
   @override
-  Future<void> reStart() async {
+  Future<void> reStart({bool requireHelper = false}) async {
+    if (_teardownRequested) throw StateError('ClashService was destroyed');
     final completer = Completer<void>();
     final previous = _restartCompleter;
     _restartCompleter = completer;
@@ -440,7 +478,7 @@ class ClashService extends ClashHandlerInterface {
     try {
       // Perform a real restart so every caller is guaranteed to see a fresh
       // core after this call returns. Queued calls will run sequentially.
-      await _doRestart();
+      await _doRestart(requireHelper: requireHelper);
       lastStartFailure = null;
     } catch (e) {
       // P9-S04 — the single funnel for every start path, so the failure is
@@ -467,7 +505,7 @@ class ClashService extends ClashHandlerInterface {
     }
   }
 
-  Future<void> _doRestart() async {
+  Future<void> _doRestart({required bool requireHelper}) async {
     isStarting = true;
     _isDestroying = false;
     // P9-S07 — a helper-owned core has no `Process` handle, so the kill below
@@ -510,6 +548,7 @@ class ClashService extends ClashHandlerInterface {
     }
 
     socketCompleter = Completer();
+    _bridgeClosed = false;
 
     // A previous `shutdown()` released the listener. Handing the core a path
     // whose file is gone and whose listener is closed would make its
@@ -610,9 +649,10 @@ class ClashService extends ClashHandlerInterface {
         // The helper refused the start. The claim is **not** granted: the
         // fallback below runs the core under the user's own token, and nothing
         // in this process may believe a SYSTEM-owned core is running.
-        commonPrint.log(
-          'Helper start core failed, falling back to normal mode',
-        );
+        commonPrint.log('Helper failed to start the core');
+      }
+      if (requireHelper) {
+        throw StateError(appLocalizations.tunEnableRequireAdmin);
       }
     }
 
@@ -657,33 +697,31 @@ class ClashService extends ClashHandlerInterface {
   @visibleForTesting
   static Duration coreReadyTimeout = const Duration(seconds: 5);
 
-  /// P9B-D2 — a core that never connects is a **failure**, not a log line.
-  ///
-  /// This used to swallow the timeout and return normally, so `_doRestart()`
-  /// reported a successful start while `socketCompleter` was still pending. The
-  /// fault then surfaced 5–30 s later as an unrelated IPC timeout. It now
-  /// returns `false` and the caller turns that into a thrown error.
-  Future<bool> _waitForCoreReady() async {
-    try {
-      await socketCompleter.future.timeout(coreReadyTimeout);
-      return true;
-    } catch (_) {
-      commonPrint.log(
-        'Core ready timeout after ${coreReadyTimeout.inMilliseconds} ms',
-      );
-      return false;
-    }
-  }
-
-  /// Fails the start when the core never becomes ready, and resets
-  /// [isStarting] on the way out so the next attempt is not blocked.
+  /// A direct child that exits cannot connect later. Race its exit with this
+  /// attempt's socket, retaining ownership for the caller's confirmed cleanup.
+  /// Helper-owned children have no Process handle and keep the socket deadline.
   Future<void> _ensureCoreReadyOrThrow() async {
-    if (await _waitForCoreReady()) return;
-    isStarting = false;
-    throw StateError(
-      'Core did not become ready within '
-      '${coreReadyTimeout.inMilliseconds} ms',
-    );
+    final connection = socketCompleter;
+    final child = process;
+    try {
+      await Future.any<void>([
+        connection.future.then<void>((_) {}),
+        if (child != null)
+          child.exitCode.then<void>((code) {
+            throw StateError('Core exited before readiness (code $code)');
+          }),
+      ]).timeout(
+        coreReadyTimeout,
+        onTimeout: () => throw StateError(
+          'Core did not become ready within '
+          '${coreReadyTimeout.inMilliseconds} ms',
+        ),
+      );
+    } catch (error) {
+      isStarting = false;
+      commonPrint.log('Core startup readiness failed: $error');
+      rethrow;
+    }
   }
 
   /// Test seam: drives the real readiness gate without spawning a core.
@@ -792,39 +830,81 @@ class ClashService extends ClashHandlerInterface {
   destroy() async {
     _isDestroying = true;
     _teardownRequested = true;
+    _failRequests(callbackCompleterMap.keys.toList());
     // Acts on the ownership token, not on `serverCompleter`: awaiting a bind
     // that never completes used to hang destroy() forever, and awaiting one
     // that failed would rethrow the bind error out of a teardown path.
-    await _releaseOwnedSocket();
+    try {
+      await _destroySocket();
+    } finally {
+      await _releaseOwnedSocket();
+    }
     return true;
   }
 
   @override
-  Future<void> sendMessage(String message) async {
-    if (_isDestroying || globalState.isExiting) {
-      return;
+  Future<void> sendMessage(String message) => _sendMessage(message);
+
+  @override
+  Future<void> sendRequest(String id, String message) =>
+      _sendMessage(message, requestId: id);
+
+  @override
+  void onRequestFinished(String id) => _requestConnections.remove(id);
+
+  Future<void> _sendMessage(String message, {String? requestId}) async {
+    if (_isDestroying ||
+        (globalState.isExiting && !_isShuttingDownCore) ||
+        _teardownRequested) {
+      throw StateError('Core transport is shutting down');
     }
-    final socket = await socketCompleter.future;
-    try {
-      final frame = FrameCodec.encode(message);
-      socket.add(frame);
-    } on SocketException catch (e) {
-      if (_isDestroying || globalState.isExiting || isStarting) {
-        commonPrint.log(
-          'Ignored message send on closed socket during transition: $e',
-        );
-        return;
-      }
-      rethrow;
-    } on StateError catch (e) {
-      if (_isDestroying || globalState.isExiting || isStarting) {
-        commonPrint.log(
-          'Ignored message send on closed socket during transition: $e',
-        );
-        return;
-      }
-      rethrow;
+    // Restart replaces socketCompleter. Reading it before the restart settles
+    // leaves this request waiting on a future no connection will ever complete.
+    while (_restartCompleter != null) {
+      await _restartCompleter!.future;
     }
+    if (_isDestroying || (globalState.isExiting && !_isShuttingDownCore)) {
+      throw StateError('Core transport is shutting down');
+    }
+    final failure = lastStartFailure;
+    if (failure != null) throw failure;
+    if (_bridgeClosed) throw StateError('Core transport is disconnected');
+    final connection = socketCompleter;
+    final socket = await connection.future.timeout(coreReadyTimeout);
+    if (_isDestroying ||
+        (globalState.isExiting && !_isShuttingDownCore) ||
+        _teardownRequested ||
+        _bridgeClosed ||
+        !identical(connection, socketCompleter) ||
+        _restartCompleter != null) {
+      throw StateError('Core transport changed before the request was sent');
+    }
+    if (requestId != null) {
+      final pending = callbackCompleterMap[requestId];
+      if (pending == null || pending.isCompleted) return;
+      _requestConnections[requestId] = connection;
+    }
+    socket.add(FrameCodec.encode(message));
+  }
+
+  void _failRequests(Iterable<String> ids) {
+    for (final id in ids) {
+      _requestConnections.remove(id);
+      final pending = callbackCompleterMap[id];
+      if (pending != null && !pending.isCompleted) {
+        pending.completeError(StateError('Core transport is disconnected'));
+      }
+    }
+  }
+
+  void _retireConnection(Completer<Socket> connection) {
+    if (identical(connection, socketCompleter)) _bridgeClosed = true;
+    // Calls waiting for a new restart have not been sent on this connection.
+    // Only fail its own RPCs; an old onDone must not affect the replacement.
+    _failRequests([
+      for (final entry in _requestConnections.entries)
+        if (identical(entry.value, connection)) entry.key,
+    ]);
   }
 
   Future<void> _deleteSocketFile() async {
@@ -866,30 +946,58 @@ class ClashService extends ClashHandlerInterface {
   }
 
   Future<void> _destroySocket() async {
-    if (socketCompleter.isCompleted) {
-      final previous = socketCompleter;
-      socketCompleter = Completer();
-      (await previous.future).destroy();
-    }
+    final previous = socketCompleter;
+    if (!previous.isCompleted) return;
+    _retireConnection(previous);
+    socketCompleter = Completer();
+    // Retire the generation before closing it, so its onDone cannot mark a
+    // replacement connection dead. Pending writes on a retired IPC transport
+    // cannot be delivered reliably and must not hold stop/restart indefinitely.
+    final lastSocket = await previous.future;
+    lastSocket.destroy();
   }
 
   @override
   shutdown() async {
-    _isDestroying = true;
-    if (system.isWindows && _coreStartedViaHelper) {
-      // P9-S06 — only the instance that got its core started *through* the
-      // helper may stop it. The helper owns one global core, so a direct
-      // `Process.start` instance that sent `core.stop` would kill someone
-      // else's.
-      await _stopHelperCore();
+    if (!_isDestroying && !_bridgeClosed && socketCompleter.isCompleted) {
+      _isShuttingDownCore = true;
+      try {
+        if (!await invoke<bool>(
+          method: ActionMethod.shutdown,
+          timeout: const Duration(seconds: 5),
+        )) {
+          commonPrint.log('Core shutdown was not acknowledged');
+        }
+      } catch (e) {
+        commonPrint.log('Core shutdown failed: $e');
+      } finally {
+        _isShuttingDownCore = false;
+      }
     }
-    await _destroySocket();
-    process?.kill();
-    process = null;
-    // Closing the listener is what makes the socket file removable: on Windows
-    // `ServerSocket.close()` does not unlink it. Only the listener this
-    // instance actually bound is closed and unlinked.
-    await _releaseOwnedSocket();
+    _isDestroying = true;
+    _failRequests(callbackCompleterMap.keys.toList());
+    try {
+      if (system.isWindows && _coreStartedViaHelper) {
+        // Only release the claim after the owner confirms the process exited.
+        if (!await _stopHelperCore()) {
+          throw StateError('Helper core shutdown was not confirmed');
+        }
+        _coreStartedViaHelper = false;
+      }
+      final launched = process;
+      if (launched != null) {
+        if (!await _reapDirectCore(launched)) {
+          throw StateError('Core process shutdown was not confirmed');
+        }
+        process = null;
+      }
+    } finally {
+      try {
+        await _destroySocket();
+      } finally {
+        await _releaseOwnedSocket();
+      }
+    }
     return true;
   }
 

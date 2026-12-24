@@ -97,7 +97,7 @@ void main() {
       expect(latency(), 42);
       controller.setDelay(timeout);
       controller.setDelay(measured, background: true);
-      expect(latency(), -1);
+      expect(latency(), 42);
 
       final otherUrl = '$testUrl?fixture=1';
       controller.setDelay(measured.copyWith(url: otherUrl), background: true);
@@ -107,11 +107,70 @@ void main() {
     },
   );
 
+  testWidgets('one background timeout keeps the last good latency', (
+    tester,
+  ) async {
+    await pump(tester);
+    final good = Delay(url: testUrl, name: 'auto-node', value: 140);
+    final timeout = good.copyWith(value: -1);
+
+    controller.setDelay(good, background: true);
+    controller.setDelay(timeout, background: true);
+    expect(ref.read(delayDataSourceProvider)[testUrl]?['auto-node'], 140);
+
+    controller.setDelay(timeout, background: true);
+    expect(ref.read(delayDataSourceProvider)[testUrl]?['auto-node'], -1);
+
+    controller.setDelay(good.copyWith(value: 155), background: true);
+    controller.setDelay(timeout, background: true);
+    expect(ref.read(delayDataSourceProvider)[testUrl]?['auto-node'], 155);
+  });
+
+  testWidgets(
+    'successful health check recovers manual timeout without restarting',
+    (tester) async {
+      await pump(tester);
+      final sample = Delay(url: testUrl, name: 'recovered-node', value: -1);
+      controller.setDelay(sample);
+      controller.setDelay(sample.copyWith(value: 305), background: true);
+      expect(
+        ref.read(delayDataSourceProvider)[testUrl]?['recovered-node'],
+        305,
+      );
+      // A newer manual attempt still owns the in-flight display and its result.
+      controller.setDelay(sample.copyWith(value: 0));
+      controller.setDelay(sample.copyWith(value: 314), background: true);
+      expect(ref.read(delayDataSourceProvider)[testUrl]?['recovered-node'], 0);
+      controller.setDelay(sample.copyWith(value: 289));
+      controller.setDelay(sample, background: true);
+      expect(
+        ref.read(delayDataSourceProvider)[testUrl]?['recovered-node'],
+        289,
+      );
+    },
+  );
+
+  testWidgets('a fresh startup probe can recover a previously timed out node', (
+    tester,
+  ) async {
+    await pump(tester);
+    final timeout = Delay(url: testUrl, name: 'recovered-node', value: -1);
+    controller.setDelay(timeout);
+    controller.setDelay(timeout.copyWith(value: 85), startup: true);
+    expect(ref.read(delayDataSourceProvider)[testUrl]?['recovered-node'], 85);
+    // A probe already in progress still owns its eventual result.
+    controller.setDelay(timeout.copyWith(value: 0));
+    controller.setDelay(timeout.copyWith(value: 95), startup: true);
+    expect(ref.read(delayDataSourceProvider)[testUrl]?['recovered-node'], 0);
+  });
+
   Future<List<String>> sortedNames(WidgetTester tester, int count) async {
     await pump(tester);
     final names = [for (var i = 0; i < count; i++) 'n$i'];
     for (var i = 0; i < count; i++) {
-      controller.setDelay(Delay(url: testUrl, name: 'n$i', value: latencyOf(i)));
+      controller.setDelay(
+        Delay(url: testUrl, name: 'n$i', value: latencyOf(i)),
+      );
     }
     final proxies = [for (final n in names) Proxy(name: n, type: 'vless')];
     final sorted = controller.getSortProxies(
@@ -126,9 +185,8 @@ void main() {
   ) async {
     const count = 8;
     final actual = await sortedNames(tester, count);
-    final expected = [
-      for (var i = 0; i < count; i++) i,
-    ]..sort((a, b) => latencyOf(a).compareTo(latencyOf(b)));
+    final expected = [for (var i = 0; i < count; i++) i]
+      ..sort((a, b) => latencyOf(a).compareTo(latencyOf(b)));
 
     expect(actual, [for (final i in expected) 'n$i']);
   });
@@ -138,14 +196,11 @@ void main() {
   ) async {
     const count = 300;
     final actual = await sortedNames(tester, count);
-    final expected = [
-      for (var i = 0; i < count; i++) i,
-    ]..sort((a, b) => latencyOf(a).compareTo(latencyOf(b)));
+    final expected = [for (var i = 0; i < count; i++) i]
+      ..sort((a, b) => latencyOf(a).compareTo(latencyOf(b)));
 
-    expect(
-      actual,
-      [for (final i in expected) 'n$i'],
-      reason: 'a measured node must never be left where it started',
-    );
+    expect(actual, [
+      for (final i in expected) 'n$i',
+    ], reason: 'a measured node must never be left where it started');
   });
 }

@@ -48,7 +48,7 @@ final class ConfigStateProvider
   }
 }
 
-String _$configStateHash() => r'd827b2e403f65301fc2b85ed4e84d6243cc44586';
+String _$configStateHash() => r'165e0bb782f876cdc348b1d5a87c3d572f95b1ac';
 
 @ProviderFor(currentGroupsState)
 final currentGroupsStateProvider = CurrentGroupsStateProvider._();
@@ -152,7 +152,7 @@ final class VisibleGroupsStateProvider
 }
 
 String _$visibleGroupsStateHash() =>
-    r'f064555529b2244b6966c03be3bfccbb98fdda61';
+    r'9782779ebb88ea27e83c1d8e515d32daeb0d3597';
 
 @ProviderFor(navigationItemsState)
 final navigationItemsStateProvider = NavigationItemsStateProvider._();
@@ -292,52 +292,22 @@ final class CoreStateProvider
 
 String _$coreStateHash() => r'0fec30a6b2b78e720d08824a11e1cc945c1873bb';
 
-/// item 6 — the mixed proxy port to use *for this session*, when the configured
-/// one was already taken at cold start.
-///
-/// Deliberately **session-only**: writing the fallback back into the user's
-/// config would silently rewrite their setting, and they would open the app next
-/// time to a different port with no idea why.
-///
-/// Only ever set at cold start, while no core is running. That is what keeps the
-/// port from drifting: probing while our *own* core still holds the port would
-/// read as "occupied", so we would move once, then move again on every restart.
-/// Restarts and hot config updates never probe, so they can never drift.
+/// Session-only candidate selected before the Core binds its listeners.
 
 @ProviderFor(MixedPortFallback)
 final mixedPortFallbackProvider = MixedPortFallbackProvider._();
 
-/// item 6 — the mixed proxy port to use *for this session*, when the configured
-/// one was already taken at cold start.
-///
-/// Deliberately **session-only**: writing the fallback back into the user's
-/// config would silently rewrite their setting, and they would open the app next
-/// time to a different port with no idea why.
-///
-/// Only ever set at cold start, while no core is running. That is what keeps the
-/// port from drifting: probing while our *own* core still holds the port would
-/// read as "occupied", so we would move once, then move again on every restart.
-/// Restarts and hot config updates never probe, so they can never drift.
+/// Session-only candidate selected before the Core binds its listeners.
 final class MixedPortFallbackProvider
     extends $NotifierProvider<MixedPortFallback, int?> {
-  /// item 6 — the mixed proxy port to use *for this session*, when the configured
-  /// one was already taken at cold start.
-  ///
-  /// Deliberately **session-only**: writing the fallback back into the user's
-  /// config would silently rewrite their setting, and they would open the app next
-  /// time to a different port with no idea why.
-  ///
-  /// Only ever set at cold start, while no core is running. That is what keeps the
-  /// port from drifting: probing while our *own* core still holds the port would
-  /// read as "occupied", so we would move once, then move again on every restart.
-  /// Restarts and hot config updates never probe, so they can never drift.
+  /// Session-only candidate selected before the Core binds its listeners.
   MixedPortFallbackProvider._()
     : super(
         from: null,
         argument: null,
         retry: null,
         name: r'mixedPortFallbackProvider',
-        isAutoDispose: true,
+        isAutoDispose: false,
         dependencies: null,
         $allTransitiveDependencies: null,
       );
@@ -358,19 +328,9 @@ final class MixedPortFallbackProvider
   }
 }
 
-String _$mixedPortFallbackHash() => r'ac53c757c65045f63b1d96046a3cccb3cecbeaf9';
+String _$mixedPortFallbackHash() => r'95bb31e7dae285cf683f97c19fd8a9f3c9185a32';
 
-/// item 6 — the mixed proxy port to use *for this session*, when the configured
-/// one was already taken at cold start.
-///
-/// Deliberately **session-only**: writing the fallback back into the user's
-/// config would silently rewrite their setting, and they would open the app next
-/// time to a different port with no idea why.
-///
-/// Only ever set at cold start, while no core is running. That is what keeps the
-/// port from drifting: probing while our *own* core still holds the port would
-/// read as "occupied", so we would move once, then move again on every restart.
-/// Restarts and hot config updates never probe, so they can never drift.
+/// Session-only candidate selected before the Core binds its listeners.
 
 abstract class _$MixedPortFallback extends $Notifier<int?> {
   int? build();
@@ -470,7 +430,7 @@ final class ProxyStateProvider
   }
 }
 
-String _$proxyStateHash() => r'c854ca2b6bdbf095b7db3ee01ec1591e9bda9247';
+String _$proxyStateHash() => r'ceeaa975902af6be83395064849861f524679443';
 
 @ProviderFor(trayState)
 final trayStateProvider = TrayStateProvider._();
@@ -511,7 +471,7 @@ final class TrayStateProvider
   }
 }
 
-String _$trayStateHash() => r'5aa4e15dae982dc04f374cda89ec316a69cb2803';
+String _$trayStateHash() => r'b6ace239abd542bcb47efb8d0e76c508fedbaf00';
 
 @ProviderFor(vpnState)
 final vpnStateProvider = VpnStateProvider._();
@@ -594,7 +554,7 @@ final class NavigationStateProvider
   }
 }
 
-String _$navigationStateHash() => r'657dc47ecc35ba0807b58cb37e7f1baa14f6c2f9';
+String _$navigationStateHash() => r'078c3908f13debdb8619d1a6681333de702699c3';
 
 @ProviderFor(dashboardState)
 final dashboardStateProvider = DashboardStateProvider._();
@@ -731,7 +691,7 @@ final class ProfilesSelectorStateProvider
 }
 
 String _$profilesSelectorStateHash() =>
-    r'aac2deee6e747eceaf62cb5f279ec99ce9227a5a';
+    r'04451c8a696575adcb84c4f91d592c0958820222';
 
 @ProviderFor(filterGroupsState)
 final filterGroupsStateProvider = FilterGroupsStateFamily._();
@@ -1194,7 +1154,7 @@ final class GetDelayProvider extends $FunctionalProvider<int?, int?, int?>
   }
 }
 
-String _$getDelayHash() => r'541f25ef7ee423966a5e0d33a8522231c6ca12b1';
+String _$getDelayHash() => r'8f747b44017ba82f571d464913248c4c3dba89bd';
 
 final class GetDelayFamily extends $Family
     with
@@ -1515,7 +1475,7 @@ final class GetProxyCardStateProvider
   }
 }
 
-String _$getProxyCardStateHash() => r'0f131148cb5ed60c9c4c4f31fbe32f114ac346bb';
+String _$getProxyCardStateHash() => r'2761e41491596c0bd0b07617c8454b65056aa5a8';
 
 final class GetProxyCardStateFamily extends $Family
     with $FunctionalFamilyOverride<ProxyCardState, String> {
@@ -1910,7 +1870,7 @@ final class CheckIpProvider
   }
 }
 
-String _$checkIpHash() => r'07ebf8d032349e2b3adda483e68b1936ffbed68d';
+String _$checkIpHash() => r'c2952e30f4f4fab9972c7929008067fce1445726';
 
 @ProviderFor(checkMediaUnlock)
 final checkMediaUnlockProvider = CheckMediaUnlockProvider._();
@@ -2183,7 +2143,7 @@ final class GenColorSchemeProvider
   }
 }
 
-String _$genColorSchemeHash() => r'3ec64574ba51f8f74691766c879365619bd9f1ac';
+String _$genColorSchemeHash() => r'386af77f3aaf7c1a6eca7ad4c91a6167c9241f55';
 
 /// Builds the app's [ColorScheme] for [brightness].
 ///
@@ -2282,7 +2242,7 @@ final class NeedSetupProvider
   }
 }
 
-String _$needSetupHash() => r'abba1c0e0e5ec94f89d33fbc7c3dc11b96cfb2fc';
+String _$needSetupHash() => r'7a4f42d230704d7ae971098ae4c1f10d5ff0fe32';
 
 @ProviderFor(currentBrightness)
 final currentBrightnessProvider = CurrentBrightnessProvider._();

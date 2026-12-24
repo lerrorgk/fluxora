@@ -14,6 +14,7 @@ import 'package:flutter_spinkit/flutter_spinkit.dart';
 import '../../models/common.dart';
 import 'card.dart';
 import 'common.dart';
+import 'notification_switch_card.dart';
 
 typedef ProxyGroupViewKeyMap =
     Map<String, GlobalObjectKey<_ProxyGroupViewState>>;
@@ -69,17 +70,25 @@ class ProxiesTabViewState extends ConsumerState<ProxiesTabView>
   }
 
   void scrollToGroupSelected() {
-    final currentGroupName = globalState.appController.getCurrentGroupName();
-    _keyMap[currentGroupName]?.currentState?.scrollToSelected();
+    _keyMap[_visibleGroup?.name]?.currentState?.scrollToSelected();
+  }
+
+  // Filtering can remove entire groups. Tab indices belong to the filtered
+  // list, even before the selected name is persisted on the next frame.
+  Group? get _visibleGroup {
+    final index = _tabController?.index;
+    if (index == null) return null;
+    return ref.read(proxiesTabStateProvider).groups.elementAtOrNull(index);
   }
 
   Future<void> delayTestCurrentGroup() async {
-    final currentGroupName = globalState.appController.getCurrentGroupName();
-    final currentState = _keyMap[currentGroupName]?.currentState;
+    final group = _visibleGroup;
+    if (group == null) return;
     await delayTest(
-      currentState?.proxies ?? [],
-      testUrl: currentState?.testUrl,
-      groupName: currentGroupName,
+      group.all,
+      testUrl: group.testUrl,
+      groupName: group.name,
+      visibleOnly: ref.read(queryProvider).isNotEmpty,
     );
   }
 
@@ -121,9 +130,10 @@ class ProxiesTabViewState extends ConsumerState<ProxiesTabView>
                     spacing: 8,
                     children: [
                       for (final groupName in groupNames)
-                        SettingTextCard(
-                          groupName,
-                          onPressed: () {
+                        CategoryFilterChip(
+                          label: groupName,
+                          tooltip: groupName,
+                          onSelected: (_) {
                             final index = groupNames.indexWhere(
                               (item) => item == groupName,
                             );
@@ -135,7 +145,7 @@ class ProxiesTabViewState extends ConsumerState<ProxiesTabView>
                             );
                             Navigator.of(context).pop();
                           },
-                          isSelected: groupName == currentGroupName,
+                          selected: groupName == currentGroupName,
                         ),
                     ],
                   ),
@@ -178,7 +188,7 @@ class ProxiesTabViewState extends ConsumerState<ProxiesTabView>
       }
       groupIndex = controller.index;
     }
-    final currentGroups = appController.getCurrentGroups();
+    final currentGroups = ref.read(proxiesTabStateProvider).groups;
     if (groupIndex < 0 || groupIndex >= currentGroups.length) {
       return;
     }
@@ -187,7 +197,9 @@ class ProxiesTabViewState extends ConsumerState<ProxiesTabView>
       return;
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      globalState.appController.updateCurrentGroupName(currentGroup.name);
+      if (mounted && _visibleGroup?.name == currentGroup.name) {
+        appController.updateCurrentGroupName(currentGroup.name);
+      }
     });
   }
 
@@ -314,7 +326,7 @@ class ProxiesTabViewState extends ConsumerState<ProxiesTabView>
 
     if (groups.isEmpty) {
       return FluxoraEmptyState(
-        title: appLocalizations.nullTip(appLocalizations.proxies),
+        title: context.l10n.nullTip(context.l10n.proxies),
       );
     }
     // Keep the controller in step with the group count *and* with the switch
@@ -387,43 +399,66 @@ class ProxiesTabViewState extends ConsumerState<ProxiesTabView>
                       dividerColor: Colors.transparent,
                       isScrollable: true,
                       tabAlignment: TabAlignment.start,
-                      overlayColor: globalState.isAndroidTV
-                          ? null
-                          : const WidgetStatePropertyAll(Colors.transparent),
-                      indicator: globalState.isAndroidTV
-                          ? BoxDecoration(
-                              color: context.colorScheme.primaryContainer,
-                              borderRadius: BorderRadius.circular(
-                                FluxoraRadius.sm,
-                              ),
-                            )
-                          : null,
-                      indicatorColor: globalState.isAndroidTV
-                          ? Colors.transparent
-                          : context.colorScheme.primary,
-                      labelColor: globalState.isAndroidTV
-                          ? context.colorScheme.onPrimaryContainer
-                          : context.colorScheme.primary,
+                      labelPadding: const EdgeInsets.symmetric(horizontal: 16),
+                      indicatorSize: TabBarIndicatorSize.tab,
+                      indicatorPadding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 8,
+                      ),
+                      indicator: ShapeDecoration(
+                        color: context.colorScheme.secondaryContainer,
+                        shape: StadiumBorder(
+                          side: BorderSide(
+                            color: context.colorScheme.outlineVariant,
+                          ),
+                        ),
+                      ),
+                      splashBorderRadius: BorderRadius.circular(28),
+                      overlayColor: WidgetStateProperty.resolveWith((states) {
+                        if (states.contains(WidgetState.focused)) {
+                          return context.colorScheme.primary.withValues(
+                            alpha: .16,
+                          );
+                        }
+                        if (states.contains(WidgetState.pressed) ||
+                            states.contains(WidgetState.hovered)) {
+                          return context.colorScheme.primary.withValues(
+                            alpha: .08,
+                          );
+                        }
+                        return Colors.transparent;
+                      }),
+                      labelColor: context.colorScheme.onSecondaryContainer,
                       unselectedLabelColor:
                           context.colorScheme.onSurfaceVariant,
                       tabs: [
                         for (final group in groups)
                           Tab(
                             height: 56,
-                            child: Padding(
-                              padding: globalState.isAndroidTV
-                                  ? const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 6,
-                                    )
-                                  : EdgeInsets.zero,
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  EmojiText(group.name),
-                                  if (group.type.isComputedSelected)
-                                    GroupSelectionControl(group: group),
-                                ],
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onLongPress: () => showNotificationSwitchCard(
+                                context,
+                                initialGroupName: group.name,
+                              ),
+                              child: SizedBox(
+                                height: 56,
+                                child: Padding(
+                                  padding: globalState.isAndroidTV
+                                      ? const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 6,
+                                        )
+                                      : EdgeInsets.zero,
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      EmojiText(group.name),
+                                      if (group.type.isComputedSelected)
+                                        GroupSelectionControl(group: group),
+                                    ],
+                                  ),
+                                ),
                               ),
                             ),
                           ),
@@ -472,7 +507,6 @@ class _ProxyGroupViewState extends ConsumerState<ProxyGroupView> {
   late final ScrollController _controller;
 
   List<Proxy> proxies = [];
-  String? testUrl;
   List<Proxy>? _cachedSortedProxies;
   ProxiesSortType? _lastSortType;
   List<Proxy>? _lastProxies;
@@ -567,7 +601,6 @@ class _ProxyGroupViewState extends ConsumerState<ProxyGroupView> {
     final isMobileView = ref.watch(isMobileViewProvider);
     final sortedProxies = _getSortedProxies();
     proxies = sortedProxies;
-    testUrl = widget.group.testUrl;
     // The delay-test FAB floats over the grid's bottom-right corner: `Scaffold`
     // puts it 16 px above the bottom edge and it is 56 px tall, so it covers the
     // bottom 72 px of the viewport. Reserve 88 px (72 + a 16 px gap) of scroll
@@ -608,6 +641,7 @@ class _ProxyGroupViewState extends ConsumerState<ProxyGroupView> {
           itemBuilder: (_, index) {
             final proxy = sortedProxies[index];
             return ProxyCard(
+              key: ValueKey((widget.group.name, proxy.name)),
               testUrl: widget.group.testUrl,
               groupType: widget.group.type,
               type: widget.cardType,
@@ -724,7 +758,7 @@ class _DelayTestButtonState extends ConsumerState<DelayTestButton>
               ),
               label: Transform.scale(
                 scale: contentScale,
-                child: Text(appLocalizations.startTest),
+                child: Text(context.l10n.startTest),
               ),
             ),
             if (showLoading)
