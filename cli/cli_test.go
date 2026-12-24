@@ -798,6 +798,9 @@ func TestTransportDataDirAndExitCodes(t *testing.T) {
 
 	// Windows {app}\bin\fluxora-cli.exe detects portable marker in parent {app}\.portable
 	appRoot := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(appRoot); err == nil {
+		appRoot = resolved
+	}
 	binDir := filepath.Join(appRoot, "bin")
 	_ = os.MkdirAll(binDir, 0755)
 	_ = os.WriteFile(filepath.Join(appRoot, ".portable"), []byte("# portable\n"), 0600)
