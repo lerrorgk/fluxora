@@ -1,0 +1,4 @@
+- 同步上游 Fluxora v1.1.4：内核升级至 Mihomo v1.19.35，同步 Bettbox v1.20.5 客户端改进，新增受管 Mesh（EasyTier / ZeroTier）、流量分析与 DNS 查询/编辑、聚合订阅同步、桌面快速控制面板、事务型加密备份恢复与按需下载 MRS / Web 面板资源，应用内更新继续指向并校验 `lerrorgk/fluxora`。
+- 新增桌面端本地控制 CLI（`fluxora-cli`）与带鉴权的本地 JSON-RPC 控制服务，支持脚本化管理代理、订阅、节点、规则、备份与设置，并随 Windows / Linux / macOS 安装包一并打包分发。
+- 保留并适配全部个人特性：独立固定代理端口（`fixed_proxy_routes`）现已纳入新版事务型加密备份/预览/回滚流程，节点清理自动避开独立端口引用；保留桌面端断开关闭对外 DNS 监听与 Windows 逐连接代理恢复保护。
+- Android 个人版继续使用独立签名；如从上游版切换，请先导出备份配置。
