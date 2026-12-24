@@ -33,9 +33,10 @@ type InitParams struct {
 }
 
 type SetupParams struct {
-	SelectedMap     map[string]string `json:"selected-map"`
-	TestURL         string            `json:"test-url"`
-	OverrideTestUrl bool              `json:"override-test-url"`
+	AndroidPrivateDNS *string           `json:"android-private-dns,omitempty"`
+	SelectedMap       map[string]string `json:"selected-map"`
+	TestURL           string            `json:"test-url"`
+	OverrideTestUrl   bool              `json:"override-test-url"`
 }
 
 type UpdateParams struct {
@@ -69,12 +70,34 @@ type tunSchema struct {
 type ChangeProxyParams struct {
 	GroupName *string `json:"group-name"`
 	ProxyName *string `json:"proxy-name"`
+	Persist   bool    `json:"persist"`
 }
 
 type TestDelayParams struct {
-	ProxyName string `json:"proxy-name"`
-	TestUrl   string `json:"test-url"`
-	Timeout   int64  `json:"timeout"`
+	ProxyName string    `json:"proxy-name"`
+	Hop       *DelayHop `json:"hop,omitempty"`
+	GroupName string    `json:"group-name,omitempty"`
+	TestUrl   string    `json:"test-url"`
+	Timeout   int64     `json:"timeout"`
+}
+
+type TestDelaysParams struct {
+	BatchID     string        `json:"batchId,omitempty"`
+	Targets     []DelayTarget `json:"targets"`
+	Timeout     int64         `json:"timeout"`
+	Concurrency int           `json:"concurrency"`
+}
+
+type DelayTarget struct {
+	Name      string         `json:"name"`
+	GroupName string         `json:"group-name,omitempty"`
+	Url       string         `json:"url"`
+	proxy     constant.Proxy // Bound to the current config once, never part of IPC.
+}
+
+type DelayHop struct {
+	Name     string `json:"name"`
+	Provider string `json:"provider"`
 }
 
 type ExternalProvider struct {
@@ -89,6 +112,7 @@ type ExternalProvider struct {
 }
 
 const (
+	meshControlMethod                    Method = "meshControl"
 	messageMethod                        Method = "message"
 	initClashMethod                      Method = "initClash"
 	getIsInitMethod                      Method = "getIsInit"
@@ -103,10 +127,12 @@ const (
 	changeProxyMethod                    Method = "changeProxy"
 	getTrafficMethod                     Method = "getTraffic"
 	getTotalTrafficMethod                Method = "getTotalTraffic"
+	trafficInsightsMethod                Method = "trafficInsights"
 	resetTrafficMethod                   Method = "resetTraffic"
 	checkDefaultRouteMethod              Method = "checkDefaultRoute"
 	getFixedListenerStatusMethod         Method = "getFixedListenerStatus"
 	asyncTestDelayMethod                 Method = "asyncTestDelay"
+	asyncTestDelaysMethod                Method = "asyncTestDelays"
 	getConnectionsMethod                 Method = "getConnections"
 	closeConnectionsMethod               Method = "closeConnections"
 	resetConnectionsMethod               Method = "resetConnections"
@@ -138,6 +164,8 @@ const (
 	convertAgeSecretKeyToPublicKeyMethod Method = "convertAgeSecretKeyToPublicKey"
 	getModeMethod                        Method = "getMode"
 	parseExternalProviderContentMethod   Method = "parseExternalProviderContent"
+	readProviderNodesMethod              Method = "readProviderNodes"
+	probeWarpMethod                      Method = "probeWarp"
 	getCoreStatusMethod                  Method = "getCoreStatus"
 )
 
@@ -146,9 +174,10 @@ type Method string
 type MessageType string
 
 type Delay struct {
-	Url   string `json:"url"`
-	Name  string `json:"name"`
-	Value int32  `json:"value"`
+	Url      string `json:"url"`
+	Name     string `json:"name"`
+	Value    int32  `json:"value"`
+	TimedOut bool   `json:"timedOut,omitempty"`
 }
 
 type Message struct {
@@ -157,10 +186,11 @@ type Message struct {
 }
 
 const (
-	LogMessage     MessageType = "log"
-	DelayMessage   MessageType = "delay"
-	RequestMessage MessageType = "request"
-	LoadedMessage  MessageType = "loaded"
+	LogMessage        MessageType = "log"
+	DelayMessage      MessageType = "delay"
+	DelayBatchMessage MessageType = "delayBatch"
+	RequestMessage    MessageType = "request"
+	LoadedMessage     MessageType = "loaded"
 	// 测速进度帧：每 200ms 一帧，和日志/延迟一样走消息通道。
 	SpeedTestMessage MessageType = "speedTest"
 )

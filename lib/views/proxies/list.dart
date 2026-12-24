@@ -9,6 +9,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'card.dart';
 import 'common.dart';
+import 'icon_library.dart';
+import 'notification_switch_card.dart';
 
 bool _stackGroupActions(BuildContext context) =>
     MediaQuery.sizeOf(context).width < 360 ||
@@ -45,7 +47,7 @@ class ProxiesListView extends ConsumerWidget {
     if (state.groups.isEmpty) {
       return FluxoraEmptyState(
         icon: Icons.dns_outlined,
-        title: appLocalizations.nullTip(appLocalizations.proxies),
+        title: context.l10n.nullTip(context.l10n.proxies),
       );
     }
 
@@ -169,7 +171,7 @@ class _ProxyGroupsListState extends ConsumerState<_ProxyGroupsList> {
   double _getHeaderHeight([Group? group]) {
     final measure = globalState.measure;
     final contentRowHeight = [
-      48.0,
+      52.0,
       measure.titleMediumHeight + 4 + measure.labelMediumHeight,
     ].reduce((a, b) => a > b ? a : b);
     return 28.0 +
@@ -373,6 +375,7 @@ class _ProxyGroupsListState extends ConsumerState<_ProxyGroupsList> {
           const SliverPadding(padding: EdgeInsets.only(top: 16)),
           for (final group in widget.groups)
             SliverMainAxisGroup(
+              key: ValueKey(group.name),
               slivers: [
                 SliverPadding(
                   padding: horizontal,
@@ -391,6 +394,10 @@ class _ProxyGroupsListState extends ConsumerState<_ProxyGroupsList> {
                           onToggle: () => _handleToggle(group.name),
                           cardType: widget.cardType,
                           columns: widget.columns,
+                          onLongPress: () => showNotificationSwitchCard(
+                            context,
+                            initialGroupName: group.name,
+                          ),
                           onScrollToSelected: () =>
                               _scrollToSelected(group.name),
                         );
@@ -455,6 +462,7 @@ class _GroupHeader extends ConsumerWidget {
   final VoidCallback onToggle;
   final ProxyCardType cardType;
   final int columns;
+  final VoidCallback? onLongPress;
   final VoidCallback? onScrollToSelected;
 
   const _GroupHeader({
@@ -464,6 +472,7 @@ class _GroupHeader extends ConsumerWidget {
     required this.onToggle,
     required this.cardType,
     required this.columns,
+    this.onLongPress,
     this.onScrollToSelected,
   });
 
@@ -477,128 +486,179 @@ class _GroupHeader extends ConsumerWidget {
         .watch(getSelectedProxyNameProvider(group.name))
         .getSafeValue('');
 
-    return FluxoraCard(
-      filled: true,
-      onTap: onToggle,
-      // Zero padding keeps the explicit 16/12 inset below, so the list's fixed
-      // item extent is unchanged.
-      padding: EdgeInsets.zero,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
-              children: [
-                _buildIcon(context, iconStyle, icon),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      EmojiText(
-                        group.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: context.textTheme.titleMedium,
-                      ),
-                      const SizedBox(height: 4),
-                      EmojiText(
-                        '${group.type.name}${selectedProxyName.isEmpty ? '' : ' · $selectedProxyName'}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: context.textTheme.labelMedium?.toLight,
-                      ),
-                    ],
+    return GestureDetector(
+      onLongPress: onLongPress,
+      child: FluxoraCard(
+        filled: true,
+        onTap: onToggle,
+        // Zero padding keeps the explicit 16/12 inset below, so the list's fixed
+        // item extent is unchanged.
+        padding: EdgeInsets.zero,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  _buildIcon(context, ref, iconStyle, icon),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        EmojiText(
+                          group.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: context.textTheme.titleMedium,
+                        ),
+                        const SizedBox(height: 4),
+                        EmojiText(
+                          '${group.type.name}${selectedProxyName.isEmpty ? '' : ' · $selectedProxyName'}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: context.textTheme.labelMedium?.toLight,
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                if (group.type.isComputedSelected)
-                  GroupSelectionControl(group: group),
-                if (isExpand && !_stackGroupActions(context))
-                  ..._buildActions(context),
-                IconButton.filledTonal(
-                  key: ValueKey('toggle-group-${group.name}'),
-                  visualDensity: VisualDensity.compact,
-                  icon: CommonExpandIcon(expand: isExpand),
-                  onPressed: onToggle,
-                  style: ButtonStyle(
-                    backgroundColor: WidgetStateProperty.resolveWith((states) {
-                      if (states.contains(WidgetState.focused)) {
-                        return context.colorScheme.primary.withValues(
-                          alpha: 0.2,
-                        );
-                      }
-                      return null;
-                    }),
+                  if (group.type.isComputedSelected)
+                    GroupSelectionControl(group: group),
+                  if (isExpand && !_stackGroupActions(context)) ...[
+                    _buildActions(ref),
+                    const SizedBox(width: 6),
+                  ],
+                  IconButton.filledTonal(
+                    key: ValueKey('toggle-group-${group.name}'),
+                    visualDensity: VisualDensity.compact,
+                    icon: CommonExpandIcon(expand: isExpand),
+                    onPressed: onToggle,
+                    style: ButtonStyle(
+                      backgroundColor: WidgetStateProperty.resolveWith((
+                        states,
+                      ) {
+                        if (states.contains(WidgetState.focused)) {
+                          return context.colorScheme.primary.withValues(
+                            alpha: 0.2,
+                          );
+                        }
+                        return null;
+                      }),
+                    ),
                   ),
-                ),
-              ],
-            ),
-            if (isExpand && _stackGroupActions(context))
-              SizedBox(
-                height: 48,
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: _buildActions(context),
-                ),
+                ],
               ),
-          ],
+              if (isExpand && _stackGroupActions(context))
+                SizedBox(
+                  height: 48,
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [_buildActions(ref)],
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );
   }
 
-  List<Widget> _buildActions(BuildContext context) => [
-    IconButton(
-      icon: const Icon(Icons.adjust),
-      onPressed: onScrollToSelected,
-      tooltip: appLocalizations.locate,
-    ),
-    AnimatedBuilder(
-      animation: delayTestCoordinator,
-      builder: (_, _) => IconButton(
-        icon: delayTestCoordinator.isTestingGroup(group.name)
-            ? const SizedBox.square(
-                dimension: 18,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            : const Icon(Icons.network_ping),
-        onPressed: delayTestCoordinator.isTesting
-            ? null
-            : () => _delayTest(context),
-        tooltip: appLocalizations.startTest,
+  Widget _buildActions(WidgetRef ref) => FluxoraActionCapsule(
+    key: ValueKey('group-actions-${group.name}'),
+    children: [
+      IconButton(
+        icon: const Icon(Icons.adjust),
+        onPressed: onScrollToSelected,
+        tooltip: appLocalizations.locate,
       ),
-    ),
-  ];
-
-  Widget _buildIcon(BuildContext context, ProxiesIconStyle style, String icon) {
-    if (style == ProxiesIconStyle.none) return const SizedBox();
-    const iconSize = 40.0;
-    if (style == ProxiesIconStyle.standard) {
-      return Container(
-        margin: const EdgeInsets.only(right: 16),
-        width: iconSize,
-        height: iconSize,
-        alignment: Alignment.center,
-        padding: const EdgeInsets.all(6),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(FluxoraRadius.md),
-          color: context.colorScheme.secondaryContainer,
+      AnimatedBuilder(
+        animation: delayTestCoordinator,
+        builder: (_, _) => IconButton(
+          icon: delayTestCoordinator.isTestingGroup(group.name)
+              ? const SizedBox.square(
+                  dimension: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.network_ping),
+          onPressed: delayTestCoordinator.isTesting
+              ? null
+              : () => _delayTest(ref),
+          tooltip: appLocalizations.startTest,
         ),
-        clipBehavior: Clip.antiAlias,
-        child: CommonTargetIcon(src: icon, size: iconSize - 12),
-      );
+      ),
+    ],
+  );
+
+  String _groupIconTooltip(BuildContext context) =>
+      context.l10n.uiChangeGroupIcon;
+
+  Future<void> _chooseGroupIcon(BuildContext context, WidgetRef ref) async {
+    final selectedIcon = await showProxyIconLibrary(
+      context,
+      groupName: group.name,
+      selected: ref.read(proxyIconProvider(group.name)),
+    );
+    if (selectedIcon == null || !context.mounted) return;
+    ref
+        .read(proxiesStyleSettingProvider.notifier)
+        .updateState((state) => state.withGroupIcon(group.name, selectedIcon));
+  }
+
+  Widget _buildIcon(
+    BuildContext context,
+    WidgetRef ref,
+    ProxiesIconStyle style,
+    String icon,
+  ) {
+    final hasCustomIcon = icon.isNotEmpty;
+    if (style == ProxiesIconStyle.none && !hasCustomIcon) {
+      return const SizedBox();
     }
-    return Container(
-      margin: const EdgeInsets.only(right: 16),
-      width: iconSize,
-      height: iconSize,
-      alignment: Alignment.center,
-      child: CommonTargetIcon(src: icon, size: iconSize - 8),
+    const iconSize = 40.0;
+    return Padding(
+      padding: const EdgeInsets.only(right: 16),
+      child: Tooltip(
+        message: _groupIconTooltip(context),
+        child: InkWell(
+          key: ValueKey('change-group-icon-${group.name}'),
+          borderRadius: BorderRadius.circular(FluxoraRadius.md),
+          onTap: () => _chooseGroupIcon(context, ref),
+          child: Container(
+            width: iconSize,
+            height: iconSize,
+            alignment: Alignment.center,
+            padding: style == ProxiesIconStyle.standard
+                ? const EdgeInsets.all(6)
+                : EdgeInsets.zero,
+            decoration: style == ProxiesIconStyle.standard
+                ? BoxDecoration(
+                    borderRadius: BorderRadius.circular(FluxoraRadius.md),
+                    color: context.colorScheme.secondaryContainer,
+                  )
+                : BoxDecoration(
+                    borderRadius: BorderRadius.circular(FluxoraRadius.md),
+                  ),
+            clipBehavior: Clip.antiAlias,
+            child: IconTheme.merge(
+              data: IconThemeData(color: context.colorScheme.primary),
+              child: CommonTargetIcon(
+                src: icon,
+                size: iconSize - (style == ProxiesIconStyle.standard ? 12 : 8),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 
-  Future<void> _delayTest(BuildContext context) async {
-    await delayTest(group.all, testUrl: group.testUrl, groupName: group.name);
+  Future<void> _delayTest(WidgetRef ref) async {
+    await delayTest(
+      group.all,
+      testUrl: group.testUrl,
+      groupName: group.name,
+      visibleOnly: ref.read(queryProvider).isNotEmpty,
+    );
   }
 }

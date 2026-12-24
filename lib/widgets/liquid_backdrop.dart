@@ -12,11 +12,13 @@ class LiquidBackdrop extends StatefulWidget {
     required this.radius,
     required this.strength,
     this.clarity = .5,
+    this.readable = false,
     required this.child,
   });
   final double radius;
   final double strength;
   final double clarity;
+  final bool readable;
   final Widget child;
   static bool get supportsRefraction => ui.ImageFilter.isShaderFilterSupported;
   @override
@@ -58,59 +60,77 @@ class _LiquidBackdropState extends State<LiquidBackdrop> {
     final scheme = Theme.of(context).colorScheme;
     final motion = FluxoraMotion.ofContext(context);
     final dark = scheme.brightness == Brightness.dark;
-    return Listener(
-      onPointerDown: (event) => setState(() {
-        _pressed = true;
-        _light.value = event.localPosition;
-      }),
-      onPointerMove: (event) {
-        if (_pressed && !motion.reduceMotion) {
-          _light.value = event.localPosition;
-        }
+    final tint = (dark ? scheme.surfaceContainer : scheme.surfaceContainerLowest)
+        .withValues(
+          // Text surfaces retain a regular material even at maximum clarity.
+          alpha: widget.readable
+              ? (dark ? .80 : .88) -
+                    .24 * widget.clarity +
+                    .10 * widget.strength
+              : (dark ? .08 : .10) +
+                    (.40 + .18 * widget.strength) * (1 - widget.clarity),
+        );
+    return MouseRegion(
+      onExit: (_) {
+        if (!_pressed) _light.value = null;
       },
-      onPointerHover: motion.reduceMotion
-          ? null
-          : (event) => _light.value = event.localPosition,
-      onPointerUp: (_) => setState(() => _pressed = false),
-      onPointerCancel: (_) => setState(() => _pressed = false),
-      child: TweenAnimationBuilder<double>(
-        tween: Tween(end: _pressed ? 1 : 0),
-        duration: motion.fast,
-        curve: Curves.easeOutCubic,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            // A compatibility lens needs more tint than the adaptive shader.
-            color: (dark ? scheme.surfaceContainer : Colors.white).withValues(
-              alpha: _shader != null
-                  ? (dark ? .30 : .38) - .22 * widget.clarity
-                  : (dark
-                        ? .76 - .12 * widget.clarity
-                        : .79 - .20 * widget.clarity),
-            ),
-          ),
+      child: Listener(
+        onPointerDown: (event) => setState(() {
+          _pressed = true;
+          _light.value = motion.reduceMotion ? null : event.localPosition;
+        }),
+        onPointerMove: (event) {
+          if (_pressed && !motion.reduceMotion) {
+            _light.value = event.localPosition;
+          }
+        },
+        onPointerHover: motion.reduceMotion
+            ? null
+            : (event) => _light.value = event.localPosition,
+        onPointerUp: (_) => setState(() => _pressed = false),
+        onPointerCancel: (_) => setState(() => _pressed = false),
+        child: TweenAnimationBuilder<double>(
+          tween: Tween(end: _pressed ? 1 : 0),
+          duration: motion.fast,
+          curve: Curves.easeOutCubic,
+          onEnd: () {
+            if (!_pressed) _light.value = null;
+          },
           child: widget.child,
-        ),
-        builder: (context, pressure, child) => CustomPaint(
-          foregroundPainter: _GlassRim(
-            widget.radius,
-            widget.strength,
-            _light,
-            pressure,
-            dark,
-          ),
-          child: RepaintBoundary(
-            child: _LensFilter(
-              radius: widget.radius,
-              strength:
-                  (widget.strength +
-                          (motion.reduceMotion
-                              ? 0
-                              : pressure * .22 * motion.intensity))
-                      .clamp(0, 1),
-              clarity: widget.clarity,
-              shader: _shader,
-              scheme: scheme,
-              child: child!,
+          builder: (context, pressure, child) => CustomPaint(
+            foregroundPainter: _GlassRim(
+              widget.radius,
+              widget.strength,
+              _light,
+              motion.reduceMotion ? 0 : pressure,
+              dark,
+            ),
+            child: RepaintBoundary(
+              child: _LensFilter(
+                radius: widget.radius,
+                strength:
+                    (widget.strength +
+                            (motion.reduceMotion
+                                ? 0
+                                : pressure * .22 * motion.intensity))
+                        .clamp(0, 1),
+                // Scale the whole slider range while keeping background text blurred.
+                clarity: widget.clarity * (widget.readable ? .55 : 1),
+                shader: _shader,
+                scheme: scheme,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(color: tint),
+                  child: CustomPaint(
+                    painter: _GlassTouchLight(
+                      widget.radius,
+                      _light,
+                      motion.reduceMotion ? 0 : pressure * motion.intensity,
+                      dark,
+                    ),
+                    child: child!,
+                  ),
+                ),
+              ),
             ),
           ),
         ),
@@ -183,9 +203,12 @@ class _RenderLensFilter extends RenderBackdropFilter {
 
   void _updateFilter() {
     final effect = shader;
+    // At full clarity the face stays clear; strength controls the curved rim.
+    final frost = 1 - clarity;
+    final sigma = .65 + 18 * frost * frost + 4 * strength * frost;
+    final blur = ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma);
     if (effect == null || size.isEmpty) {
-      final sigma = 2 + 8 * (1 - clarity) + 2 * strength;
-      filter = ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma);
+      filter = blur;
       return;
     }
     effect
@@ -198,9 +221,43 @@ class _RenderLensFilter extends RenderBackdropFilter {
       ..setFloat(8, scheme.surface.g)
       ..setFloat(9, scheme.surface.b)
       ..setFloat(10, clarity);
-    // A preceding blur can change the shader input bounds on Impeller.
-    filter = ui.ImageFilter.shader(effect);
+    // Blur after refraction so its padding cannot become a new optical rim.
+    filter = ui.ImageFilter.compose(
+      outer: blur,
+      inner: ui.ImageFilter.shader(effect),
+    );
   }
+}
+
+class _GlassTouchLight extends CustomPainter {
+  _GlassTouchLight(this.radius, this.light, this.pressure, this.dark)
+    : super(repaint: light);
+
+  final double radius, pressure;
+  final ValueListenable<Offset?> light;
+  final bool dark;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty || pressure <= 0 || light.value == null) return;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(Offset.zero & size, Radius.circular(radius)),
+      Paint()
+        ..shader = ui.Gradient.radial(
+          light.value!,
+          (size.longestSide * (.4 + .2 * pressure)).clamp(24, 220),
+          [
+            Colors.white.withValues(alpha: (dark ? .12 : .20) * pressure),
+            Colors.white.withValues(alpha: 0),
+          ],
+        ),
+    );
+  }
+
+  @override
+  bool shouldRepaint(_GlassTouchLight old) =>
+      (radius, light, pressure, dark) !=
+      (old.radius, old.light, old.pressure, old.dark);
 }
 
 class _GlassRim extends CustomPainter {
@@ -222,18 +279,20 @@ class _GlassRim extends CustomPainter {
       shape,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.2
+        ..strokeWidth = .85
         ..shader = ui.Gradient.radial(
           focus,
-          size.longestSide * (.82 + .12 * pressure),
+          size.longestSide * (.82 + .08 * pressure),
           [
             Colors.white.withValues(
-              alpha: (dark ? .24 : .72) + .10 * strength + .13 * pressure,
+              alpha: (dark ? .075 : .50) + .04 * strength + .04 * pressure,
             ),
             (dark ? Colors.white : const Color(0xFF7585A7)).withValues(
-              alpha: dark ? .11 : .20,
+              alpha: dark ? .025 : .10,
             ),
+            const Color(0xFF94A9E8).withValues(alpha: dark ? .06 : .12),
           ],
+          const [0, .58, 1],
         ),
     );
   }

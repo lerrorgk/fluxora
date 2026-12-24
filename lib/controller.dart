@@ -1,10 +1,13 @@
+import 'package:fluxora/common/diagnostic_redaction.dart';
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi' show Abi;
 import 'dart:io';
 import 'dart:isolate';
 
 import 'package:archive/archive_io.dart';
 import 'package:fluxora/clash/clash.dart';
+import 'package:fluxora/clash/interface.dart' show AndroidClashInterface;
 import 'package:fluxora/enum/enum.dart';
 import 'package:fluxora/helper/helper.dart';
 
@@ -13,9 +16,10 @@ import 'package:fluxora/plugins/service.dart' as vpn_service;
 import 'package:fluxora/providers/providers.dart';
 import 'package:fluxora/state.dart';
 import 'package:fluxora/views/proxies/common.dart';
+import 'package:fluxora/views/about/update_install_dialog.dart';
 import 'package:fluxora/widgets/dialog.dart';
+import 'package:fluxora/widgets/page_background_image.dart';
 import 'package:collection/collection.dart';
-import 'package:proxy/windows_proxy.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -26,25 +30,41 @@ import 'package:synchronized/synchronized.dart';
 import 'package:tray_manager/tray_manager.dart';
 
 import 'package:wakelock_plus/wakelock_plus.dart';
-import 'package:yaml/yaml.dart';
 
-import 'common/archive.dart'
-    show FluxoraBackupFiles, backupAccessControl, profileFilesLock, restoreBackupFiles, routingBackupFiles;
+import 'common/archive.dart' show backupAccessControl, restoreBackupFiles;
+import 'common/atomic_file.dart';
+import 'common/backup_archive.dart';
+import 'common/backup_restore_preview.dart';
+import 'common/backup_secret_policy.dart';
+import 'common/backup_transaction.dart';
+import 'common/config_diff.dart';
 import 'common/common.dart';
+import 'common/quick_control_window.dart';
+import 'common/startup_cancellation.dart';
+import 'common/startup_timing.dart';
 import 'common/external_control.dart';
 import 'common/flclash_database_extractor.dart';
+import 'common/profile_recovery.dart';
+import 'common/node_overrides.dart';
 import 'manager/chain_proxy_manager.dart';
 import 'manager/fixed_proxy_routes.dart';
 import 'manager/profile_chain_manager.dart';
-import 'manager/warp_manager.dart';
+import 'manager/mesh_manager.dart';
 import 'models/fixed_proxy_route.dart';
-import 'models/warp_config.dart';
-import 'services/persistence_schema.dart';
+import 'services/core_health_service.dart';
 import 'services/network_fingerprint_provider.dart';
 import 'services/system_proxy_readback.dart';
 import 'services/tun_readback.dart';
 import 'models/models.dart';
 import 'views/profiles/override_profile.dart';
+
+@visibleForTesting
+bool shouldStartAfterAppRecovery({
+  required bool hasProfile,
+  required bool isRunning,
+  required bool autoRun,
+  required bool needsRecovery,
+}) => hasProfile && (isRunning || autoRun || needsRecovery);
 
 class AppController {
   int? lastProfileModified;
@@ -66,20 +86,98 @@ class AppController {
   WidgetRef get ref => _ref;
 
   Timer? _wakelockSyncTimer;
+  Future<void>? _initializationFuture;
+  bool _coreStateSyncPending = false;
   Completer<void>? _exitLock;
   final Lock _coreLifecycleLock = Lock(reentrant: true);
+  bool _publishingDnsOverride = false;
+  bool get publishingDnsOverride => _publishingDnsOverride;
+  bool _publishingProfileRollback = false;
+  bool get publishingProfileRollback => _publishingProfileRollback;
   int _backgroundLoadVersion = 0;
+  String? _pendingStartupProfileId;
+  bool _pendingStartupDelayRetry = false;
+  int? _groupsRefreshGeneration;
 
   int _updateGroupsRetryCount = 0;
-  bool _isUpdatingGroups = false;
+  int? _updatingGroupsGeneration;
   Timer? _updateGroupsRetryTimer;
   int _coreGeneration = 0;
-  final Set<DelayTestTarget> _manualDelayTargets = {};
+  int get delayConfigGeneration => _coreGeneration;
+  bool get canTestProxyDelay =>
+      !_disposed &&
+      _cancelStart == null &&
+      !_ref.read(isRestartingCoreProvider) &&
+      _ref.read(connectionTargetProvider) == null &&
+      _ref.read(initProvider);
+  int _groupDelayGeneration = 0;
+  int get groupDelayGeneration => _groupDelayGeneration;
+  ({int mixedPort, ExternalControllerStatus controller})? _appliedPortSettings;
+  String? _appliedProfileId;
+  bool canTestProfileDelay(String profileId) =>
+      canTestProxyDelay &&
+      _ref.read(currentProfileIdProvider) == profileId &&
+      (_appliedProfileId == null || _appliedProfileId == profileId);
+  // null marks an individual probe. A newer probe takes ownership immediately.
+  final Map<DelayTestTarget, String?> _manualDelayTargets = {};
+  final Map<DelayTestTarget, int> _activeDelayBatchTargets = {};
+  final Map<DelayTestTarget, int> _backgroundTimeoutCounts = {};
   final Map<String, Completer<void>> _profileUpdates = {};
   Timer? _idleGcTimer;
   int _localIpRequest = 0;
 
-  AppController(this.context, WidgetRef ref) : _ref = ref;
+  final Future<AuthorizeCode> Function({required bool currentCoreUsesHelper})
+  _authorizeCore;
+
+  AppController(
+    this.context,
+    WidgetRef ref, {
+    Future<AuthorizeCode> Function({required bool currentCoreUsesHelper})?
+    authorizeCore,
+  }) : _ref = ref,
+       _authorizeCore = authorizeCore ?? system.authorizeCore;
+
+  bool _disposed = false;
+  bool _deferredStartupProfilePreparation = false;
+  String? _deferredStartupProfileId;
+  int? _deferredStartupCoreGeneration;
+  Completer<void>? _startupProfilePreparationCancellation;
+  vpn_service.Service? _nativeEventSource;
+
+  void startNativeEventListening() {
+    if (_disposed) return;
+    final source = vpn_service.service;
+    if (identical(source, _nativeEventSource)) return;
+    _nativeEventSource?.removeNativeEventCallback(_handleNativeEvent);
+    _nativeEventSource = source;
+    source?.addNativeEventCallback(_handleNativeEvent);
+  }
+
+  /// Releases the UI controller's observers, without stopping the native VPN.
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _cancelDeferredStartupProfilePreparation();
+    // Dispose the UI-side config read without stopping a native or Core VPN
+    // session; a detached preparation must not publish after the controller.
+    final preparation = _cancelStart;
+    if (preparation != null && !preparation.isCompleted) {
+      preparation.complete();
+    }
+    cancelDelayTests();
+    _nativeEventSource?.removeNativeEventCallback(_handleNativeEvent);
+    _nativeEventSource = null;
+    stopCoreWatchdog();
+    stopWakelockAutoRecovery();
+    _idleGcTimer?.cancel();
+    _cancelConnectionCheck();
+    _updateGroupsRetryTimer?.cancel();
+    _coreGeneration++;
+    _backgroundLoadVersion++;
+    _groupDelayGeneration++;
+    _localIpRequest++;
+    globalState.stopUpdateTasks();
+  }
 
   /// P2.6-D: re-targets this controller at [newContext] **without** creating a
   /// new instance.
@@ -96,6 +194,7 @@ class AppController {
   DateTime _lastModeChangeTime = DateTime.fromMillisecondsSinceEpoch(0);
 
   void scheduleIdleGc({Duration delay = const Duration(seconds: 2)}) {
+    if (_disposed) return;
     _idleGcTimer?.cancel();
     _idleGcTimer = Timer(delay, () {
       _idleGcTimer = null;
@@ -142,29 +241,51 @@ class AppController {
   }
 
   void selectProxy(String groupName, String proxyName) {
-    unawaited(changeProxy(groupName: groupName, proxyName: proxyName)
-        .catchError((Object error) {
-      commonPrint.log('Node selection failed: $error');
-      globalState.showNotifier(error.formatError);
-    }));
+    unawaited(
+      changeProxy(groupName: groupName, proxyName: proxyName).catchError((
+        Object error,
+      ) {
+        commonPrint.log('Node selection failed: $error');
+        globalState.showNotifier(error.formatError);
+      }),
+    );
   }
 
   void _invalidateCoreReads() {
+    cancelDelayTests();
+    _manualDelayTargets.clear();
+    final delays = _ref.read(delayDataSourceProvider);
+    if (delays.values.any((values) => values.containsValue(0))) {
+      _ref.read(delayDataSourceProvider.notifier).value = {
+        for (final entry in delays.entries)
+          entry.key: {
+            for (final value in entry.value.entries)
+              if (value.value != 0) value.key: value.value,
+          },
+      };
+    }
+    _invalidateGroupDelays();
+    _backgroundTimeoutCounts.clear();
     _coreGeneration++;
     _backgroundLoadVersion++;
-    _connectionCheckGeneration++;
-    _ipRefreshTimer?.cancel();
-    _ref.read(connectionCheckProvider.notifier).state = ConnectionCheck.untested;
+    _groupsRefreshGeneration = null;
+    _discardObservedRoute();
+    _pendingStartupDelayRetry = false;
+    _pendingStartupProfileId = null;
+    lastSpeedTestOutbound = null;
     _updateGroupsRetryTimer?.cancel();
     _updateGroupsRetryTimer = null;
     _updateGroupsRetryCount = 0;
   }
 
   Future<void> restartCore() {
+    _cancelDeferredStartupProfilePreparation();
     return _coreLifecycleLock.synchronized(() async {
       _ref.read(isRestartingCoreProvider.notifier).state = true;
       try {
         await _restartCore();
+      } on StartupCancelled {
+        // An explicit stop owns cleanup; it must not be reported as failure.
       } catch (err) {
         _reportCoreRestartFailure(err);
         rethrow;
@@ -177,26 +298,40 @@ class AppController {
   Future<void> _restartCore({
     bool setupConfig = true,
     bool refreshData = true,
-  }) async {
+    bool requireWindowsHelper = false,
+  }) => _withCorePreparation((cancellation) async {
+    final restartTimer = Stopwatch()..start();
     commonPrint.log('restart core');
+    _appliedPortSettings = null;
+    _appliedProfileId = null;
+    _ref.read(appliedMixedPortProvider.notifier).state = null;
     _invalidateCoreReads();
 
     final wasRunning = _ref.read(runTimeProvider.notifier).isStart;
-    // 两种重启语义，由设置决定：默认让服务状态跟随内核（Bettbox 行为），
-    // 打开设置后保持隧道在线，重启期间不断网。
+    // Read storage here so every restart entry honors the saved mode, including
+    // a cold launch before the settings page has initialized its UI state.
     final keepVpnService =
-        system.isAndroid && globalState.restartCoreKeepsService;
+        system.isAndroid &&
+        ((await preferences.sharedPreferencesCompleter.future)?.getBool(
+              Preferences.restartCoreKeepsServiceKey,
+            ) ??
+            false);
     if (wasRunning) {
-      await globalState.handleStop(!keepVpnService);
-      _ref.read(runTimeProvider.notifier).value = null;
-      if (!keepVpnService) {
-        // Android 的 VpnService 不会在 stopVpn() 返回时立刻消失：紧接着
-        // startVpn() 会撞上还没拆完的旧会话，表现就是"重启后服务起不来"，
-        // 偶尔能成是因为那一次拆得够快。等它真的停了再继续。
-        for (var i = 0; i < 15; i++) {
-          if (!await globalState.isVpnServiceRunning()) break;
-          await Future.delayed(const Duration(milliseconds: 200));
+      _stoppingForRestart = !keepVpnService;
+      try {
+        await globalState.handleStop(!keepVpnService);
+        _ref.read(runTimeProvider.notifier).value = null;
+        if (!keepVpnService) {
+          // Android 的 VpnService 不会在 stopVpn() 返回时立刻消失：紧接着
+          // startVpn() 会撞上还没拆完的旧会话，表现就是"重启后服务起不来"，
+          // 偶尔能成是因为那一次拆得够快。等它真的停了再继续。
+          for (var i = 0; i < 15; i++) {
+            if (!await globalState.isVpnServiceRunning()) break;
+            await Future.delayed(const Duration(milliseconds: 200));
+          }
         }
+      } finally {
+        _stoppingForRestart = false;
       }
     }
     if (system.isAndroid) {
@@ -205,7 +340,6 @@ class AppController {
       // 之后解析仍然指向已经失效的连接，表现就是"重启完还是不通"。
       await clashCore.flushFakeIP();
       await clashCore.flushDnsCache();
-      await clashCore.requestGc(forceFreeOSMemory: true);
       if (wasRunning) {
         // 给系统一点时间真正拆掉 TUN。Bettbox 用的是固定 500ms，这里保留
         // 同样的下限，再叠加前面的状态轮询。
@@ -214,62 +348,126 @@ class AppController {
     }
     if (system.isDesktop) {
       lastProfileModified = null;
-      _controllerPortResolved = false;
-      await clashService!.reStart();
+      await clashService!.reStart(requireHelper: requireWindowsHelper);
     }
     await _initCore();
+    checkStartupCancellation(cancellation);
 
     final configured = setupConfig
-        ? await _setupCoreConfig(requireRequestedTun: wasRunning)
+        ? await _setupCoreConfig(
+            requireRequestedTun: wasRunning,
+            preferCachedProviderNodes: true,
+            cancellation: cancellation,
+          )
         : false;
     if (wasRunning && setupConfig && !configured) {
       throw StateError(appLocalizations.checkOrAddProfile);
     }
-    if (refreshData && configured) {
+    if (refreshData && configured && !wasRunning) {
       await updateGroups();
       await updateProviders();
       scheduleIdleGc();
     }
 
     if (wasRunning) {
-      // 起服务同样可能被系统拒绝（旧会话未释放 / 前台限制），重试几次再放弃。
+      // Android already retries establishment inside the native start request.
       for (var attempt = 0; attempt < 3; attempt++) {
         try {
-          await globalState.handleStart([
-            updateRunTime,
-            updateTraffic,
-          ], !keepVpnService);
+          await globalState.handleStart(
+            tasks: [updateRunTime, updateTraffic],
+            includeVpnService: !keepVpnService,
+            vpnStartTimeout: const Duration(seconds: 15),
+            cancellation: cancellation,
+          );
+          checkStartupCancellation(cancellation);
           break;
         } catch (e) {
+          checkStartupCancellation(cancellation);
           commonPrint.log(
             'restartCore: start attempt ${attempt + 1} failed: $e',
           );
-          if (attempt == 2) rethrow;
+          if (system.isAndroid || attempt == 2) rethrow;
           await Future.delayed(const Duration(milliseconds: 400));
         }
       }
       if (_ref.read(runTimeProvider) == null) {
         _ref.read(runTimeProvider.notifier).value = 0;
       }
+      commonPrint.log(
+        'Core restart restored the VPN tunnel in ${restartTimer.elapsedMilliseconds} ms',
+      );
       _scheduleCheckIpRefresh();
-      _backgroundLoad();
+      if (system.isDesktop && _ref.read(realTunEnableProvider)) {
+        unawaited(_observeTun());
+      }
+      if (refreshData && configured) {
+        final version = _backgroundLoadVersion;
+        // A detached refresh must not inherit the reentrant restart lock.
+        Zone.root.run(() => unawaited(_refreshCoreDataAfterRestart(version)));
+      } else {
+        _backgroundLoad();
+      }
+    }
+  });
+
+  Future<void> _refreshCoreDataAfterRestart(int version) async {
+    bool isCurrent() => context.mounted && version == _backgroundLoadVersion;
+    try {
+      await _coreLifecycleLock.synchronized(() async {
+        if (isCurrent()) await _updateGroups();
+      });
+      if (!isCurrent()) return;
+      final providers = await clashCore.getExternalProviders();
+      if (!isCurrent()) return;
+      _ref.read(providersProvider.notifier).value = providers;
+      scheduleIdleGc();
+    } catch (error) {
+      commonPrint.log('Core restart background refresh failed: $error');
     }
   }
 
-  Future<void> updateStatus(bool isStart) {
+  Future<void> updateStatus(bool isStart) async {
+    if (_disposed) return;
+    _cancelDeferredStartupProfilePreparation();
     final generation = ++_connectionIntent;
+    _ref.read(connectionOperationErrorProvider.notifier).state = null;
+    if (!isStart) stopCoreWatchdog();
     final cancellation = _cancelStart;
     if (!isStart && cancellation != null && !cancellation.isCompleted) {
       cancellation.complete();
     }
     _ref.read(connectionTargetProvider.notifier).state = isStart;
-    return _coreLifecycleLock.synchronized(() async {
-      if (generation != _connectionIntent) return;
+    if (!isStart &&
+        system.isAndroid &&
+        (cancellation != null || globalState.isStart)) {
+      try {
+        await vpn_service.service?.stopVpn().timeout(
+          const Duration(seconds: 3),
+        );
+      } catch (error) {
+        commonPrint.log('Immediate Android VPN stop failed: $error');
+      }
+    }
+    await _coreLifecycleLock.synchronized(() async {
+      if (_disposed || generation != _connectionIntent) return;
       try {
         await _updateStatus(isStart);
+        if (isStart &&
+            _watchdogActivated &&
+            globalState.isStart &&
+            generation == _connectionIntent) {
+          startCoreWatchdog();
+        }
+      } catch (error) {
+        if (!_disposed && context.mounted && generation == _connectionIntent) {
+          _ref.read(connectionOperationErrorProvider.notifier).state =
+              redactDiagnosticText(error.toString());
+        }
+        rethrow;
       } finally {
-        if (generation == _connectionIntent) {
+        if (!_disposed && context.mounted && generation == _connectionIntent) {
           _ref.read(connectionTargetProvider.notifier).state = null;
+          if (isStart) _drainPendingStartupDelayRetry();
         }
       }
     });
@@ -278,6 +476,27 @@ class AppController {
   int _connectionIntent = 0;
   Completer<void>? _cancelStart;
   bool _isStarting = false;
+  bool _stoppingForRestart = false;
+
+  // Profile/restart preparation shares the same stop signal as cold startup.
+  // Only reads are interruptible; publication and native apply stay serialized.
+  Future<T> _withCorePreparation<T>(
+    Future<T> Function(Completer<void>) action, {
+    Completer<void>? cancellation,
+  }) async {
+    final previous = _cancelStart;
+    final preparation = previous ?? cancellation ?? Completer<void>();
+    _cancelStart = preparation;
+    try {
+      if (_ref.read(connectionTargetProvider) == false) {
+        throw const StartupCancelled();
+      }
+      checkStartupCancellation(preparation);
+      return await action(preparation);
+    } finally {
+      if (identical(_cancelStart, preparation)) _cancelStart = previous;
+    }
+  }
 
   Future<void> _updateStatus(bool isStart) async {
     if (isStart) {
@@ -294,6 +513,8 @@ class AppController {
       _cancelStart = cancellation;
       try {
         await _fastStart(cancellation);
+      } on StartupCancelled {
+        // A stop request owns cleanup and the next connection intent.
       } finally {
         _cancelStart = null;
         _isStarting = false;
@@ -302,16 +523,17 @@ class AppController {
         _ref.read(runTimeProvider.notifier).value = 0;
       }
     } else {
+      // A refused stop remains retryable, but it is never permission to restart.
+      stopCoreWatchdog();
       _invalidateCoreReads();
-      try {
-        await globalState.handleStop();
-      } finally {
-        _ref.read(runTimeProvider.notifier).value = null;
-        clashCore.resetTraffic();
-        _ref.read(trafficsProvider.notifier).clear();
-        _ref.read(totalTrafficProvider.notifier).value = Traffic();
-        addCheckIpNumDebounce();
-      }
+      _ref.read(connectionCheckProvider.notifier).state =
+          ConnectionCheck.untested;
+      await globalState.handleStop();
+      _ref.read(runTimeProvider.notifier).value = null;
+      clashCore.resetTraffic();
+      _ref.read(trafficsProvider.notifier).clear();
+      _ref.read(totalTrafficProvider.notifier).value = Traffic();
+      addCheckIpNumDebounce();
     }
   }
 
@@ -319,180 +541,434 @@ class AppController {
     if (_ref.read(currentProfileProvider) == null) {
       throw StateError(appLocalizations.checkOrAddProfile);
     }
-    if (!await _setupCoreConfig(requireRequestedTun: true)) {
+    final startupTimer = Stopwatch()..start();
+    if (!await _setupCoreConfig(
+      requireRequestedTun: true,
+      preferCachedProviderNodes: true,
+      cancellation: cancellation,
+    )) {
       throw StateError(appLocalizations.checkError);
     }
+    final configReadyMs = startupTimer.elapsedMilliseconds;
     if (cancellation.isCompleted) return;
     await globalState.handleStart(
-      [updateRunTime, updateTraffic],
-      true,
-      cancellation,
+      tasks: [updateRunTime, updateTraffic],
+      includeVpnService: true,
+      cancellation: cancellation,
+    );
+    final totalStartupMs = startupTimer.elapsedMilliseconds;
+    commonPrint.log(
+      '[Startup] session=${StartupTiming.session} '
+      'stage=vpn_proxy_start_ready config=${configReadyMs}ms '
+      'activation=${totalStartupMs - configReadyMs}ms '
+      'total=${totalStartupMs}ms',
     );
     if (cancellation.isCompleted) return;
     if (_ref.read(runTimeProvider) == null) {
       _ref.read(runTimeProvider.notifier).value = 0;
     }
-    _scheduleCheckIpRefresh();
-    _backgroundLoad();
+    _pendingStartupProfileId = _ref.read(currentProfileIdProvider);
+    _scheduleCheckIpRefresh(immediate: true);
+    if (system.isDesktop && _ref.read(realTunEnableProvider)) {
+      unawaited(_observeTun());
+    }
+    if (desktopLocalProxyOnly) _loadPendingStartupData();
   }
 
-  Timer? _ipRefreshTimer;
-  int _connectionCheckGeneration = 0;
+  bool get desktopLocalProxyOnly => _ref.read(desktopLocalProxyOnlyProvider);
 
-  void refreshConnectionCheck({bool immediate = false}) =>
-      _scheduleCheckIpRefresh(immediate: immediate);
+  @visibleForTesting
+  Future<bool> Function()? connectionProbeForTest;
+
+  @visibleForTesting
+  int connectionCheckAttemptsForTest = 0;
+
+  @visibleForTesting
+  bool get canCheckConnectionForTest =>
+      _canCheckConnection(_connectionCheckGeneration);
+
+  void _requestStartupDelayRetry() {
+    if (_disposed || !context.mounted) return;
+    if (!_ref.read(initProvider) ||
+        _ref.read(connectionTargetProvider) == true ||
+        _cancelStart != null) {
+      _pendingStartupDelayRetry = true;
+      return;
+    }
+    if (!canTestProxyDelay) return;
+    unawaited(testCurrentProxyDelay(startup: true, onlyIfTimedOut: true));
+  }
+
+  void _drainPendingStartupDelayRetry() {
+    if (!_pendingStartupDelayRetry || !canTestProxyDelay) return;
+    _pendingStartupDelayRetry = false;
+    unawaited(testCurrentProxyDelay(startup: true, onlyIfTimedOut: true));
+  }
+
+  @visibleForTesting
+  void drainPendingStartupDelayRetryForTest() =>
+      _drainPendingStartupDelayRetry();
+
+  Timer? _ipRefreshTimer;
+  DateTime? _lastRouteAttempt;
+  bool _awaitingRoute = false;
+
+  void _discardObservedRoute() {
+    _lastRouteAttempt = null;
+    _awaitingRoute = false;
+    _cancelConnectionCheck();
+    _ref.invalidate(connectionProbeChainProvider);
+    _ref.invalidate(runtimeDelayProvider);
+  }
+
+  int _connectionCheckGeneration = 0;
+  HttpClient? _connectionCheckClient;
+  ({
+    int localPort,
+    String host,
+    int port,
+    String? profileId,
+    Mode mode,
+    int generation,
+    String configuredUrl,
+    DateTime at,
+  })?
+  _probeEndpoint;
+  VoidCallback? _resumeConnectionCheck;
+
+  void _cancelConnectionCheck() {
+    _connectionCheckGeneration++;
+    _probeEndpoint = null;
+    _ipRefreshTimer?.cancel();
+    _connectionCheckClient?.close(force: true);
+    _connectionCheckClient = null;
+    if (_resumeConnectionCheck case final resume?) {
+      globalState.backgroundMode.removeListener(resume);
+      _resumeConnectionCheck = null;
+    }
+  }
+
+  void refreshConnectionCheck({bool immediate = false}) {
+    refreshSystemProxyStatus();
+    _scheduleCheckIpRefresh(immediate: immediate);
+  }
+
+  /// Observe external proxy changes without taking ownership back or probing
+  /// the network. Apply/release operations remain owned by ProxyManager.
+  void refreshSystemProxyStatus() {
+    if (_disposed ||
+        !context.mounted ||
+        !system.isWindows ||
+        globalState.isExiting ||
+        !_ref.read(runTimeProvider.notifier).isStart ||
+        !_ref.read(networkSettingProvider).systemProxy ||
+        _ref.read(isRestartingCoreProvider) ||
+        _ref.read(connectionTargetProvider) != null) {
+      return;
+    }
+    _ref.read(systemProxyAppliedProvider.notifier).state = ProxyOwnership.read()
+        ?.sameRouting(
+          ProxySnapshot(enable: 1, server: '127.0.0.1:$effectiveMixedPort'),
+        );
+  }
 
   void _scheduleCheckIpRefresh({bool immediate = false}) {
-    final generation = ++_connectionCheckGeneration;
-    _ref.read(connectionCheckProvider.notifier).state = ConnectionCheck.untested;
-    _ipRefreshTimer?.cancel();
+    if (_disposed || !context.mounted || globalState.isExiting) return;
+    detectionState.invalidate();
+    _cancelConnectionCheck();
+    final generation = _connectionCheckGeneration;
+    _ref.read(connectionCheckProvider.notifier).state =
+        immediate &&
+            _ref.read(runTimeProvider.notifier).isStart &&
+            !desktopLocalProxyOnly
+        ? ConnectionCheck.checking
+        : ConnectionCheck.untested;
     if (!_ref.read(runTimeProvider.notifier).isStart &&
         _ref.read(connectionTargetProvider) != true) {
       return;
     }
-    final delay = immediate ? Duration.zero : const Duration(seconds: 1);
-    _ipRefreshTimer = Timer(delay, () {
+    void refresh() {
+      if (!context.mounted ||
+          globalState.isExiting ||
+          generation != _connectionCheckGeneration) {
+        return;
+      }
       if (!_ref.read(runTimeProvider.notifier).isStart) return;
-      // Restarting the core (and the notification's 重置, which goes through
-      // it) changes the exit IP. The old result has to be cleared, not just
-      // refreshed: `startCheck()` without `clearPrevious` keeps the previous
-      // `ipInfo` on screen while the new request runs, and if that request
-      // fails — likely, one second after a restart — the stale IP simply stays
-      // there. That is the reported "重置后 IP 检测不会重新获取".
       detectionState.startCheck(immediate: true, clearPrevious: true);
       addCheckIpNumDebounce();
       unawaited(_checkConnection(generation));
+    }
+
+    if (immediate) {
+      refresh();
+    } else {
+      _ipRefreshTimer = Timer(const Duration(seconds: 1), refresh);
+    }
+  }
+
+  bool _canCheckConnection(int generation) =>
+      !_disposed &&
+      context.mounted &&
+      !globalState.isExiting &&
+      generation == _connectionCheckGeneration &&
+      _ref.read(runTimeProvider.notifier).isStart &&
+      _ref.read(connectionTargetProvider) != false;
+
+  Future<void> _checkConnection(int generation, {int retries = 0}) async {
+    if (!_canCheckConnection(generation)) return;
+    if (globalState.backgroundMode.value) {
+      // Do not leave startup data waiting on a hidden window or poll in the tray.
+      _loadPendingStartupData();
+      void resume() {
+        if (globalState.backgroundMode.value) return;
+        globalState.backgroundMode.removeListener(resume);
+        _resumeConnectionCheck = null;
+        unawaited(_checkConnection(generation, retries: retries));
+      }
+
+      _resumeConnectionCheck = resume;
+      globalState.backgroundMode.addListener(resume);
+      return;
+    }
+    connectionCheckAttemptsForTest++;
+    final routeOnly = desktopLocalProxyOnly;
+    if (retries == 0 && !routeOnly) {
+      _ref.read(connectionCheckProvider.notifier).state =
+          ConnectionCheck.checking;
+    }
+    final configured = getRealTestUrl(null);
+    final port = effectiveMixedPort;
+    // A single service can fail while the proxy still works. Alternate only
+    // the built-in target, with one request per attempt through the same port.
+    final target =
+        configured == defaultTestUrl && retries >= 2 && retries.isEven
+        ? TargetService.google.testUrl
+        : configured;
+    final reachable =
+        await (connectionProbeForTest?.call() ??
+            _probeConnection(target, port));
+    if (!_canCheckConnection(generation)) return;
+    if (configured != getRealTestUrl(null) || port != effectiveMixedPort) {
+      return _checkConnection(generation);
+    }
+
+    if (routeOnly) {
+      // Local-proxy-only mode must not claim the whole device is connected.
+      // Its own request still reveals the route for the configured probe URL,
+      // without taking over system proxy or TUN settings.
+      if (_ref.read(connectionProbeChainProvider).isNotEmpty) {
+        final awaitingStartupData = _pendingStartupProfileId != null;
+        _loadPendingStartupData();
+        if (!awaitingStartupData) _requestStartupDelayRetry();
+        return;
+      }
+    } else {
+      _ref.read(connectionCheckProvider.notifier).state = reachable
+          ? ConnectionCheck.reachable
+          : retries == 0
+          ? ConnectionCheck.checking
+          : ConnectionCheck.limited;
+    }
+    // Prioritize the first connectivity check. A failed short retry still needs
+    // the proxy list so the user can choose another node manually.
+    final awaitingStartupData = _pendingStartupProfileId != null;
+    if (reachable || retries > 0) _loadPendingStartupData();
+    if (reachable && !awaitingStartupData && !routeOnly) {
+      _requestStartupDelayRetry();
+    }
+    if (reachable && !routeOnly) return;
+
+    // Long transfers can outlast startup retries. Keep the warning visible
+    // until a fresh probe succeeds, backing off while the outage persists.
+    final delay = switch (retries) {
+      0 => const Duration(milliseconds: 600),
+      1 => const Duration(seconds: 10),
+      2 => const Duration(seconds: 30),
+      3 => const Duration(minutes: 1),
+      4 => const Duration(minutes: 2),
+      _ => const Duration(minutes: 5),
+    };
+    _ipRefreshTimer = Timer(delay, () {
+      unawaited(_checkConnection(generation, retries: retries + 1));
     });
   }
 
-  int? _activeCheckGeneration;
-
-  Future<void> recheckRunningConnection() async {
-    if (!context.mounted || !_ref.read(runTimeProvider.notifier).isStart ||
-        _ref.read(coreBusyProvider) || _ref.read(connectionTargetProvider) != null ||
-        _ipRefreshTimer?.isActive == true ||
-        _activeCheckGeneration == _connectionCheckGeneration) {
+  // Only the app's own loopback probe socket identifies its rule path.
+  // Do not infer it from other applications' most recent connections.
+  void observeConnectionProbe(TrackerInfo info) {
+    final endpoint = _probeEndpoint;
+    if (endpoint == null || _disposed || !context.mounted) return;
+    if (DateTime.now().difference(endpoint.at) > const Duration(seconds: 10)) {
+      _probeEndpoint = null;
       return;
     }
-    await _checkConnection(_connectionCheckGeneration, periodic: true);
+    final metadata = info.metadata;
+    final destination = InternetAddress.tryParse(metadata.destinationIP);
+    final expectedHost = InternetAddress.tryParse(endpoint.host);
+    final hostMatches = metadata.host.isNotEmpty
+        ? metadata.host.toLowerCase() == endpoint.host
+        : expectedHost != null && destination?.address == expectedHost.address;
+    if (metadata.sourcePort != endpoint.localPort.toString() ||
+        metadata.sourceIP != '127.0.0.1' ||
+        metadata.network != 'tcp' ||
+        metadata.destinationPort != endpoint.port.toString() ||
+        !hostMatches) {
+      return;
+    }
+    _probeEndpoint = null;
+    if (_ref.read(runTimeProvider) == null ||
+        _ref.read(connectionTargetProvider) == false ||
+        endpoint.generation != _coreGeneration ||
+        endpoint.configuredUrl != getRealTestUrl(null) ||
+        endpoint.profileId != _ref.read(currentProfileIdProvider) ||
+        endpoint.mode != _ref.read(patchClashConfigProvider).mode ||
+        info.chains.isEmpty) {
+      return;
+    }
+    _awaitingRoute = false;
+    _ref.read(connectionProbeChainProvider.notifier).state = info.chains;
   }
 
-  Future<void> _checkConnection(int generation, {bool periodic = false}) async {
-    final port = effectiveMixedPort;
-    if (system.isWindows && _ref.read(networkSettingProvider).systemProxy) {
-      final applied = await WindowsProxyConnections.defaultUsesPort(port);
-      if (!context.mounted || generation != _connectionCheckGeneration) return;
-      if (_ref.read(networkSettingProvider).systemProxy && port == effectiveMixedPort) {
-        _ref.read(systemProxyAppliedProvider.notifier).state = applied;
-      }
-    }
-    if (port <= 0) return;
-    final configured = Uri.tryParse(getRealTestUrl(null));
-    final uri = configured != null && configured.scheme == 'https' && configured.host.isNotEmpty
-        ? configured : Uri.parse(defaultTestUrl);
-    _activeCheckGeneration = generation;
-    if (!periodic || _ref.read(connectionCheckProvider) == ConnectionCheck.untested) {
-      _ref.read(connectionCheckProvider.notifier).state = ConnectionCheck.checking;
-    }
-    final client = HttpClient()
-      ..badCertificateCallback = null
-      ..connectionTimeout = const Duration(seconds: 5)
-      ..findProxy = (_) => 'PROXY 127.0.0.1:$port';
-    var result = ConnectionCheck.limited;
+  Future<bool> _probeConnection(String target, int port) async {
+    final uri = Uri.tryParse(target);
+    if (uri == null) return false;
+    // Snapshot at dispatch. A connection may open after a profile change.
+    final generation = _coreGeneration;
+    final profileId = _ref.read(currentProfileIdProvider);
+    final mode = _ref.read(patchClashConfigProvider).mode;
+    final configuredUrl = getRealTestUrl(null);
+    _lastRouteAttempt = DateTime.now();
+    _awaitingRoute = mode == Mode.rule;
+    _probeEndpoint = null;
+    final client = _connectionCheckClient = HttpClient();
     try {
-      final status = await (() async {
-        final request = await client.getUrl(uri);
-        request.followRedirects = false;
-        final response = await request.close();
-        return response.statusCode;
-      })().timeout(const Duration(seconds: 5));
-      if (!context.mounted || generation != _connectionCheckGeneration) return;
-      if (status >= 200 && status < 300) {
-        final ruleMode = _ref.read(patchClashConfigProvider).mode == Mode.rule;
-        if (!ruleMode || await clashCore.clashInterface.checkDefaultRoute(uri.toString())) {
-          result = ConnectionCheck.reachable;
-        }
-      }
-    } catch (error) {
-      commonPrint.log('Connection check failed: ${error.runtimeType}');
+      return await probeProxyConnection(
+        client,
+        uri,
+        port,
+        onConnected: (localPort) {
+          // The alternate reachability check may match a different rule.
+          if (!identical(_connectionCheckClient, client) ||
+              target != configuredUrl) {
+            return;
+          }
+          _probeEndpoint = (
+            localPort: localPort,
+            host: uri.host,
+            port: uri.port,
+            profileId: profileId,
+            mode: mode,
+            generation: generation,
+            configuredUrl: configuredUrl,
+            at: DateTime.now(),
+          );
+        },
+      );
     } finally {
-      client.close(force: true);
-      if (_activeCheckGeneration == generation) _activeCheckGeneration = null;
+      if (identical(_connectionCheckClient, client)) {
+        _connectionCheckClient = null;
+      }
     }
-    if (context.mounted && generation == _connectionCheckGeneration &&
-        _ref.read(runTimeProvider.notifier).isStart) {
-      _ref.read(connectionCheckProvider.notifier).state = result;
+  }
+
+  void _loadPendingStartupData() {
+    final profileId = _pendingStartupProfileId;
+    _pendingStartupProfileId = null;
+    if (profileId == null ||
+        !context.mounted ||
+        globalState.isExiting ||
+        profileId != _ref.read(currentProfileIdProvider) ||
+        !_ref.read(runTimeProvider.notifier).isStart ||
+        _ref.read(connectionTargetProvider) == false) {
+      return;
     }
+    _backgroundLoad();
   }
 
   void _backgroundLoad() {
     final version = ++_backgroundLoadVersion;
     final generation = _coreGeneration;
+    final profileId = _ref.read(currentProfileIdProvider);
+    bool isCurrent() =>
+        context.mounted &&
+        !globalState.isExiting &&
+        version == _backgroundLoadVersion &&
+        generation == _coreGeneration &&
+        profileId == _ref.read(currentProfileIdProvider) &&
+        _ref.read(runTimeProvider.notifier).isStart &&
+        _ref.read(connectionTargetProvider) != false;
 
-    Future.microtask(() async {
+    Future<void>(() async {
       try {
+        if (!isCurrent()) return;
         final providers = await clashCore.getExternalProviders();
-        if (version != _backgroundLoadVersion || generation != _coreGeneration) {
-          return;
-        }
+        if (!isCurrent()) return;
         _ref.read(providersProvider.notifier).value = providers;
         List<Group> groups = [];
         for (var attempt = 0; attempt < 3; attempt++) {
-          if (version != _backgroundLoadVersion) return;
-          if (generation != _coreGeneration) return;
           if (attempt > 0) {
             await Future.delayed(Duration(milliseconds: 200 * attempt));
           }
-          groups = await clashCore.getProxiesGroups(preloadedProviders: providers);
+          if (!isCurrent()) return;
+          groups = await clashCore.getProxiesGroups(
+            preloadedProviders: providers,
+          );
           if (groups.isNotEmpty) break;
         }
-        if (version != _backgroundLoadVersion) return;
-        if (generation != _coreGeneration) return;
+        if (!isCurrent()) return;
 
         if (groups.isNotEmpty) {
           _ref.read(groupsProvider.notifier).value = groups;
+          _groupsRefreshGeneration = generation;
+          if (_ref.read(connectionCheckProvider) == ConnectionCheck.reachable ||
+              (desktopLocalProxyOnly &&
+                  _ref.read(connectionProbeChainProvider).isNotEmpty)) {
+            _requestStartupDelayRetry();
+          }
         }
-
-        await Future.delayed(const Duration(seconds: 2));
-        if (version != _backgroundLoadVersion) return;
-        await clashCore.requestGc(forceFreeOSMemory: true);
       } catch (e) {
         commonPrint.log('Background load error: $e');
       }
     });
   }
 
-  Future<bool> _setupCoreConfig({bool requireRequestedTun = false}) async {
-    var currentProfile = _ref.read(currentProfileProvider);
+  Future<bool> _setupCoreConfig({
+    Profile? profile,
+    bool requireRequestedTun = false,
+    bool preferCachedProviderNodes = false,
+    Completer<void>? cancellation,
+  }) async {
+    final currentProfile = profile ?? _ref.read(currentProfileProvider);
     if (currentProfile == null) {
       return false;
     }
-    // Running listeners already own their ports. Reserve a mixed port only
-    // while stopped; the controller can also be listening before Start.
-    if (!globalState.isStart && !_ref.read(runTimeProvider.notifier).isStart) {
+    // item 6 — the port probe belongs here: this runs before the core takes the
+    // port, so "occupied" can only mean someone else. It used to live in
+    // _updateClashConfig behind `!isStart`, but the start path calls
+    // handleStart() (which sets runTime) before that, so the guard was always
+    // false and the fallback never happened.
+    final patchConfig = _ref.read(patchClashConfigProvider);
+    // Reuse ports only after this controller has successfully applied the same settings.
+    if (!globalState.isStart ||
+        _appliedPortSettings?.mixedPort != patchConfig.mixedPort) {
       await _resolveMixedPortFallback();
     }
-    if (currentProfile.type == ProfileType.url && !await currentProfile.check()) {
-      final requestedId = currentProfile.id;
-      await updateProfile(currentProfile, applyAfterUpdate: false);
-      if (!context.mounted) return false;
-      final refreshed = _ref.read(currentProfileProvider);
-      if (refreshed == null ||
-          refreshed.id != requestedId ||
-          !await refreshed.check()) {
-        return false;
-      }
-      currentProfile = refreshed;
+    // The HTTP controller remains bound while the VPN listeners are stopped.
+    // Only a fresh Core or changed settings need another collision check.
+    if (_appliedPortSettings?.controller != patchConfig.externalController) {
+      await _resolveExternalControllerFallback();
     }
-    final patchConfig = _ref.read(patchClashConfigProvider);
-    final controllerEnabled = patchConfig.externalController == ExternalControllerStatus.open ||
-        await _forceLoopbackController();
-    await _resolveExternalControllerFallback(enabled: controllerEnabled);
+    await currentProfile.checkAndUpdate();
+    checkStartupCancellation(cancellation);
     final targetTun = patchConfig.tun.enable;
 
     final realTunEnable = await _prepareTun(targetTun);
+    checkStartupCancellation(cancellation);
     if (realTunEnable == null) return false;
-    if (requireRequestedTun && system.isDesktop && targetTun && !realTunEnable) {
+    if (requireRequestedTun &&
+        system.isDesktop &&
+        targetTun &&
+        !realTunEnable) {
       throw StateError(appLocalizations.tunMismatchOn);
     }
 
@@ -504,11 +980,25 @@ class AppController {
     final effectivePatchConfig = fallbackPort == null
         ? realPatchConfig
         : realPatchConfig.copyWith(mixedPort: fallbackPort);
+    final setupTimer = Stopwatch()..start();
+    commonPrint.log(
+      '[Config] prepare start provider_cache=$preferCachedProviderNodes',
+    );
     final params = await globalState.getSetupParams(
       pathConfig: effectivePatchConfig,
       profile: currentProfile,
+      preferCachedProviderNodes: preferCachedProviderNodes,
+      cancellation: cancellation,
     );
+    checkStartupCancellation(cancellation);
+    final generateMs = setupTimer.elapsedMilliseconds;
+    commonPrint.log('[Config] prepared=${generateMs}ms; applying to Core');
+    setupTimer.reset();
     final message = await clashCore.setupConfig(params);
+    checkStartupCancellation(cancellation);
+    commonPrint.log(
+      '[Config] generate=${generateMs}ms apply=${setupTimer.elapsedMilliseconds}ms',
+    );
     if (message.isNotEmpty) {
       final tolerable =
           _ref.read(appSettingProvider).tolerateRuleProviderErrors &&
@@ -527,20 +1017,26 @@ class AppController {
       // A fully clean apply retires the notice from the previous attempt.
       _ref.read(ruleProviderWarningsProvider.notifier).state = '';
     }
-    _ref.read(appliedMixedPortProvider.notifier).state = effectivePatchConfig.mixedPort;
-    _controllerPortResolved = controllerEnabled;
     _appliedProfileId = currentProfile.id;
+    unawaited(meshManager.cleanupRetired());
+    _ref.read(appliedMixedPortProvider.notifier).state =
+        effectivePatchConfig.mixedPort;
     if (globalState.isStart) await fixedProxyRoutes.refreshBindings();
     if (system.isDesktop) {
       final prefs = await preferences.sharedPreferencesCompleter.future;
       await prefs?.setBool('is_tun_running', realTunEnable);
     }
+    _appliedPortSettings = (
+      mixedPort: patchConfig.mixedPort,
+      controller: patchConfig.externalController,
+    );
     lastProfileModified = await currentProfile.profileLastModified;
     return true;
   }
 
   Future<void> updateRunTime() async {
     if (globalState.backgroundMode.value) return;
+    final generation = _coreGeneration;
     final startTime = globalState.startTime;
     if (startTime == null) {
       if (_ref.read(runTimeProvider) != null) {
@@ -553,6 +1049,12 @@ class AppController {
     // 都写一次 provider，等于让 UI 层白白醒一遍——`updateTraffic` 早就用
     // 同一个判定挡掉了，这里一直漏着。
     if (!await _shouldUpdateDashboardTick()) return;
+    if (!context.mounted ||
+        globalState.isExiting ||
+        generation != _coreGeneration ||
+        startTime != globalState.startTime) {
+      return;
+    }
 
     final startTimeStamp = startTime.millisecondsSinceEpoch;
     final nowTimeStamp = DateTime.now().millisecondsSinceEpoch;
@@ -581,6 +1083,7 @@ class AppController {
           lifecycleState == AppLifecycleState.resumed;
     }
 
+    if (quickControlWindow.active) return true;
     final bucket = DateTime.now().millisecondsSinceEpoch ~/ 500;
     if (_tickAllowedBucket == bucket) return _tickAllowed;
 
@@ -600,7 +1103,15 @@ class AppController {
   }
 
   Future<void> updateTraffic() async {
+    final generation = _coreGeneration;
+    final startTime = globalState.startTime;
+    bool current() =>
+        context.mounted &&
+        !globalState.isExiting &&
+        generation == _coreGeneration &&
+        startTime == globalState.startTime;
     final shouldUpdateDashboard = await _shouldUpdateDashboardTick();
+    if (!current()) return;
     final enableTraySpeed =
         system.isMacOS && _ref.read(vpnSettingProvider).enableTraySpeed;
 
@@ -608,17 +1119,7 @@ class AppController {
       return;
     }
 
-    // Each core read stands alone: a single failing call must not take the
-    // notification and the dashboard down with it. Before this guard one
-    // throwing call (the first one, `getTotalTraffic`) aborted the whole tick —
-    // no traffic data, and the speed notification never got its update.
-    try {
-      _ref.read(totalTrafficProvider.notifier).value = await clashCore
-          .getTotalTraffic();
-    } catch (e) {
-      commonPrint.log('updateTraffic: getTotalTraffic failed: $e');
-    }
-
+    // 先更新即时速度图表，累计值读取在部分平台上会比速率读取慢。
     // null 表示这一轮没读到，不是"这一轮没有流量"。
     Traffic? traffic;
     try {
@@ -626,16 +1127,24 @@ class AppController {
     } catch (e) {
       commonPrint.log('[traffic] getTraffic failed: ${e.runtimeType}: $e');
     }
+    if (!current()) return;
 
-    // 读失败就整轮跳过，不要拿一个默认的 Traffic()（全 0）去覆盖通知栏：
-    // 用户看到的是"速度在真实值和 0 之间跳"，比不更新更糟。
-    if (traffic == null) return;
-
-    if (shouldUpdateDashboard) {
-      _ref.read(trafficsProvider.notifier).addTraffic(traffic);
+    if (traffic != null) {
+      if (shouldUpdateDashboard) {
+        _ref.read(trafficsProvider.notifier).addTraffic(traffic);
+      }
     }
 
-    if (enableTraySpeed) {
+    // 累计值独立读取；它变慢或失败时，当前速度已先显示，不会让图表空等。
+    try {
+      final total = await clashCore.getTotalTraffic();
+      if (!current()) return;
+      _ref.read(totalTrafficProvider.notifier).value = total;
+    } catch (e) {
+      commonPrint.log('updateTraffic: getTotalTraffic failed: $e');
+    }
+
+    if (current() && traffic != null && enableTraySpeed) {
       await tray.updateSpeed(traffic);
     }
   }
@@ -660,52 +1169,95 @@ class AppController {
     _ref.read(currentProfileIdProvider.notifier).value = profile.id;
   }
 
-  /// item 3 — remove every profile's override rules and all global scripts.
-  ///
-  /// Deliberately one explicit action with a confirmation in the UI: the data
-  /// spans every profile, so there is no per-item undo. Ports, proxies and
-  /// subscriptions themselves are untouched.
-  Future<void> clearAllRulesAndScripts() async {
-    final config = globalState.config;
-    final cleared = config.copyWith(
-      scriptProps: const ScriptProps(),
-      profiles: config.profiles
-          .map(
-            (profile) => profile.copyWith(overrideData: const OverrideData()),
-          )
-          .toList(),
-    );
-    globalState.config = cleared;
-    await preferences.saveConfig(cleared);
-    setProfiles(cleared.profiles);
-    await updateClashConfig();
-  }
-
   Future<void> deleteProfile(String id) async {
-    File? profileFile;
-    Directory? providersDir;
-    try {
-      profileFile = File(await appPath.getProfilePath(id));
-      providersDir = Directory(await appPath.getProvidersDirPath(id));
-    } on FormatException {
-      // Older releases could persist invalid IDs. Their metadata can still be
-      // removed, but no file can safely be attributed to them.
-    }
-    _profileUpdates.remove(id);
-    _ref.read(profilesProvider.notifier).deleteProfileById(id);
-    if (profileFile != null && providersDir != null) {
-      if (await profileFile.exists()) await profileFile.delete();
-      if (await providersDir.exists()) {
-        await providersDir.delete(recursive: true);
+    final config = globalState.config;
+    final affectedAggregates = <String>{};
+    final promotedBases = <String, String?>{};
+    final nextAggregates = <AggregateProfile>[];
+    final removedAggregateProfiles = <String>{};
+    for (final aggregate in config.aggregates) {
+      final isBase = aggregate.baseProfileId == id;
+      final isMember = aggregate.memberIds.contains(id);
+      if (!isBase && !isMember) {
+        nextAggregates.add(aggregate);
+        continue;
+      }
+      affectedAggregates.add(aggregate.id);
+      if (isBase) {
+        final replacement = aggregate.memberIds.firstOrNull;
+        promotedBases[aggregate.id] = replacement;
+        if (replacement == null) {
+          if (aggregate.profileId case final profileId?) {
+            removedAggregateProfiles.add(profileId);
+          }
+          continue;
+        }
+        nextAggregates.add(
+          aggregate.copyWith(
+            baseProfileId: replacement,
+            memberIds: aggregate.memberIds.skip(1).toList(),
+          ),
+        );
+      } else {
+        nextAggregates.add(
+          aggregate.copyWith(
+            memberIds: aggregate.memberIds
+                .where((memberId) => memberId != id)
+                .toList(),
+          ),
+        );
       }
     }
-    final affectsFixed = fixedProxyRoutes.usesSource(id);
-    if (globalState.config.currentProfileId == id) {
-      final profiles = globalState.config.profiles;
+    final aggregate = globalState.config.aggregateForProfile(id);
+    if (aggregate != null) {
+      affectedAggregates.add(aggregate.id);
+      nextAggregates.removeWhere((item) => item.id == aggregate.id);
+      removedAggregateProfiles.add(id);
+    }
+
+    final removedIds = {id, ...removedAggregateProfiles};
+    final affectsFixed = removedIds.any(fixedProxyRoutes.usesSource);
+    for (final removedId in removedIds) {
+      _profileUpdates.remove(removedId);
+    }
+    final nextProfiles = config.profiles
+        .where((profile) => !removedIds.contains(profile.id))
+        .toList();
+    final activeAggregateId = config.currentAggregate?.id;
+    final activeProfileDeleted = removedIds.contains(config.currentProfileId);
+    String? fallbackProfileId;
+    if (activeProfileDeleted) {
+      for (final aggregateId in affectedAggregates) {
+        final promoted = promotedBases[aggregateId];
+        if (promoted != null && nextProfiles.getProfile(promoted) != null) {
+          fallbackProfileId = promoted;
+          break;
+        }
+      }
+      fallbackProfileId ??= nextProfiles.firstOrNull?.id;
+    }
+    final nextCurrentProfileId = activeProfileDeleted
+        ? fallbackProfileId
+        : config.currentProfileId;
+    final nextCurrentAggregateId =
+        nextAggregates.any((item) => item.id == config.currentAggregateId)
+        ? config.currentAggregateId
+        : null;
+    globalState.config = config.copyWith(
+      profiles: nextProfiles,
+      aggregates: nextAggregates,
+      currentProfileId: nextCurrentProfileId,
+      currentAggregateId: nextCurrentAggregateId,
+    );
+    _ref.read(profilesProvider.notifier).value = nextProfiles;
+    for (final removedId in removedIds) {
+      await clearEffect(removedId);
+    }
+    await preferences.saveConfig(globalState.config);
+    if (activeProfileDeleted) {
       final currentProfileId = _ref.read(currentProfileIdProvider.notifier);
-      if (profiles.isNotEmpty) {
-        final updateId = profiles.first.id;
-        currentProfileId.value = updateId;
+      if (fallbackProfileId != null) {
+        currentProfileId.value = fallbackProfileId;
       } else {
         currentProfileId.value = null;
         updateStatus(false);
@@ -713,6 +1265,38 @@ class AppController {
     } else if (affectsFixed && globalState.config.currentProfileId != null) {
       applyProfileDebounce(silence: true);
     }
+    if (activeAggregateId != null &&
+        affectedAggregates.contains(activeAggregateId) &&
+        nextAggregates.any((item) => item.id == activeAggregateId)) {
+      applyProfileDebounce(silence: true);
+    }
+  }
+
+  Future<void> clearEffect(String profileId) async {
+    final String profilePath;
+    final String providersDirPath;
+    final String manualProxiesPath;
+    try {
+      profilePath = await appPath.getProfilePath(profileId);
+      providersDirPath = await appPath.getProvidersDirPath(profileId);
+      manualProxiesPath = await appPath.getManualProxiesPath(profileId);
+    } on FormatException {
+      return;
+    }
+    await Isolate.run(() async {
+      final profileFile = File(profilePath);
+      if (await profileFile.exists()) {
+        await profileFile.delete(recursive: true);
+      }
+      final manualFile = File(manualProxiesPath);
+      if (await manualFile.exists()) {
+        await manualFile.delete();
+      }
+      final providersFileDir = Directory(providersDirPath);
+      if (await providersFileDir.exists()) {
+        await providersFileDir.delete(recursive: true);
+      }
+    });
   }
 
   Future<void> updateProviders() async {
@@ -740,6 +1324,7 @@ class AppController {
 
   Future<void> updateProfile(
     Profile profile, {
+    bool validate = true,
     Profile Function(Profile)? edit,
     Uint8List? fileData,
     bool applyAfterUpdate = true,
@@ -759,6 +1344,7 @@ class AppController {
       _refreshProfile(
         before,
         token,
+        validate: validate,
         edit: edit,
         fileData: fileData,
         applyAfterUpdate: applyAfterUpdate,
@@ -770,6 +1356,7 @@ class AppController {
   Future<void> _refreshProfile(
     Profile before,
     Completer<void> token, {
+    required bool validate,
     required Profile Function(Profile)? edit,
     required Uint8List? fileData,
     required bool applyAfterUpdate,
@@ -792,11 +1379,16 @@ class AppController {
           .updateProfile(id, (p) => p.copyWith(isUpdating: true));
       final updated = fileData == null
           ? await source.update(
+              validate: validate,
               canCommit: canCommit,
               mergeManualNodes: (content) =>
                   ManualProxyHelper.mergeSavedProxies(source, content),
             )
-          : await source.saveFile(fileData, canCommit: canCommit);
+          : await source.saveFile(
+              fileData,
+              validate: validate,
+              canCommit: canCommit,
+            );
       if (!canCommit()) return;
       final latest = current()!;
       var base = edit?.call(latest) ?? latest;
@@ -818,8 +1410,7 @@ class AppController {
             ),
           );
       if (applyAfterUpdate &&
-          (id == _ref.read(currentProfileIdProvider) ||
-              fixedProxyRoutes.usesSource(id))) {
+          (_profileFeedsCurrentConfig(id) || fixedProxyRoutes.usesSource(id))) {
         applyProfileDebounce(silence: true);
       }
     } catch (_) {
@@ -843,11 +1434,22 @@ class AppController {
   void editProfile(String id, Profile Function(Profile) edit) {
     final current = _ref.read(profilesProvider).getProfile(id);
     if (current == null) return;
-    _ref.read(profilesProvider.notifier).setProfile(edit(current));
-    if (id == _ref.read(currentProfileIdProvider) ||
-        fixedProxyRoutes.usesSource(id)) {
+    setProfileAndAutoApply(edit(current));
+  }
+
+  void setProfileAndAutoApply(Profile profile) {
+    _ref.read(profilesProvider.notifier).setProfile(profile);
+    if (_profileFeedsCurrentConfig(profile.id) ||
+        fixedProxyRoutes.usesSource(profile.id)) {
       applyProfileDebounce(silence: true);
     }
+  }
+
+  bool _profileFeedsCurrentConfig(String id) {
+    final aggregate = globalState.config.currentAggregate;
+    return id == _ref.read(currentProfileIdProvider) ||
+        id == aggregate?.baseProfileId ||
+        (aggregate?.memberIds.contains(id) ?? false);
   }
 
   void setProfiles(List<Profile> profiles) {
@@ -904,7 +1506,6 @@ class AppController {
 
   /// 会话内避让出来的控制器地址；null 表示沿用配置值。
   String? _externalControllerFallback;
-  bool _controllerPortResolved = false;
 
   int getProxiesColumns() {
     return _ref.read(getProxiesColumnsProvider);
@@ -933,11 +1534,14 @@ class AppController {
   /// becomes available, where the result is visible; a marker older than the
   /// Preferences max-age is discarded without probing.
   Future<void> consumePendingAutoDelayTest() async {
-    if (!system.isAndroid) return;
+    if (!system.isAndroid || _disposed || !context.mounted) return;
     if (!_ref.read(appSettingProvider).smartDelayLaunch) {
       await preferences.consumePendingAutoDelayTest();
       return;
     }
+    // UI attachment can precede profile and group readiness. Keep the native
+    // one-shot marker for the initialization completion callback in that case.
+    if (!_ref.read(initProvider)) return;
     if (!await preferences.hasPendingAutoDelayTest()) return;
 
     // A cold quick start can still be bringing the service up when the UI
@@ -946,6 +1550,7 @@ class AppController {
       await Future<void>.delayed(const Duration(seconds: 3));
       if (!globalState.isStart) return;
     }
+    if (_disposed || !context.mounted || !_ref.read(initProvider)) return;
     if (!await preferences.consumePendingAutoDelayTest()) return;
     await autoDelayTestAfterStart();
   }
@@ -961,39 +1566,144 @@ class AppController {
   Future<void> autoDelayTestAfterStart() async {
     try {
       if (!_ref.read(appSettingProvider).smartDelayLaunch) return;
+      final generation = _coreGeneration;
+      final profileId = _ref.read(currentProfileIdProvider);
       await Future<void>.delayed(const Duration(milliseconds: 2500));
-      // 等待期间可能已经手动停了。
-      if (!globalState.isStart) return;
+      if (_disposed ||
+          !context.mounted ||
+          !globalState.isStart ||
+          generation != _coreGeneration ||
+          profileId != _ref.read(currentProfileIdProvider)) {
+        return;
+      }
 
       if (chainProxyManager.config.enable) {
         await chainProxyManager.probeCurrentChain();
         return;
       }
 
-      final groupName =
-          _ref.read(currentProfileProvider)?.currentGroupName ?? '';
-      final groups = _ref.read(groupsProvider);
-      Group? group;
-      for (final g in groups) {
-        if (g.name == groupName) {
-          group = g;
-          break;
-        }
-      }
-      if (group == null) return;
-      // 卡片测试走的是「选中节点」：把组里当前选中的那个 Proxy 找出来。
-      final selectedName = getSelectedProxyName(group.name) ?? '';
-      Proxy? target;
-      for (final p in group.all) {
-        if (p.name == selectedName) {
-          target = p;
-          break;
-        }
-      }
-      if (target == null) return;
-      await proxyDelayTest(target, testUrl: group.testUrl, startup: true);
+      await testCurrentProxyDelay(startup: true);
     } catch (e) {
       commonPrint.log('Auto delay test after start failed: $e');
+    }
+  }
+
+  RuntimeOutbound? _dashboardProbe;
+
+  /// A visible dashboard samples only its running outbound. Reuse a recent
+  /// manual or startup result, not the proxy tab's sorting/health cache.
+  Future<void> refreshDashboardDelay({bool manual = false}) async {
+    if (_disposed ||
+        !context.mounted ||
+        !canTestProxyDelay ||
+        globalState.isExiting ||
+        globalState.backgroundMode.value ||
+        (_ref.read(connectionCheckProvider) == ConnectionCheck.checking &&
+            !desktopLocalProxyOnly) ||
+        _ref.read(pendingProfileIdProvider) != null ||
+        _ref.read(isSmartStoppedProvider)) {
+      return;
+    }
+    if (_ref.read(runtimeDelayTestingProvider) ||
+        _ref.read(runTimeProvider) == null) {
+      return;
+    }
+    final path = _ref.read(runtimeOutboundProvider);
+    final ruleMode = _ref.read(patchClashConfigProvider).mode == Mode.rule;
+    if (manual && ruleMode && path == null) {
+      if (_connectionCheckClient == null) {
+        refreshConnectionCheck(immediate: true);
+      }
+      return;
+    }
+    final previous = _ref.read(runtimeDelayProvider);
+    const interval = Duration(minutes: 1);
+    final now = DateTime.now();
+    if (!manual && previous != null) {
+      final age = now.difference(previous.at);
+      if (!age.isNegative && age < interval) return;
+    }
+
+    // Refresh the rule observation on the visible card's existing tick.
+    // HTTP completion alone cannot identify a hop: wait for the Core event.
+    final attempt = _lastRouteAttempt;
+    if (ruleMode && attempt != null) {
+      if (_connectionCheckClient != null || _ipRefreshTimer?.isActive == true) {
+        return;
+      }
+      if (now.difference(attempt) >= interval ||
+          now.isBefore(attempt) ||
+          (manual && _awaitingRoute)) {
+        await _probeConnection(getRealTestUrl(null), effectiveMixedPort);
+        return;
+      }
+      if (_awaitingRoute) return;
+    }
+    if (path == null || path == _dashboardProbe) return;
+    _dashboardProbe = path;
+    try {
+      await testCurrentProxyDelay(dashboard: true);
+    } finally {
+      if (identical(_dashboardProbe, path)) _dashboardProbe = null;
+    }
+  }
+
+  Future<void> testCurrentProxyDelay({
+    bool startup = false,
+    bool onlyIfTimedOut = false,
+    bool dashboard = false,
+  }) async {
+    if (_disposed || !context.mounted || !canTestProxyDelay) return;
+    final path = _ref.read(runtimeOutboundProvider);
+    if (path == null ||
+        path.profileId == null ||
+        !canTestProfileDelay(path.profileId!) ||
+        !path.canProbe ||
+        !isDelayTestableProxy(path.proxy)) {
+      return;
+    }
+    final name = path.proxy.name;
+    if (onlyIfTimedOut) {
+      final previous = _ref.read(delayDataSourceProvider)[path.url]?[name];
+      if ((previous ?? 0) >= 0) return;
+    }
+    final result = _ref.read(runtimeDelayProvider.notifier);
+    final generation = _coreGeneration;
+    final testing = _ref.read(runtimeDelayTestingProvider.notifier);
+    bool isCurrent() =>
+        !_disposed &&
+        context.mounted &&
+        generation == _coreGeneration &&
+        canTestProfileDelay(path.profileId!) &&
+        _ref.read(runtimeOutboundProvider) == path &&
+        identical(result, _ref.read(runtimeDelayProvider.notifier));
+    testing.state = true;
+    try {
+      final value = await clashCore.getHopDelay(
+        path.url,
+        name,
+        path.provider ?? '',
+        isCurrent: isCurrent,
+      );
+      if (!isCurrent()) return;
+      // An unavailable hop or invalid response isn't a measured timeout.
+      result.state = (ms: value, at: DateTime.now());
+      if (!dashboard && value != null) {
+        setDelay(
+          Delay(name: name, url: path.url, value: value),
+          startup: startup,
+        );
+        addSortNum();
+      }
+    } catch (error) {
+      commonPrint.log('Dashboard delay probe failed: ${error.runtimeType}');
+      if (isCurrent()) {
+        result.state = (ms: null, at: DateTime.now());
+      }
+    } finally {
+      if (identical(testing, _ref.read(runtimeDelayTestingProvider.notifier))) {
+        testing.state = false;
+      }
     }
   }
 
@@ -1006,6 +1716,7 @@ class AppController {
   }
 
   Future<void> updateClashConfig() {
+    _cancelDeferredStartupProfilePreparation();
     return _coreLifecycleLock.synchronized(() async {
       await safeRun(() async {
         await _updateClashConfig();
@@ -1020,13 +1731,19 @@ class AppController {
   }
 
   Future<bool?> _prepareTun(bool targetTun) async {
-    final res = await _requestAdmin(targetTun);
-    if (res.needRestart) {
-      await _restartCore(setupConfig: false, refreshData: false);
-    } else if (res.isError) {
-      return null;
+    final result = await _requestAdmin(targetTun);
+    if (result.isError) return null;
+    final enabled =
+        result.data ?? _ref.read(realTunEnableProvider) ?? targetTun;
+    if (result.needRestart) {
+      await _restartCore(
+        setupConfig: false,
+        refreshData: false,
+        requireWindowsHelper: system.isWindows,
+      );
     }
-    return res.data ?? _ref.read(realTunEnableProvider);
+    _ref.read(realTunEnableProvider.notifier).value = enabled;
+    return enabled;
   }
 
   /// item 6 — pick a session-only fallback port when the configured mixed proxy
@@ -1040,16 +1757,50 @@ class AppController {
   /// is not evidence that the port is occupied.
   Future<void> _resolveMixedPortFallback() async {
     // Respect the user's switch; when off, behave exactly as before.
-    if (!_ref.read(vpnSettingProvider).portFallback) return;
-    final configured = _ref.read(patchClashConfigProvider).mixedPort;
+    final config = _ref.read(patchClashConfigProvider);
     final current = _ref.read(mixedPortFallbackProvider);
+    if (!_ref.read(vpnSettingProvider).portFallback) {
+      // Do not carry a previous session's fallback into this config apply.
+      if (current != null) {
+        _ref.read(mixedPortFallbackProvider.notifier).set(null);
+      }
+      return;
+    }
+    final configured = config.mixedPort;
 
     // Re-probe when the user has since changed the configured port, so a stale
     // fallback from an earlier port is not kept.
     bool stillRequested() => _ref.read(vpnSettingProvider).portFallback &&
         _ref.read(patchClashConfigProvider).mixedPort == configured;
 
-    if (await isPortAvailable(configured, udp: true)) {
+    // Mihomo's default LAN binding is wildcard; when LAN access is off it is
+    // local-only. Include IPv6 wildcard when the core has IPv6 enabled and test
+    // both transports because mixed-port accepts TCP and UDP.
+    final probeAddresses = config.allowLan
+        ? [InternetAddress.anyIPv4, if (config.ipv6) InternetAddress.anyIPv6]
+        : [InternetAddress.loopbackIPv4];
+    // The Core has not bound its other listeners yet, so a socket probe alone
+    // cannot see collisions with its own configured ports. Keep those out of
+    // the session fallback search, including the loopback controller (9090 by
+    // default).
+    final controllerEndpoint =
+        config.externalController == ExternalControllerStatus.open
+        ? config.externalController.value
+        : ExternalControllerStatus.open.value;
+    final controllerSeparator = controllerEndpoint.lastIndexOf(':');
+    final controllerPort = controllerSeparator < 0
+        ? null
+        : int.tryParse(controllerEndpoint.substring(controllerSeparator + 1));
+    final reservedPorts = <int>{
+      config.port,
+      config.socksPort,
+      config.redirPort,
+      config.tproxyPort,
+      ?controllerPort,
+    }..removeWhere((port) => port <= 0);
+
+    if (!reservedPorts.contains(configured) &&
+        await isMixedPortAvailable(configured, addresses: probeAddresses)) {
       if (current != null && stillRequested()) {
         _ref.read(mixedPortFallbackProvider.notifier).set(null);
       }
@@ -1058,7 +1809,9 @@ class AppController {
 
     final next = await findNextAvailablePort(
       configured,
-      isAvailable: (port) => isPortAvailable(port, udp: true),
+      reserved: reservedPorts,
+      isAvailable: (port) =>
+          isMixedPortAvailable(port, addresses: probeAddresses),
     );
     if (!stillRequested()) return;
     if (next == null) {
@@ -1098,9 +1851,7 @@ class AppController {
   ///
   /// 和混合端口不同，控制器地址没法用 `copyWith` 传下去（枚举里写死），所以
   /// 这里存成会话字段，由 `patchRawConfig` 读 [effectiveExternalController]。
-  /// 这样"写进内核配置"和"告诉原生通知栏卡片"用的是同一个值——上一轮混合
-  /// 端口出问题，就是因为改了一处、另一处还读老配置。
-  Future<void> _resolveExternalControllerFallback({required bool enabled}) async {
+  Future<void> _resolveExternalControllerFallback() async {
     // 控制器端口有独立的开关，和混合端口避让互不影响。
     if (!_ref.read(vpnSettingProvider).controllerPortFallback) {
       _externalControllerFallback = null;
@@ -1108,12 +1859,13 @@ class AppController {
     }
 
     // 控制器关闭且没有强制回环时，内核根本不监听，避让没有意义。
-    if (!enabled) {
+    final config = _ref.read(patchClashConfigProvider);
+    final status = config.externalController;
+    if (status == ExternalControllerStatus.close &&
+        !await _forceLoopbackController()) {
       _externalControllerFallback = null;
-      _controllerPortResolved = false;
       return;
     }
-    if (_controllerPortResolved) return;
 
     final configured = ExternalControllerStatus.open.value;
 
@@ -1123,14 +1875,24 @@ class AppController {
     final port = int.tryParse(configured.substring(separator + 1));
     if (port == null) return;
 
-    if (await isPortAvailable(port)) {
+    final reservedPorts = <int>{
+      config.mixedPort,
+      config.port,
+      config.socksPort,
+      config.redirPort,
+      config.tproxyPort,
+    }..removeWhere((candidate) => candidate <= 0);
+    if (!reservedPorts.contains(port) &&
+        await isPortAvailable(port, address: InternetAddress.loopbackIPv4)) {
       _externalControllerFallback = null;
       return;
     }
 
     final next = await findNextAvailablePort(
       port,
-      isAvailable: (candidate) => isPortAvailable(candidate),
+      reserved: reservedPorts,
+      isAvailable: (candidate) =>
+          isPortAvailable(candidate, address: InternetAddress.loopbackIPv4),
     );
     if (next == null) return;
 
@@ -1147,34 +1909,52 @@ class AppController {
     }
   }
 
-  Future<void> _updateClashConfig() async {
+  Future<void> _updateClashConfig({
+    bool requireConfirmation = false,
+    bool observeTun = true,
+  }) async {
+    final patchConfig = _ref.read(patchClashConfigProvider);
     final updateParams = _ref.read(updateParamsProvider);
     final tunResult = await _requestAdmin(updateParams.tun.enable);
-    if (tunResult.isError) return;
-
-    final bool realTunEnable =
-        tunResult.data ?? _ref.read(realTunEnableProvider);
-    if (tunResult.needRestart) {
-      await _restartCore();
+    if (tunResult.isError) {
+      if (requireConfirmation) {
+        throw StateError(appLocalizations.tunEnableRequireAdmin);
+      }
       return;
     }
 
-    final controllerEnabled = updateParams.externalController == ExternalControllerStatus.open ||
-        await _forceLoopbackController();
-    await _resolveExternalControllerFallback(enabled: controllerEnabled);
-    final controllerAddress = resolveExternalControllerValue(
-      configured: updateParams.externalController,
-      forceLoopback: controllerEnabled,
-      sessionController: effectiveExternalController,
-      allowLan: updateParams.allowLan,
-    );
-    final message = await clashCore.updateConfig(
-      updateParams.copyWith.tun(enable: realTunEnable),
-      controllerAddress: controllerAddress,
-    );
-    if (message.isNotEmpty) throw message;
+    final realTunEnable = tunResult.data!;
+    if (tunResult.needRestart) {
+      await _restartCore(requireWindowsHelper: system.isWindows);
+      return;
+    }
+
+    final previousController = _externalControllerFallback;
+    try {
+      if (_appliedPortSettings?.controller != patchConfig.externalController) {
+        await _resolveExternalControllerFallback();
+      }
+      final useController =
+          patchConfig.externalController == ExternalControllerStatus.open ||
+          await _forceLoopbackController();
+      final message = await clashCore.updateConfig(
+        updateParams.copyWith.tun(enable: realTunEnable),
+        externalController: useController ? effectiveExternalController : '',
+      );
+      if (message.isNotEmpty) throw message;
+    } catch (_) {
+      _externalControllerFallback = previousController;
+      rethrow;
+    }
     _ref.read(appliedMixedPortProvider.notifier).state = updateParams.mixedPort;
-    _controllerPortResolved = controllerAddress.isNotEmpty;
+    _appliedPortSettings = (
+      mixedPort: patchConfig.mixedPort,
+      controller: patchConfig.externalController,
+    );
+
+    final tunChanged = _ref.read(realTunEnableProvider) != realTunEnable;
+    _ref.read(realTunEnableProvider.notifier).value = realTunEnable;
+    if (tunChanged) _scheduleCheckIpRefresh();
 
     if (system.isDesktop) {
       final prefs = await preferences.sharedPreferencesCompleter.future;
@@ -1185,43 +1965,62 @@ class AppController {
     // core, so observe the *actual* state after a bounded settle instead of
     // immediately (which would read a transient, misleading `disabled`).
     // Fire-and-forget and strictly read-only.
-    if (system.isDesktop) {
+    if (system.isDesktop && observeTun) {
       unawaited(_observeTun());
     }
   }
 
   Future<Result<bool>> _requestAdmin(bool enableTun) async {
     final realTunEnable = _ref.read(realTunEnableProvider);
-    if (enableTun != realTunEnable && realTunEnable == false) {
-      final code = await system.authorizeCore();
-      switch (code) {
-        case AuthorizeCode.success:
-          _ref.read(realTunEnableProvider.notifier).value = enableTun;
-          return Result.success(enableTun, needRestart: true);
-        case AuthorizeCode.none:
-          break;
-        case AuthorizeCode.error:
-          globalState.showNotifier(
-            'TUN mode requires administrator privileges.',
-          );
-          enableTun = false;
-          break;
-      }
+    if (!enableTun || (realTunEnable && !system.isWindows)) {
+      return Result.success(enableTun);
     }
-    _ref.read(realTunEnableProvider.notifier).value = enableTun;
-    return Result.success(enableTun);
+    final code = await _authorizeCore(
+      currentCoreUsesHelper: clashService?.usesHelper ?? false,
+    );
+    switch (code) {
+      case AuthorizeCode.success:
+        return Result.success(true, needRestart: true);
+      case AuthorizeCode.none:
+        return Result.success(true);
+      case AuthorizeCode.error:
+        final message = appLocalizations.tunEnableRequireAdmin;
+        globalState.showNotifier(message);
+        return Result.error(message);
+    }
   }
 
-  Future<void> setupClashConfig() {
+  // Recovery already holds this reentrant lock before entering the Mesh
+  // write queue. Interactive changes must acquire both in the same order.
+  Future<void> withMeshTransaction(Future<void> Function() write) =>
+      _coreLifecycleLock.synchronized(write);
+
+  Future<void> setupClashConfig({bool strict = false}) {
+    _cancelDeferredStartupProfilePreparation();
     return _coreLifecycleLock.synchronized(() async {
-      await safeRun(() async {
+      Future<void> apply() async {
         _invalidateCoreReads();
-        _isUpdatingGroups = false;
-        final configured = await _setupCoreConfig();
+        final generation = _coreGeneration;
+        final profile = _ref.read(currentProfileProvider);
+        bool isCurrent() =>
+            !_disposed &&
+            context.mounted &&
+            generation == _coreGeneration &&
+            profile?.id == _ref.read(currentProfileIdProvider);
+        // Reapplying routing settings must not wait for a subscription download
+        // before the existing connection can be used. Explicit profile updates
+        // still refresh provider sources through _applyProfile.
+        final configured = await _setupCoreConfig(
+          profile: profile,
+          preferCachedProviderNodes: true,
+        );
+        if (!isCurrent()) return;
         if (configured) {
           final providers = await clashCore.getExternalProviders();
+          if (!isCurrent()) return;
           _ref.read(providersProvider.notifier).value = providers;
-          await _updateGroups(preloadedProviders: providers);
+          await _updateGroups(preloadedProviders: providers, strict: strict);
+          if (!isCurrent()) return;
 
           final currentGroupName = getCurrentGroupName();
           final groups = _ref.read(groupsProvider);
@@ -1232,13 +2031,32 @@ class AppController {
           }
 
           scheduleIdleGc();
+        } else if (strict) {
+          throw StateError('Core configuration was not applied');
         }
-      }, needLoading: false);
+      }
+
+      if (strict) {
+        await apply();
+      } else {
+        await safeRun(apply, needLoading: false);
+      }
     });
   }
 
-  Future<void> _applyProfile() async {
+  Future<void> _applyProfile({
+    bool preferCachedProviderNodes = false,
+    Completer<void>? cancellation,
+  }) => _withCorePreparation((preparation) async {
+    final profile = _ref.read(currentProfileProvider);
+    if (profile == null) return;
     _invalidateCoreReads();
+    final generation = _coreGeneration;
+    bool isCurrent() =>
+        !_disposed &&
+        context.mounted &&
+        generation == _coreGeneration &&
+        profile.id == _ref.read(currentProfileIdProvider);
     unawaited(clashCore.requestGc());
     // One timing line per apply. Switching a subscription is reported as
     // "loads for a long time"; without numbers the only thing left is guessing
@@ -1246,20 +2064,28 @@ class AppController {
     // isolate. Cheap enough to keep (a handful of log lines per switch) and it
     // turns the next bug report into a measurement.
     final total = Stopwatch()..start();
-    final configured = await _setupCoreConfig(requireRequestedTun: globalState.isStart);
+    final configured = await _setupCoreConfig(
+      profile: profile,
+      requireRequestedTun: globalState.isStart,
+      preferCachedProviderNodes: preferCachedProviderNodes,
+      cancellation: preparation,
+    );
     final setupMs = total.elapsedMilliseconds;
     if (!configured) {
       if (_ref.read(currentProfileProvider) != null) throw StateError(appLocalizations.checkError);
       commonPrint.log('[applyProfile] aborted after ${setupMs}ms');
-      return;
+      throw StateError(appLocalizations.checkError);
     }
-    final appliedProfile = _appliedProfileId;
-    if (_ref.read(currentProfileIdProvider) != appliedProfile) return;
-    final providers = await clashCore.getExternalProviders();
-    if (_ref.read(currentProfileIdProvider) != appliedProfile) return;
+    if (!isCurrent()) return;
+    final providers = await awaitStartupRead(
+      clashCore.getExternalProviders(),
+      preparation,
+    );
+    if (!isCurrent()) return;
     final providersMs = total.elapsedMilliseconds - setupMs;
     _ref.read(providersProvider.notifier).value = providers;
     await updateGroups(preloadedProviders: providers);
+    if (!isCurrent()) return;
     final groupsMs = total.elapsedMilliseconds - setupMs - providersMs;
     _pruneRemovedDelays();
     if (_ref.read(runTimeProvider.notifier).isStart) _scheduleCheckIpRefresh();
@@ -1268,16 +2094,20 @@ class AppController {
       '[applyProfile] setup=${setupMs}ms providers=${providersMs}ms '
       'groups=${groupsMs}ms total=${total.elapsedMilliseconds}ms',
     );
-  }
+  }, cancellation: cancellation);
 
   void _pruneRemovedDelays() {
     final delays = _ref.read(delayDataSourceProvider);
     if (delays.isEmpty) return;
     final names = <String>{
-      for (final group in _ref.read(groupsProvider))
+      for (final group in _ref.read(groupsProvider)) ...[
+        group.name,
         for (final proxy in group.all) proxy.name,
+      ],
     };
-    _manualDelayTargets.removeWhere((target) => !names.contains(target.name));
+    _manualDelayTargets.removeWhere(
+      (target, _) => !names.contains(target.name),
+    );
     final retained = <String, Map<String, int?>>{};
     var removed = false;
     for (final entry in delays.entries) {
@@ -1291,61 +2121,333 @@ class AppController {
     if (removed) _ref.read(delayDataSourceProvider.notifier).value = retained;
   }
 
-  Future<void> applyProfile({bool silence = false}) {
+  Future<void> applyProfile({
+    bool silence = false,
+    bool preferCachedProviderNodes = false,
+  }) {
+    _cancelDeferredStartupProfilePreparation();
     return _coreLifecycleLock.synchronized(() async {
       if (silence) {
         try {
-          await _applyProfile();
+          await _applyProfile(
+            preferCachedProviderNodes: preferCachedProviderNodes,
+          );
+        } on StartupCancelled {
+          // The pending stop will finish the lifecycle transaction.
         } catch (err) {
           globalState.showNotifier(err.toString());
           rethrow;
         }
       } else {
         await safeRun(() async {
-          await _applyProfile();
+          try {
+            await _applyProfile(
+              preferCachedProviderNodes: preferCachedProviderNodes,
+            );
+          } on StartupCancelled {
+            // Explicit cancellation is handled by the pending stop operation.
+          }
         }, needLoading: true);
       }
     });
   }
 
-  String? _appliedProfileId;
+  /// YAML and form controls share one persisted DNS model. Do not publish a
+  /// candidate until Core has accepted it; suppress only our synchronous echo.
+  Future<bool> saveDnsOverride(Dns dns, {required Dns expected}) {
+    _cancelDeferredStartupProfilePreparation();
+    return _coreLifecycleLock.synchronized(
+      () => _withCorePreparation((cancel) async {
+        final patch = _ref.read(patchClashConfigProvider);
+        final enabled = _ref.read(overrideDnsProvider);
+        final profile = _ref.read(currentProfileProvider);
+        final scripts = globalState.config.scriptProps;
+        final intent = _connectionIntent;
+        void checkCurrent() {
+          checkStartupCancellation(cancel);
+          if (_disposed ||
+              !context.mounted ||
+              patch.dns != expected ||
+              _ref.read(patchClashConfigProvider) != patch ||
+              globalState.config.scriptProps != scripts ||
+              _ref.read(overrideDnsProvider) != enabled ||
+              _ref.read(currentProfileProvider) != profile ||
+              intent != _connectionIntent) {
+            throw StateError(appLocalizations.dnsConfigChanged);
+          }
+        }
 
-  Future<void> handleChangeProfile({required String? previousProfileId}) {
-    final target = _ref.read(currentProfileIdProvider);
-    return _coreLifecycleLock.synchronized(() async {
-      if (target != _ref.read(currentProfileIdProvider)) return;
-      final restoreId = _appliedProfileId ?? previousProfileId;
-      final switching = previousProfileId != target;
-      if (switching) {
-        _manualDelayTargets.clear();
-        _ref.read(delayDataSourceProvider.notifier).value = {};
+        checkCurrent();
+        if (!await clashCore.isInit) {
+          throw StateError(appLocalizations.checkError);
+        }
+        checkCurrent();
+        final candidate = patch.copyWith(dns: dns);
+        final running = enabled && profile != null && globalState.isStart;
+        final files = <File, String?>{};
+        final oldAliases = globalState.chainPolicyAliases;
+        final oldInjectionLabels = globalState.injectionLabels;
+        final oldGeneratedProfile = globalState.lastGeneratedConfigProfileId;
+        final oldSummary = globalState.lastAggregateConfigSummary;
+        final oldDiff = globalState.lastAggregateConfigDiff;
+        var attemptedApply = false;
+        var published = false;
+        void publish(Dns value) {
+          _publishingDnsOverride = true;
+          try {
+            _ref.read(patchClashConfigProvider.notifier).value = _ref
+                .read(patchClashConfigProvider)
+                .copyWith(dns: value);
+            _ref.read(needSetupProvider);
+          } finally {
+            _publishingDnsOverride = false;
+          }
+        }
+
+        try {
+          if (running) {
+            final paths = [await appPath.configFilePath];
+            final aggregate = globalState.config.aggregateForProfile(
+              profile.id,
+            );
+            if (aggregate?.profileId case final id?) {
+              paths.add(await appPath.getProfilePath(id));
+            }
+            for (final path in paths) {
+              final file = File(path);
+              files[file] = await file.exists()
+                  ? await file.readAsString()
+                  : null;
+            }
+            final params = await globalState.getSetupParams(
+              pathConfig: candidate.copyWith(
+                mixedPort: effectiveMixedPort,
+                tun: candidate.tun.copyWith(
+                  enable: _ref.read(realTunEnableProvider) ?? false,
+                ),
+              ),
+              profile: profile,
+              preferCachedProviderNodes: true,
+              cancellation: cancel,
+              overrideDns: true,
+              validateBeforeWrite: true,
+            );
+            checkCurrent();
+            _invalidateCoreReads();
+            attemptedApply = true;
+            final error = await clashCore.setupConfig(params);
+            if (error.isNotEmpty) throw StateError(error);
+            checkCurrent();
+          } else {
+            final raw = profile == null
+                ? <String, dynamic>{'dns': dns.toCoreJson()}
+                : await globalState.patchRawConfig(
+                    patchConfig: candidate,
+                    profile: profile,
+                    overrideDns: true,
+                    rethrowScriptErrors: true,
+                    preferCachedProviderNodes: true,
+                    cancellation: cancel,
+                  );
+            final error = await clashCore.validateConfig(
+              await encodeYamlTask(raw),
+            );
+            if (error.isNotEmpty) throw FormatException(error);
+            checkCurrent();
+            // Validation alone must not replace the active configuration diff.
+            globalState.lastAggregateConfigSummary = oldSummary;
+            globalState.lastAggregateConfigDiff = oldDiff;
+          }
+          publish(dns);
+          published = true;
+          if (!await preferences.saveConfig(globalState.config)) {
+            throw StateError(
+              appLocalizations.uiSettingsCouldNotBeSavedPleaseRetry,
+            );
+          }
+          if (running) _scheduleCheckIpRefresh();
+          return running;
+        } catch (error, stack) {
+          if (published && _ref.read(patchClashConfigProvider).dns == dns) {
+            publish(expected);
+          }
+          try {
+            for (final entry in files.entries) {
+              if (entry.value != null) {
+                await writeTextAtomically(entry.key, entry.value!);
+              } else if (await entry.key.exists()) {
+                await entry.key.delete();
+              }
+            }
+            globalState.chainPolicyAliases = oldAliases;
+            globalState.injectionLabels = oldInjectionLabels;
+            globalState.lastGeneratedConfigProfileId = oldGeneratedProfile;
+            globalState.lastAggregateConfigSummary = oldSummary;
+            globalState.lastAggregateConfigDiff = oldDiff;
+            // A pending explicit stop owns cleanup; never restart it to roll back.
+            if (attemptedApply &&
+                intent == _connectionIntent &&
+                globalState.isStart &&
+                files.values.first != null) {
+              final rollback = await clashCore.setupConfig(
+                SetupParams(
+                  selectedMap: profile!.selectedMap,
+                  testUrl: globalState.config.appSetting.testUrl,
+                  overrideTestUrl: globalState.config.overrideTestUrl,
+                ),
+              );
+              if (rollback.isNotEmpty) throw StateError(rollback);
+            }
+            if (published &&
+                !await preferences.saveConfig(globalState.config)) {
+              throw StateError('DNS persistence rollback failed');
+            }
+          } catch (_) {
+            throw StateError(appLocalizations.dnsConfigRollbackFailed);
+          }
+          Error.throwWithStackTrace(error, stack);
+        }
+      }),
+    );
+  }
+
+  Future<void> selectProfile(String profileId) {
+    if (profileId != _ref.read(currentProfileIdProvider)) {
+      _cancelDeferredStartupProfilePreparation();
+    }
+    final pending = _ref.read(pendingProfileIdProvider.notifier);
+    pending.state = profileId;
+    return _coreLifecycleLock.synchronized(() {
+      if (pending.state != profileId) return;
+      if (_ref.read(profilesProvider).getProfile(profileId) == null ||
+          _ref.read(currentProfileIdProvider) == profileId) {
+        pending.state = null;
+        return;
       }
-      _ref.read(isApplyingProfileProvider.notifier).state = true;
-      try {
-        if (system.isAndroid) {
-          clashCoreForget(clashCore.closeConnections(), 'profile connections cleanup');
-          clashCoreForget(clashCore.flushDnsCache(), 'profile DNS cleanup');
-          if (switching) await clashCore.refreshProfileTransport();
-        }
-        await _applyProfile();
-        if (switching && system.isDesktop && globalState.isStart &&
-            _ref.read(appSettingProvider).closeConnections) {
-          clashCoreForget(clashCore.closeConnections(), 'profile connections cleanup');
-        }
-      } catch (err) {
-        if (target == _ref.read(currentProfileIdProvider)) {
-          await _reportProfileSwitchFailure(
-            failedProfileId: target, restoreProfileId: restoreId, error: err,
-          );
-        }
-      } finally {
-        _ref.read(isApplyingProfileProvider.notifier).state = false;
-      }
-      _ref.read(logsProvider.notifier).value = FixedList(maxLength);
-      _ref.read(requestsProvider.notifier).value = FixedList(maxLength);
-      globalState.computeHeightMapCache = {};
-      addCheckIpNumDebounce();
+      _ref.read(currentProfileIdProvider.notifier).value = profileId;
     });
+  }
+
+  Future<void> selectAggregate(String? aggregateId) async {
+    final config = globalState.config;
+    final aggregate = config.aggregates
+        .where((item) => item.id == aggregateId)
+        .firstOrNull;
+    final target =
+        aggregate?.profileId ?? config.currentAggregate?.baseProfileId;
+    if (target == null) return;
+    // Let the ordinary profile lifecycle own loading, errors and rollback.
+    await selectProfile(target);
+  }
+
+  Future<void> saveAggregate(
+    AggregateProfile aggregate, {
+    bool applyIfActive = true,
+  }) async {
+    final current = globalState.config;
+    final exists = current.aggregates.any((item) => item.id == aggregate.id);
+    final normalized = current
+        .copyWith(
+          aggregates: [
+            for (final item in current.aggregates)
+              if (item.id == aggregate.id) aggregate else item,
+            if (!exists) aggregate,
+          ],
+        )
+        .withAggregateProfiles();
+    globalState.config = normalized.copyWith(
+      currentProfileId: current.currentProfileId,
+      currentAggregateId: normalized
+          .aggregateForProfile(current.currentProfileId)
+          ?.id,
+    );
+    setProfiles(globalState.config.profiles);
+    await preferences.saveConfig(globalState.config);
+    if (applyIfActive &&
+        exists &&
+        globalState.config.currentAggregate?.id == aggregate.id) {
+      applyProfileDebounce(silence: true);
+    }
+  }
+
+  Future<void> handleChangeProfile({
+    bool hardRestart = false,
+    required String? previousProfileId,
+  }) {
+    _cancelDeferredStartupProfilePreparation();
+    final profileId = _ref.read(currentProfileIdProvider);
+    return _coreLifecycleLock
+        .synchronized(() async {
+          if (profileId != _ref.read(currentProfileIdProvider)) return;
+          if (previousProfileId != profileId) {
+            _manualDelayTargets.clear();
+            _ref.read(delayDataSourceProvider.notifier).value = {};
+          }
+          if (hardRestart) {
+            _ref.read(isRestartingCoreProvider.notifier).state = true;
+            try {
+              await _restartCore();
+            } on StartupCancelled {
+              return;
+            } catch (err) {
+              _reportCoreRestartFailure(err);
+              rethrow;
+            } finally {
+              _ref.read(isRestartingCoreProvider.notifier).state = false;
+            }
+          } else {
+            if (system.isAndroid) {
+              // Best-effort cleanup must not hold the lifecycle lock before apply/start.
+              clashCoreForget(clashCore.flushDnsCache(), 'profile DNS cleanup');
+            }
+            final prevProfileId = _appliedProfileId ?? previousProfileId;
+            _ref.read(isRestartingCoreProvider.notifier).state = true;
+            try {
+              if (prevProfileId != _ref.read(currentProfileIdProvider)) {
+                await clashCore.refreshProfileTransport();
+              }
+              await _applyProfile(preferCachedProviderNodes: true);
+              // Only a successful, still-current switch may retire existing
+              // connections. A failed or superseded apply must preserve them.
+              if (prevProfileId != profileId &&
+                  _appliedProfileId == profileId &&
+                  _ref.read(currentProfileIdProvider) == profileId &&
+                  globalState.isStart &&
+                  _ref.read(connectionTargetProvider) != false &&
+                  _ref.read(appSettingProvider).closeConnections) {
+                clashCoreForget(
+                  clashCore.closeConnections(),
+                  'profile connections cleanup',
+                );
+              }
+            } on StartupCancelled {
+              // Keep the user's selection for the next start, without showing
+              // nodes from the previous, now stopped configuration as current.
+              if (_appliedProfileId != profileId) {
+                _ref.read(groupsProvider.notifier).value = [];
+                _ref.read(providersProvider.notifier).value = [];
+              }
+              return;
+            } catch (err) {
+              await _reportProfileSwitchFailure(
+                failedProfileId: profileId,
+                restoreProfileId: prevProfileId,
+                error: err,
+              );
+            } finally {
+              _ref.read(isRestartingCoreProvider.notifier).state = false;
+            }
+          }
+          _ref.read(logsProvider.notifier).value = FixedList(maxLength);
+          _ref.read(requestsProvider.notifier).value = FixedList(maxLength);
+          globalState.computeHeightMapCache = {};
+          addCheckIpNumDebounce();
+        })
+        .whenComplete(() {
+          if (!context.mounted) return;
+          final pending = _ref.read(pendingProfileIdProvider.notifier);
+          if (pending.state == profileId) pending.state = null;
+        });
   }
 
   /// item 6 (P0) — report a failed profile switch honestly.
@@ -1369,10 +2471,27 @@ class AppController {
     final failedLabel = _profileLabel(profiles, failedProfileId);
     final restoreLabel = _profileLabel(profiles, restoreProfileId);
 
-    _ref.read(currentProfileIdProvider.notifier).value = restoreProfileId;
+    // A newer explicit choice owns the next queued apply. Do not overwrite it
+    // when an older request fails.
+    if (_ref.read(currentProfileIdProvider) != failedProfileId) {
+      commonPrint.log(
+        '[Profile] Superseded switch failed: ${error.formatError}',
+      );
+      return;
+    }
+    // This transaction restores the previous config below. Publishing its
+    // selection must not enqueue another switch: if both configs fail (for
+    // example unavailable local storage), that would bounce between them.
+    _publishingProfileRollback = true;
+    try {
+      _ref.read(currentProfileIdProvider.notifier).value = restoreProfileId;
+      _ref.read(needSetupProvider);
+    } finally {
+      _publishingProfileRollback = false;
+    }
     var restored = true;
     try {
-      await _applyProfile();
+      await _applyProfile(preferCachedProviderNodes: true);
     } catch (_) {
       restored = false;
     }
@@ -1489,8 +2608,16 @@ class AppController {
   }
 
   Future<void> _syncExternalProviders() async {
+    final generation = _coreGeneration;
+    final profileId = _ref.read(currentProfileIdProvider);
     try {
       final providers = await clashCore.getExternalProviders();
+      if (_disposed ||
+          !context.mounted ||
+          generation != _coreGeneration ||
+          profileId != _ref.read(currentProfileIdProvider)) {
+        return;
+      }
       if (providers.isEmpty) return;
       _ref.read(providersProvider.notifier).value = providers;
     } catch (e) {
@@ -1556,25 +2683,31 @@ class AppController {
 
   Future<void> _updateGroups({
     List<ExternalProvider>? preloadedProviders,
+    bool strict = false,
   }) async {
-    if (_isUpdatingGroups) {
+    if (_updatingGroupsGeneration == _coreGeneration) {
       commonPrint.log('updateGroups already in progress, skipping');
       return;
     }
-    _isUpdatingGroups = true;
     final generation = _coreGeneration;
+    _updatingGroupsGeneration = generation;
     final profileId = _ref.read(currentProfileIdProvider);
-    bool isCurrent() => generation == _coreGeneration &&
+    bool isCurrent() =>
+        !_disposed &&
+        context.mounted &&
+        generation == _coreGeneration &&
         profileId == _ref.read(currentProfileIdProvider) &&
-        (_appliedProfileId == null || profileId == _appliedProfileId);
+        (_appliedProfileId == null || _appliedProfileId == profileId);
 
     try {
+      if (!isCurrent()) return;
       final currentGroups = _ref.read(groupsProvider);
 
       final newGroups = await _retryGetProxiesGroups(preloadedProviders);
       if (!isCurrent()) return;
 
       if (newGroups.isEmpty) {
+        if (strict) throw StateError('Core proxy groups are unavailable');
         _handleUpdateGroupsError(
           generation,
           'getProxiesGroups returned empty after inner retries',
@@ -1601,6 +2734,7 @@ class AppController {
       } catch (e) {
         commonPrint.log('Failed to sync active mode: $e');
       }
+      if (!isCurrent()) return;
 
       if (!isCurrent()) return;
       final currentProfile = _ref.read(currentProfileProvider);
@@ -1659,6 +2793,7 @@ class AppController {
           }
         }
         if (activeProxyChanged) {
+          _invalidateGroupDelays();
           addCheckIpNumDebounce();
         }
       }
@@ -1679,14 +2814,19 @@ class AppController {
       }
 
       _ref.read(groupsProvider.notifier).value = newGroups;
+      _groupsRefreshGeneration = generation;
       _updateGroupsRetryCount = 0;
       _updateGroupsRetryTimer?.cancel();
       _updateGroupsRetryTimer = null;
       return;
     } catch (e) {
+      if (!isCurrent()) return;
+      if (strict) rethrow;
       _handleUpdateGroupsError(generation, e);
     } finally {
-      _isUpdatingGroups = false;
+      if (_updatingGroupsGeneration == generation) {
+        _updatingGroupsGeneration = null;
+      }
     }
   }
 
@@ -1724,9 +2864,9 @@ class AppController {
     final profileId = _ref.read(currentProfileIdProvider);
     await _coreLifecycleLock.synchronized(() async {
       if (profileId != _ref.read(currentProfileIdProvider)) return;
-      final group = _ref.read(groupsProvider).firstWhereOrNull(
-        (group) => group.name == groupName,
-      );
+      final group = _ref
+          .read(groupsProvider)
+          .firstWhereOrNull((group) => group.name == groupName);
       if (group?.type != GroupType.URLTest) return;
       if (_ref.read(selectedMapProvider)[groupName]?.isNotEmpty == true) return;
 
@@ -1747,10 +2887,11 @@ class AppController {
   }) {
     final profileId = _ref.read(currentProfileIdProvider);
     return _coreLifecycleLock.synchronized(() async {
-      if (profileId == null || profileId != _ref.read(currentProfileIdProvider)) {
+      if (profileId == null ||
+          profileId != _ref.read(currentProfileIdProvider)) {
         throw StateError(appLocalizations.checkOrAddProfile);
       }
-      await clashCore.changeProxy(
+      final linked = await _changeProxyWithChainPolicies(
         ChangeProxyParams(groupName: groupName, proxyName: proxyName),
       );
       if (profileId != _ref.read(currentProfileIdProvider)) {
@@ -1769,14 +2910,79 @@ class AppController {
       }
       // A startup snapshot may still contain the selection from before this RPC.
       _backgroundLoadVersion++;
+      _discardObservedRoute();
       updateCurrentSelectedMap(groupName, proxyName);
+      for (final entry in linked.entries) {
+        updateCurrentSelectedMap(entry.key, entry.value);
+      }
       if (_ref.read(appSettingProvider).closeConnections) {
-        clashCoreForget(clashCore.closeConnections(), 'node connections cleanup');
+        clashCoreForget(
+          clashCore.closeConnections(),
+          'node connections cleanup',
+        );
       }
       clashCoreForget(clashCore.flushDnsCache(), 'node DNS cleanup');
       await updateGroups();
       _scheduleCheckIpRefresh();
     });
+  }
+
+  Future<Map<String, String>> _changeProxyWithChainPolicies(
+    ChangeProxyParams params,
+  ) async {
+    final loaded = _ref.read(groupsProvider).map((g) => g.name).toSet();
+    final targets = {params.groupName: params.proxyName};
+    for (final entry in globalState.chainPolicyAliases.entries) {
+      if (entry.value.source == params.groupName &&
+          loaded.contains(entry.key)) {
+        targets[entry.key] =
+            entry.value.members[params.proxyName] ?? params.proxyName;
+      }
+    }
+    if (targets.length == 1) {
+      await clashCore.changeProxy(params);
+      return const {};
+    }
+    final previous = await clashCore.clashInterface.getProxies();
+    final old = <String, String>{};
+    for (final name in targets.keys) {
+      final value = previous[name];
+      if (value is! Map) throw StateError(appLocalizations.checkError);
+      old[name] = (value['fixed'] ?? value['now'] ?? '').toString();
+    }
+    final attempted = <String>[];
+    try {
+      for (final entry in targets.entries) {
+        attempted.add(entry.key);
+        await clashCore.changeProxy(
+          ChangeProxyParams(groupName: entry.key, proxyName: entry.value),
+        );
+      }
+      final confirmed = await clashCore.clashInterface.getProxies();
+      for (final entry in targets.entries) {
+        final value = confirmed[entry.key];
+        if (value is! Map ||
+            (value['fixed'] != null
+                ? value['fixed'] != entry.value
+                : entry.value.isNotEmpty && value['now'] != entry.value)) {
+          throw StateError(appLocalizations.checkError);
+        }
+      }
+    } catch (_) {
+      for (final name in attempted.reversed) {
+        try {
+          await clashCore.changeProxy(
+            ChangeProxyParams(groupName: name, proxyName: old[name]!),
+          );
+        } catch (error) {
+          commonPrint.log(
+            'Policy selection rollback failed: ${error.runtimeType}',
+          );
+        }
+      }
+      rethrow;
+    }
+    return Map<String, String>.from(targets)..remove(params.groupName);
   }
 
   /// Applies a `group -> proxy` map to the core.
@@ -1818,9 +3024,12 @@ class AppController {
     var allAccepted = true;
     for (final entry in groupToProxyMap.entries) {
       try {
-        await clashCore.changeProxy(
+        final linked = await _changeProxyWithChainPolicies(
           ChangeProxyParams(groupName: entry.key, proxyName: entry.value),
         );
+        for (final alias in linked.entries) {
+          updateCurrentSelectedMap(alias.key, alias.value);
+        }
       } catch (e) {
         if (profileId != _ref.read(currentProfileIdProvider)) return false;
         allAccepted = false;
@@ -1834,7 +3043,10 @@ class AppController {
       if (profileId != _ref.read(currentProfileIdProvider)) return false;
     }
 
-    await clashCore.closeConnections();
+    _discardObservedRoute();
+    if (_ref.read(appSettingProvider).closeConnections) {
+      await clashCore.closeConnections();
+    }
     await clashCore.flushDnsCache();
     await updateGroups();
     if (profileId != _ref.read(currentProfileIdProvider)) return false;
@@ -1870,7 +3082,8 @@ class AppController {
       return;
     }
     if (system.isDesktop) {
-      await savePreferences();
+      await window?.hide(beforeHide: savePreferences);
+      return;
     }
     await system.back();
   }
@@ -1933,6 +3146,15 @@ class AppController {
       () async => networkFingerprintProvider.stop(),
     ),
     TeardownStep('background-mode', () => globalState.handleBackground()),
+    TeardownStep('android-vpn-service', () async {
+      if (!system.isAndroid) return;
+      final stopped = await vpn_service.service?.stopVpn().timeout(
+        const Duration(seconds: 3),
+      );
+      if (stopped != true) {
+        throw StateError('Android VPN service did not confirm shutdown');
+      }
+    }, keepOnRestart: true),
     TeardownStep('tun-flag', () async {
       if (!system.isDesktop) return;
       final prefs = await preferences.sharedPreferencesCompleter.future;
@@ -1956,19 +3178,15 @@ class AppController {
       );
     }),
     TeardownStep('core-shutdown', () async {
-      // Bounded on purpose. `shutdown()` waits for the core isolate to answer
-      // over IPC, and that port can already be gone (service engine torn down,
-      // core wedged). Without a bound this step waits forever, the exit looks
-      // frozen, and the user force-kills — which is exactly how a
-      // half-torn-down core ends up outliving the app and holding the proxy
-      // port another proxy tool needs. 3 s is generous for a local round trip.
+      // Desktop reaping can spend two seconds on graceful exit, then two on
+      // forced exit. Allow both attempts and IPC cleanup before reporting a
+      // timeout; runTeardown still collects the failure and runs later steps.
       try {
-        await clashCore.shutdown().timeout(const Duration(seconds: 3));
-      } catch (e) {
-        commonPrint.log('Core shutdown did not finish on exit: $e');
-      }
-      if (clashService != null) {
-        await clashService!.destroy();
+        await clashCore.shutdown().timeout(const Duration(seconds: 5));
+      } finally {
+        if (clashService != null) {
+          await clashService!.destroy();
+        }
       }
     }),
     TeardownStep('macos-dns', () async {
@@ -2084,35 +3302,62 @@ class AppController {
       final tagName = data['tag_name'];
       final body = data['body'];
       final submits = utils.parseReleaseBody(body);
-      final textTheme = context.textTheme;
-      final res = await globalState.showMessage(
-        title: appLocalizations.discoverNewVersion,
-        message: TextSpan(
-          text: '$tagName \n',
-          style: textTheme.headlineSmall,
-          children: [
-            TextSpan(text: '\n', style: textTheme.bodyMedium),
-            for (final submit in submits)
-              TextSpan(text: '- $submit \n', style: textTheme.bodyMedium),
-          ],
-        ),
-        confirmText: appLocalizations.goDownload,
-      );
-      if (res != true) {
+      const String assetSuffix = String.fromEnvironment('APP_ASSET_SUFFIX');
+      final linuxArchitecture = switch (Abi.current()) {
+        Abi.linuxX64 => 'amd64',
+        Abi.linuxArm64 => 'arm64',
+        _ => null,
+      };
+      final linuxOsRelease = system.isLinux
+          ? await File('/etc/os-release').readAsString().catchError((_) => '')
+          : '';
+      if (!context.mounted) return;
+      final installSuffix = system.isAndroid
+          ? (Abi.current() == Abi.androidArm64
+                ? 'android-arm64-v8a.apk'
+                : 'android-universal.apk')
+          : system.isWindows
+          ? (assetSuffix.isNotEmpty ? assetSuffix : 'windows-amd64-setup.exe')
+          : system.isMacOS
+          ? (assetSuffix.isNotEmpty
+                ? assetSuffix
+                : Abi.current() == Abi.macosArm64
+                ? 'macos-arm64.dmg'
+                : 'macos-amd64.dmg')
+          : system.isLinux && linuxArchitecture != null
+          ? resolveLinuxUpdateAssetSuffix(linuxOsRelease, linuxArchitecture)
+          : null;
+      if (installSuffix == null || appPath.isPortable) {
+        final textTheme = context.textTheme;
+        final confirmed = await globalState.showMessage(
+          title: appLocalizations.discoverNewVersion,
+          message: TextSpan(
+            text: '$tagName\n',
+            style: textTheme.headlineSmall,
+            children: [
+              for (final submit in submits)
+                TextSpan(
+                  text:
+                      '\n${submit.startsWith('## ') ? submit.substring(3) : submit}',
+                  style: submit.startsWith('## ')
+                      ? textTheme.titleSmall
+                      : textTheme.bodyMedium,
+                ),
+            ],
+          ),
+          confirmText: appLocalizations.goDownload,
+        );
+        if (confirmed != true) return;
+        globalState.openUrl('https://github.com/$repository/releases/latest');
         return;
       }
-      const String assetSuffix = String.fromEnvironment('APP_ASSET_SUFFIX');
-      String downloadUrl = 'https://github.com/$repository/releases/latest';
-
-      if (assetSuffix.isNotEmpty) {
-        final versionWithoutV = tagName.startsWith('v')
-            ? tagName.substring(1)
-            : tagName;
-        downloadUrl =
-            'https://github.com/$repository/releases/download/$tagName/Fluxora-$versionWithoutV-$assetSuffix';
-      }
-
-      globalState.openUrl(downloadUrl);
+      await globalState.showCommonDialog<void>(
+        child: UpdateInstallDialog(
+          tag: tagName.toString(),
+          notes: submits,
+          assetSuffix: installSuffix,
+        ),
+      );
     } else if (handleError) {
       globalState.showMessage(
         title: appLocalizations.checkUpdate,
@@ -2141,21 +3386,65 @@ class AppController {
   }
 
   Future<void> _initCore() async {
+    final timer = Stopwatch()..start();
+    StartupTiming.mark('core_probe_start', log: commonPrint.log);
     final isInit = await clashCore.isInit;
+    StartupTiming.mark(
+      'core_probe_complete',
+      log: commonPrint.log,
+      duration: timer.elapsed,
+    );
     if (!isInit) {
-      await clashCore.init();
-      await clashCore.setState(globalState.getCoreState());
+      _appliedPortSettings = null;
+      _appliedProfileId = null;
+      _ref.read(appliedMixedPortProvider.notifier).state = null;
+      _coreStateSyncPending = true;
+      timer.reset();
+      StartupTiming.mark('core_bootstrap_start', log: commonPrint.log);
+      if (!await clashCore.init()) {
+        throw StateError('Core did not acknowledge initialization');
+      }
+      StartupTiming.mark(
+        'core_bootstrap_complete',
+        log: commonPrint.log,
+        duration: timer.elapsed,
+      );
+    }
+    if (_coreStateSyncPending) {
+      timer.reset();
+      StartupTiming.mark('core_state_sync_start', log: commonPrint.log);
+      if (!await clashCore.setState(globalState.getCoreState())) {
+        throw StateError('Core did not acknowledge state synchronization');
+      }
+      _coreStateSyncPending = false;
+      StartupTiming.mark(
+        'core_state_sync_complete',
+        log: commonPrint.log,
+        duration: timer.elapsed,
+      );
     }
   }
 
-  /// Measure the currently selected group through the running core.
-  Future<void> speedTest() => clashCore.speedTest(
-    outbound: switch (_ref.read(patchClashConfigProvider).mode) {
+  // Capture the target actually dispatched, even if the selected tab changes.
+  String? lastSpeedTestOutbound;
+
+  Future<void> speedTest() async {
+    final target = switch (_ref.read(patchClashConfigProvider).mode) {
       Mode.direct => UsedProxy.DIRECT.name,
       Mode.global => UsedProxy.GLOBAL.name,
-      Mode.rule => getCurrentGroupName() ?? '',
-    },
-  );
+      Mode.rule =>
+        activeProxyGroup(
+              mode: Mode.rule,
+              groups: _ref.read(groupsProvider),
+              preferredName: getCurrentGroupName(),
+            )?.name ??
+            '',
+    };
+    final generation = _coreGeneration;
+    lastSpeedTestOutbound = null;
+    await clashCore.speedTest(outbound: target);
+    if (generation == _coreGeneration) lastSpeedTestOutbound = target;
+  }
 
   /// 内核看门狗：内核意外退出后自动拉起。
   ///
@@ -2165,6 +3454,7 @@ class AppController {
   /// 只在内核**该在跑**的时候介入：用户手动停止、正在重启、或者 App 本来
   /// 就没启动时一律不碰。
   Timer? _coreWatchdogTimer;
+  bool _watchdogActivated = false;
   int _coreDeadTicks = 0;
   int _coreRestartAttempts = 0;
   bool _coreRestartInFlight = false;
@@ -2191,6 +3481,8 @@ class AppController {
   }
 
   void startCoreWatchdog() {
+    if (_disposed) return;
+    _watchdogActivated = true;
     _coreWatchdogTimer?.cancel();
     _coreWatchdogTimer = Timer.periodic(
       _coreWatchdogInterval,
@@ -2204,20 +3496,19 @@ class AppController {
     _coreDeadTicks = 0;
   }
 
-  Future<bool> _watchdogCoreHealthy() async {
-    final handler = clashCore.clashInterface;
-    if (handler is ClashService) return handler.checkCoreHealth();
-    return handler.hasLiveProcess;
-  }
-
   Future<void> _checkCoreAlive() async {
     if (_coreRestartInFlight) return;
     final timer = _coreWatchdogTimer;
     final generation = _coreGeneration;
     bool stillExpected() =>
-        context.mounted && timer != null && identical(timer, _coreWatchdogTimer) &&
-        generation == _coreGeneration && globalState.isStart &&
-        !globalState.isExiting && !_ref.read(coreBusyProvider) &&
+        context.mounted &&
+        timer != null &&
+        identical(timer, _coreWatchdogTimer) &&
+        generation == _coreGeneration &&
+        globalState.isStart &&
+        !globalState.isExiting &&
+        !_isStarting &&
+        !_ref.read(isRestartingCoreProvider) &&
         _ref.read(connectionTargetProvider) == null;
 
     if (!stillExpected()) {
@@ -2225,36 +3516,64 @@ class AppController {
       if (!globalState.isStart) _coreRestartAttempts = 0;
       return;
     }
+    final health = await _watchdogCoreHealth();
+    if (health == CoreHealthState.running) {
+      _coreDeadTicks = 0;
+      _coreRestartAttempts = 0;
+      return;
+    }
+    if (health == CoreHealthState.starting ||
+        health == CoreHealthState.unknown) {
+      _coreDeadTicks = 0;
+      return;
+    }
+    if (!stillExpected()) {
+      _coreDeadTicks = 0;
+      return;
+    }
+
+    _coreDeadTicks++;
+    if (_coreDeadTicks < _coreDeadTicksThreshold) return;
+    _coreDeadTicks = 0;
+
+    if (!coreWatchdogWantsRestart(
+      deadTicks: _coreDeadTicksThreshold,
+      attempts: _coreRestartAttempts,
+    )) {
+      commonPrint.log(
+        'core watchdog: giving up after $_coreRestartAttempts attempts',
+      );
+      globalState.showNotifier(appLocalizations.coreAutoRestartFailed);
+      stopCoreWatchdog();
+      return;
+    }
+
+    final delay = _coreRestartBackoff[_coreRestartAttempts];
+    commonPrint.log(
+      'core watchdog: core health check failed, retrying '
+      '${_coreRestartAttempts + 1} '
+      'after ${delay.inSeconds}s',
+    );
+
     _coreRestartInFlight = true;
     try {
-      final healthy = await _watchdogCoreHealthy();
-      if (!stillExpected()) {
-        _coreDeadTicks = 0;
-        return;
-      }
-      if (healthy) {
-        _coreDeadTicks = 0;
-        _coreRestartAttempts = 0;
-        return;
-      }
-      if (++_coreDeadTicks < _coreDeadTicksThreshold) return;
-      _coreDeadTicks = 0;
-      if (!coreWatchdogWantsRestart(
-        deadTicks: _coreDeadTicksThreshold, attempts: _coreRestartAttempts,
-      )) {
-        globalState.showNotifier(appLocalizations.coreAutoRestartFailed);
-        stopCoreWatchdog();
-        return;
-      }
-      await Future<void>.delayed(_coreRestartBackoff[_coreRestartAttempts]);
+      await Future.delayed(delay);
+      if (!stillExpected()) return;
       await _coreLifecycleLock.synchronized(() async {
         if (!stillExpected()) return;
-        if (await _watchdogCoreHealthy()) {
+        final health = await _watchdogCoreHealth();
+        if (health == CoreHealthState.running) {
           _coreRestartAttempts = 0;
           return;
         }
+        if (health == CoreHealthState.starting ||
+            health == CoreHealthState.unknown) {
+          _coreDeadTicks = 0;
+          return;
+        }
         if (!stillExpected()) return;
-        if (++_coreRestartAttempts == 1) {
+        _coreRestartAttempts++;
+        if (_coreRestartAttempts == 1) {
           globalState.showNotifier(appLocalizations.coreAutoRestart);
         }
         await restartCore();
@@ -2266,7 +3585,17 @@ class AppController {
     }
   }
 
+  Future<CoreHealthState> _watchdogCoreHealth() async {
+    if (!system.isDesktop) {
+      return clashCore.hasLiveProcess
+          ? CoreHealthState.running
+          : CoreHealthState.stopped;
+    }
+    return (await CoreHealthService.instance.check()).state;
+  }
+
   void startWakelockAutoRecovery() {
+    if (_disposed) return;
     _wakelockSyncTimer?.cancel();
     _wakelockSyncTimer = Timer.periodic(const Duration(seconds: 168), (
       _,
@@ -2324,40 +3653,100 @@ class AppController {
     }
   }
 
-  Future<void> init() async {
+  Future<void> _handleNativeEvent(String method, dynamic arguments) async {
+    if (_disposed || !context.mounted) return;
+    if (method == 'networkChanged') {
+      detectionState.startCheck(clearPrevious: true);
+      await refreshAndroidPrivateDnsOnNetworkChanged();
+    } else if (method == 'vpnStartFailed' &&
+        !_isStarting &&
+        !_ref.read(isRestartingCoreProvider)) {
+      globalState.showNotifier(appLocalizations.networkErrorRetryLater);
+    } else if (method == 'runStateChanged') {
+      final state = arguments as String?;
+      if (state == 'STOP' && !_stoppingForRestart) {
+        // Native revoke/notification stop can arrive while scripts are still
+        // preparing, before waitForVpnStart installs its event listener.
+        final cancellation = _cancelStart;
+        if (cancellation != null && !cancellation.isCompleted) {
+          cancellation.complete();
+        }
+      }
+      if (state == 'STOP' &&
+          !_stoppingForRestart &&
+          !_isStarting &&
+          _ref.read(connectionTargetProvider) == null &&
+          _ref.read(runTimeProvider) != null) {
+        final intent = _connectionIntent;
+        unawaited(
+          _coreLifecycleLock
+              .synchronized(() async {
+                if (_disposed || intent != _connectionIntent) return;
+                final running = await globalState.isVpnServiceRunning().timeout(
+                  const Duration(seconds: 3),
+                );
+                if (!_disposed &&
+                    context.mounted &&
+                    intent == _connectionIntent &&
+                    !running) {
+                  await _updateStatus(false);
+                }
+              })
+              .catchError((Object error) {
+                commonPrint.log('VPN stop synchronization failed: $error');
+              }),
+        );
+      }
+    }
+  }
+
+  Future<void> init({bool retry = false}) {
+    if (_disposed || !context.mounted || _ref.read(initProvider)) {
+      return Future<void>.value();
+    }
+    return _initializationFuture ??= _initialize(retry: retry).whenComplete(() {
+      _initializationFuture = null;
+    });
+  }
+
+  Future<void> _initialize({required bool retry}) async {
+    _ref.read(connectionOperationErrorProvider.notifier).state = null;
+    try {
+      await _initializeApplication(retry: retry);
+    } catch (error) {
+      StartupTiming.mark(
+        'controller_initialization_failed',
+        log: commonPrint.log,
+      );
+      if (!_disposed && context.mounted) {
+        stopCoreWatchdog();
+        _ref.read(connectionOperationErrorProvider.notifier).state =
+            redactDiagnosticText(error.formatError);
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _initializeApplication({required bool retry}) async {
+    if (_disposed || !context.mounted) return;
+    final initializationTimer = Stopwatch()..start();
+    StartupTiming.mark('controller_initialization_start', log: commonPrint.log);
     FlutterError.onError = (details) {
       if (kDebugMode) {
         FlutterError.dumpErrorToConsole(details);
       }
     };
 
-    vpn_service.service?.addNativeEventCallback((method, arguments) async {
-      if (method == 'vpnStartFailed' && !_isStarting &&
-          !_ref.read(coreBusyProvider)) {
-        globalState.showNotifier(appLocalizations.networkErrorRetryLater);
-      } else if (method == 'runStateChanged') {
-        final state = arguments as String?;
-        if (state == 'STOP' && !_isStarting &&
-            !_ref.read(coreBusyProvider) &&
-            _ref.read(connectionTargetProvider) == null &&
-            _ref.read(runTimeProvider) != null) {
-          unawaited(_coreLifecycleLock.synchronized(() async {
-            if (!await globalState.isVpnServiceRunning()) {
-              await _updateStatus(false);
-            }
-          }).catchError((Object error) {
-            commonPrint.log('VPN stop synchronization failed: $error');
-          }));
-        }
-      }
-    });
+    startNativeEventListening();
 
     if (system.isAndroid) {
       await _initHighRefreshRateDefault();
     }
+    if (_disposed || !context.mounted) return;
 
     try {
       final wakelockEnabled = await WakelockPlus.enabled;
+      if (_disposed || !context.mounted) return;
       _ref.read(wakelockStateProvider.notifier).state = wakelockEnabled;
 
       if (wakelockEnabled) {
@@ -2368,28 +3757,84 @@ class AppController {
     }
 
     await updateTray(true);
+    if (_disposed || !context.mounted) return;
 
-    await _initCore();
-    startCoreWatchdog();
-    try {
-      await _initStatus();
-    } catch (e) {
-      commonPrint.log('_initStatus failed, falling back to basic startup: $e');
+    final coreTimer = Stopwatch()..start();
+    await _coreLifecycleLock.synchronized(() async {
+      if (_disposed || !context.mounted) return;
       try {
-        await applyProfile(silence: true);
-      } catch (e2) {
-        commonPrint.log('Fallback applyProfile also failed: $e2');
+        await _initCore();
+      } catch (_) {
+        if (!retry || !system.isDesktop) rethrow;
+        // Retry a failed desktop transport once. Keep a responsive Core, and
+        // never restart Android's native VPN merely to attach its Flutter UI.
+        _invalidateCoreReads();
+        await clashCore.clashInterface.reStart();
+        await _initCore();
+      }
+    });
+    if (_disposed || !context.mounted) return;
+    StartupTiming.mark(
+      'core_ready',
+      log: commonPrint.log,
+      duration: coreTimer.elapsed,
+    );
+    startCoreWatchdog();
+    final connectionTimer = Stopwatch()..start();
+    var connectionStateRecovered = false;
+    try {
+      await initializeConnectionState(deferProfilePreparation: true);
+    } catch (e) {
+      connectionStateRecovered = true;
+      commonPrint.log('Connection initialization failed: $e');
+      if (_disposed || !context.mounted) return;
+      // A failed UI attachment must never reload a live or pending Android
+      // session. The native service retains ownership of that connection.
+      if (isProviderSnapshotReadFailure(e)) {
+        commonPrint.log(
+          '[Startup] skipping duplicate profile preparation after provider read failure',
+        );
+        _ref.read(connectionOperationErrorProvider.notifier).state =
+            redactDiagnosticText(e.formatError);
+      } else if (!system.isAndroid) {
+        try {
+          await applyProfile(silence: true, preferCachedProviderNodes: true);
+        } catch (e2) {
+          commonPrint.log('Fallback applyProfile also failed: $e2');
+        }
       }
     }
+    StartupTiming.mark(
+      connectionStateRecovered
+          ? 'connection_state_recovery'
+          : 'connection_state_ready',
+      log: commonPrint.log,
+      duration: connectionTimer.elapsed,
+    );
 
-    await updateGroups();
-    unawaited(consumePendingAutoDelayTest());
+    if (_disposed || !context.mounted) return;
+    final groupsTimer = Stopwatch()..start();
+    if (!_deferredStartupProfilePreparation &&
+        _groupsRefreshGeneration != _coreGeneration) {
+      await updateGroups();
+    }
+    StartupTiming.mark(
+      _deferredStartupProfilePreparation
+          ? 'profile_setup_deferred'
+          : _groupsRefreshGeneration == _coreGeneration
+          ? 'proxy_groups_ready'
+          : 'proxy_groups_pending',
+      log: commonPrint.log,
+      duration: groupsTimer.elapsed,
+    );
+    if (_disposed || !context.mounted) return;
 
     autoLaunch?.updateStatus(_ref.read(appSettingProvider).autoLaunch);
     autoUpdateProfiles();
     autoCheckUpdate();
 
     final isWindowVisible = await window?.isVisible ?? false;
+    if (_disposed || !context.mounted) return;
     if (isWindowVisible) {
       window?.show();
     } else {
@@ -2400,10 +3845,14 @@ class AppController {
       }
     }
     await syncDesktopRuntimeState(preferCurrentState: true);
+    if (_disposed || !context.mounted) return;
     await updateTray(true, false, true);
 
+    if (_disposed || !context.mounted) return;
     await _handlePreference();
+    if (_disposed || !context.mounted) return;
     await _handlerDisclaimer();
+    if (_disposed || !context.mounted) return;
     if (system.isWindows) {
       unawaited(
         setProcessPriority(
@@ -2414,23 +3863,127 @@ class AppController {
       );
     }
     _ref.read(initProvider.notifier).value = true;
+    _scheduleDeferredStartupProfilePreparation();
+    unawaited(consumePendingAutoDelayTest());
+    StartupTiming.mark(
+      'controller_ready',
+      log: commonPrint.log,
+      duration: initializationTimer.elapsed,
+    );
+    if (globalState.isStart) {
+      StartupTiming.mark('vpn_proxy_ready', log: commonPrint.log);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_disposed && context.mounted && _ref.read(initProvider)) {
+        StartupTiming.mark('home_interactive', log: commonPrint.log);
+      }
+    });
+    _drainPendingStartupDelayRetry();
     if (_localIpRequest == 0 &&
-        _ref.read(dashboardStateProvider).dashboardWidgets.contains(
-          DashboardWidget.intranetIp,
-        )) {
+        _ref
+            .read(dashboardStateProvider)
+            .dashboardWidgets
+            .contains(DashboardWidget.intranetIp)) {
       unawaited(updateLocalIp());
     }
   }
 
-  Future<void> _initStatus() async {
+  Future<void> initializeConnectionState({
+    bool deferProfilePreparation = false,
+  }) async {
     if (system.isAndroid) {
-      if (await globalState.isVpnServiceRunning()) {
-        await globalState.updateStartTime();
+      final generation = _connectionIntent;
+      final nativeService = vpn_service.service!;
+      var state = await nativeService.getRunState().timeout(
+        const Duration(seconds: 3),
+      );
+      if (generation != _connectionIntent) return;
+      final wasPending = state == 'PENDING';
+      if (wasPending) {
+        final cancellation = Completer<void>();
+        _cancelStart = cancellation;
+        _ref.read(connectionTargetProvider.notifier).state = true;
+        try {
+          state = await nativeService.waitForSettledRunState(
+            cancellation: cancellation.future,
+          );
+        } finally {
+          if (identical(_cancelStart, cancellation)) _cancelStart = null;
+          if (generation == _connectionIntent) {
+            _ref.read(connectionTargetProvider.notifier).state = null;
+          }
+        }
+        if (generation != _connectionIntent) return;
+      }
+      if (state == 'START') {
+        final startedAt = await globalState.readStartTime().timeout(
+          const Duration(seconds: 3),
+          onTimeout: () => null,
+        );
+        if (generation != _connectionIntent) return;
+        if (clashCore.clashInterface case AndroidClashInterface nativeCore) {
+          try {
+            final options = await nativeCore.getAndroidVpnOptions().timeout(
+              const Duration(seconds: 2),
+            );
+            if (generation != _connectionIntent) return;
+            if (options != null) {
+              _ref.read(appliedMixedPortProvider.notifier).state = options.port;
+            }
+          } catch (error) {
+            commonPrint.log('Read running Android proxy port failed: $error');
+          }
+          if (generation != _connectionIntent) return;
+        }
+        // The service engine already applied the profile, script and selected
+        // nodes. Attaching the UI must not reload that live configuration.
+        globalState.startTime =
+            startedAt ?? globalState.startTime ?? DateTime.now();
+        if (_ref.read(runTimeProvider) == null) {
+          _ref.read(runTimeProvider.notifier).value = 0;
+        }
+        await updateStatus(true);
+        return;
       } else {
         globalState.startTime = null;
       }
-      if (globalState.isStart && _ref.read(runTimeProvider) == null) {
-        _ref.read(runTimeProvider.notifier).value = 0;
+      if (state == 'STOP' && await nativeService.isSmartStopped()) {
+        if (generation != _connectionIntent) return;
+        _ref.read(isSmartStoppedProvider.notifier).set(true);
+        _ref.read(runTimeProvider.notifier).value = null;
+        globalState.stopUpdateTasks();
+        return;
+      }
+      // Respect a failed/cancelled headless attempt instead of starting a
+      // second attempt just because the UI opened during the first one.
+      if (wasPending) {
+        if (state == 'PENDING') {
+          commonPrint.log(
+            'Android service startup did not settle before UI deadline',
+          );
+          globalState.showNotifier(appLocalizations.networkErrorRetryLater);
+        }
+        return;
+      }
+      // Persisted runtime flags may survive Task Manager Stop / Force Stop.
+      // The native launch policy gives those user stops priority over recovery.
+      final automaticStartAllowed = await nativeService
+          .isAutomaticStartAllowed()
+          .timeout(const Duration(seconds: 3), onTimeout: () => false);
+      if (generation != _connectionIntent) return;
+      if (!automaticStartAllowed) {
+        _ref.read(runTimeProvider.notifier).value = null;
+        globalState.stopUpdateTasks();
+        if (deferProfilePreparation) {
+          // No VPN is being restored. The Core and native stop intent are
+          // already known; profile materialization can happen after the first
+          // interactive frame instead of holding the connection card at
+          // "initializing" while providers or scripts are read.
+          _deferStartupProfilePreparation();
+          return;
+        }
+        await applyProfile(preferCachedProviderNodes: true);
+        return;
       }
     } else if (system.isDesktop) {
       await syncDesktopRuntimeState();
@@ -2440,33 +3993,148 @@ class AppController {
 
     if (needRecovery) {
       commonPrint.log('Abnormal exit detected');
-      if (system.isAndroid) {
-        try {
-          await applyProfile(silence: true);
-        } catch (e) {
-          commonPrint.log('Recovery failed: $e');
-        }
-      }
     }
     if (system.isMacOS && !globalState.isStart) {
       await macOS?.updateDns(true);
     }
     final hasProfile = _ref.read(currentProfileProvider) != null;
-    final shouldStart =
-        hasProfile &&
-        (globalState.isStart || _ref.read(appSettingProvider).autoRun);
+    final shouldStart = shouldStartAfterAppRecovery(
+      hasProfile: hasProfile,
+      isRunning: globalState.isStart,
+      autoRun: _ref.read(appSettingProvider).autoRun,
+      needsRecovery: needRecovery,
+    );
 
     if (shouldStart) {
       try {
+        final profile = _ref.read(currentProfileProvider);
+        if (globalState.isStart &&
+            profile?.useScriptOverride == true &&
+            globalState.config.scriptProps.currentScript != null) {
+          await applyProfile(silence: true, preferCachedProviderNodes: true);
+        }
         await updateStatus(true);
       } catch (e) {
         commonPrint.log('Auto start failed: $e');
-        await applyProfile();
+        if (isProviderSnapshotReadFailure(e)) {
+          commonPrint.log(
+            '[Startup] skipping duplicate auto-start profile preparation after provider read failure',
+          );
+          _ref.read(connectionOperationErrorProvider.notifier).state =
+              redactDiagnosticText(e.formatError);
+        } else {
+          await applyProfile(preferCachedProviderNodes: true);
+        }
         addCheckIpNumDebounce();
       }
     } else {
-      await applyProfile();
+      // Restore the last usable provider snapshot before serving requests.
+      // Explicit subscription updates still use applyProfile's fresh-read default.
+      if (deferProfilePreparation) {
+        // A user-triggered or automatic start still prepares the full topology
+        // synchronously in _fastStart. Only this idle UI warm-up is deferred.
+        _deferStartupProfilePreparation();
+        return;
+      }
+      await applyProfile(preferCachedProviderNodes: true);
       addCheckIpNumDebounce();
+    }
+  }
+
+  void _deferStartupProfilePreparation() {
+    _deferredStartupProfilePreparation = true;
+    _deferredStartupProfileId = _ref.read(currentProfileIdProvider);
+    _deferredStartupCoreGeneration = _coreGeneration;
+  }
+
+  void _cancelDeferredStartupProfilePreparation() {
+    _deferredStartupProfilePreparation = false;
+    _deferredStartupProfileId = null;
+    _deferredStartupCoreGeneration = null;
+    final cancellation = _startupProfilePreparationCancellation;
+    if (cancellation != null && !cancellation.isCompleted) {
+      cancellation.complete();
+    }
+  }
+
+  void _scheduleDeferredStartupProfilePreparation() {
+    if (!_deferredStartupProfilePreparation) return;
+    // Let the first interactive frame render before provider/script/aggregate
+    // materialization competes for the UI isolate or Controller lock.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      Zone.root.run(() {
+        unawaited(_runDeferredStartupProfilePreparation());
+      });
+    });
+  }
+
+  Future<void> _runDeferredStartupProfilePreparation() async {
+    if (!_deferredStartupProfilePreparation) return;
+    final profileId = _deferredStartupProfileId;
+    final generation = _deferredStartupCoreGeneration;
+    _deferredStartupProfilePreparation = false;
+    _deferredStartupProfileId = null;
+    _deferredStartupCoreGeneration = null;
+
+    bool isCurrent() =>
+        !_disposed &&
+        context.mounted &&
+        !globalState.isExiting &&
+        !globalState.isStart &&
+        profileId == _ref.read(currentProfileIdProvider) &&
+        generation == _coreGeneration &&
+        _ref.read(connectionTargetProvider) == null &&
+        _cancelStart == null;
+    if (!isCurrent()) return;
+
+    final timer = Stopwatch()..start();
+    final cancellation = Completer<void>();
+    _startupProfilePreparationCancellation = cancellation;
+    try {
+      final prepared = await _coreLifecycleLock.synchronized(() async {
+        if (!isCurrent()) return false;
+        checkStartupCancellation(cancellation);
+        await _applyProfile(
+          preferCachedProviderNodes: true,
+          cancellation: cancellation,
+        );
+        return true;
+      });
+      if (!prepared ||
+          _disposed ||
+          !context.mounted ||
+          globalState.isExiting ||
+          cancellation.isCompleted) {
+        return;
+      }
+      addCheckIpNumDebounce();
+      StartupTiming.mark(
+        'background_profile_ready',
+        log: commonPrint.log,
+        duration: timer.elapsed,
+      );
+    } on StartupCancelled {
+      // The user action that cancelled idle preparation now owns the lock.
+    } catch (error) {
+      if (_disposed ||
+          !context.mounted ||
+          globalState.isExiting ||
+          cancellation.isCompleted) {
+        return;
+      }
+      if (profileId == _ref.read(currentProfileIdProvider)) {
+        _ref.read(connectionOperationErrorProvider.notifier).state =
+            redactDiagnosticText(error.formatError);
+      }
+      commonPrint.log(
+        '[Startup] background profile preparation failed '
+        'after ${timer.elapsedMilliseconds}ms: '
+        '${redactDiagnosticText(error.formatError)}',
+      );
+    } finally {
+      if (identical(_startupProfilePreparationCancellation, cancellation)) {
+        _startupProfilePreparationCancellation = null;
+      }
     }
   }
 
@@ -2510,11 +4178,34 @@ class AppController {
 
   void setDelay(Delay delay, {bool background = false, bool startup = false}) {
     final target = DelayTestTarget(name: delay.name, url: delay.url);
+    final previous = _ref.read(delayDataSourceProvider)[delay.url]?[delay.name];
     if (background || startup) {
       // The core also broadcasts manual probes through the health-check hook.
-      if (_manualDelayTargets.contains(target)) return;
+      // A new successful health/startup probe may replace an old timeout,
+      // but must not overwrite a user's in-flight test or measured success.
+      final recovered = (previous ?? 0) < 0 && (delay.value ?? 0) > 0;
+      if (_activeDelayBatchTargets.containsKey(target) ||
+          (_manualDelayTargets.containsKey(target) && !recovered)) {
+        return;
+      }
     } else {
-      _manualDelayTargets.add(target);
+      _manualDelayTargets[target] = null;
+    }
+    // A failed node stays hidden until its retry reports a result.
+    if (delay.value == 0 &&
+        _ref.read(proxiesStyleSettingProvider).hideTimeoutProxies &&
+        (_ref.read(delayDataSourceProvider)[delay.url]?[delay.name] ?? 0) < 0) {
+      return;
+    }
+    final isBackgroundTimeout =
+        background && delay.value != null && delay.value! < 0;
+    final timeoutCount = _backgroundTimeoutCounts[target] ?? 0;
+    final keepFirstTimeout =
+        isBackgroundTimeout && (previous ?? 0) > 0 && timeoutCount == 0;
+    if (isBackgroundTimeout) {
+      _backgroundTimeoutCounts[target] = timeoutCount + 1;
+    } else if (!background || (delay.value ?? 0) > 0) {
+      _backgroundTimeoutCounts.remove(target);
     }
     final startedAt = globalState.startTime;
     // A health check can complete just after the tunnel comes up.
@@ -2522,12 +4213,73 @@ class AppController {
         _isStarting ||
         (startedAt != null &&
             DateTime.now().difference(startedAt) < httpTimeoutDuration * 2);
+    final keepPreviousSuccess =
+        startup || (background && (settling || keepFirstTimeout));
     _ref
         .read(delayDataSourceProvider.notifier)
-        .setDelay(
-          delay,
-          keepPreviousSuccess: startup || (background && settling),
+        .setDelay(delay, keepPreviousSuccess: keepPreviousSuccess);
+  }
+
+  void beginDelayBatch(String batchId, Iterable<DelayTestTarget> targets) {
+    for (final target in targets) {
+      _manualDelayTargets[target] = batchId;
+      _backgroundTimeoutCounts.remove(target);
+      _activeDelayBatchTargets.update(target, (n) => n + 1, ifAbsent: () => 1);
+    }
+  }
+
+  // The Core's generic health hook also fires for manual probes, but carries
+  // no request identity. Keep it blocked until even invalidated batches end.
+  void endDelayBatch(Iterable<DelayTestTarget> targets) {
+    for (final target in targets) {
+      final count = _activeDelayBatchTargets[target]!;
+      if (count == 1) {
+        _activeDelayBatchTargets.remove(target);
+      } else {
+        _activeDelayBatchTargets[target] = count - 1;
+      }
+    }
+  }
+
+  void setDelayBatch(String batchId, Iterable<Delay> delays) {
+    _ref
+        .read(delayDataSourceProvider.notifier)
+        .setDelays(
+          delays.where((delay) {
+            final target = DelayTestTarget(name: delay.name, url: delay.url);
+            return _manualDelayTargets[target] == batchId;
+          }),
         );
+  }
+
+  Future<void> refreshAndroidPrivateDnsOnNetworkChanged() async {
+    if (!system.isAndroid) return;
+    await _coreLifecycleLock.synchronized(() async {
+      final serverName = await utils.getAndroidPrivateDnsServerName();
+      if (serverName == null ||
+          serverName == globalState.androidPrivateDnsServerName) {
+        return;
+      }
+
+      final previous = globalState.androidPrivateDnsServerName;
+      globalState.androidPrivateDnsServerName = serverName;
+      if (!globalState.isStart || globalState.config.currentProfile == null) {
+        return;
+      }
+      try {
+        final error = await clashCore.clashInterface.invoke<String>(
+          method: ActionMethod.updateAndroidPrivateDns,
+          data: serverName,
+          timeout: const Duration(seconds: 5),
+        );
+        if (error.isNotEmpty) throw StateError(error);
+      } catch (error) {
+        globalState.androidPrivateDnsServerName = previous;
+        commonPrint.log(
+          'Apply Android Private DNS after network change failed: $error',
+        );
+      }
+    });
   }
 
   int? getTrayProxyDelay({required String proxyName, String? testUrl}) {
@@ -2570,9 +4322,10 @@ class AppController {
       );
 
       if (res != true) {
+        commonPrint.log('Install link: cancelled');
         return;
       }
-      addProfileFormURL(url);
+      await addProfileFormURL(url);
     });
   }
 
@@ -2631,7 +4384,9 @@ class AppController {
       }
       toProfiles();
       await addProfile(profile);
+      commonPrint.log('Profile URL import: completed');
     } on Object catch (e) {
+      commonPrint.log('Profile URL import: failed (${e.runtimeType})');
       await globalState.showMessage(
         title: appLocalizations.add,
         message: TextSpan(text: e.formatError),
@@ -2714,13 +4469,17 @@ class AppController {
   }
 
   List<Proxy> _sortOfName(List<Proxy> proxies) {
+    final pinyinByName = <String, String>{};
+    for (final proxy in proxies) {
+      pinyinByName.putIfAbsent(proxy.name, () => utils.getPinyin(proxy.name));
+    }
     return List.of(proxies)..sort((a, b) {
       // Primary rule: the pinyin of the **first character**, compared
       // case-insensitively (`sortByChar` lowercases each character). This is
       // what makes `北` sort as `bei` instead of U+5317.
       final byPinyin = utils.sortByChar(
-        utils.getPinyin(a.name),
-        utils.getPinyin(b.name),
+        pinyinByName[a.name]!,
+        pinyinByName[b.name]!,
       );
       if (byPinyin != 0) return byPinyin;
 
@@ -2819,6 +4578,30 @@ class AppController {
     }
   }
 
+  /// Stores the next-start preference while stopped. A running service uses
+  /// the existing config apply and OS observation, with rollback on failure.
+  Future<void> setTunEnabled(bool enabled) => _coreLifecycleLock.synchronized(
+    () async {
+      final previous = _ref.read(patchClashConfigProvider).tun.enable;
+      _ref
+          .read(patchClashConfigProvider.notifier)
+          .updateState((state) => state.copyWith.tun(enable: enabled));
+      if (!_ref.read(runTimeProvider.notifier).isStart) return;
+      try {
+        await _updateClashConfig(requireConfirmation: true, observeTun: false);
+        if (_ref.read(realTunEnableProvider) != enabled) {
+          throw StateError(appLocalizations.quickControlUnconfirmed);
+        }
+        await _observeTun();
+      } catch (_) {
+        _ref
+            .read(patchClashConfigProvider.notifier)
+            .updateState((state) => state.copyWith.tun(enable: previous));
+        rethrow;
+      }
+    },
+  );
+
   /// P2.5-B (CF-3): bounded settle window between the OS SET (performed
   /// asynchronously by `ProxyManager`) and the readback, plus the number of
   /// confirm attempts. Bounded on purpose — never an open-ended poll.
@@ -2826,8 +4609,7 @@ class AppController {
   static const int _systemProxyConfirmAttempts = 2;
 
   /// Tray / hotkey entry point: flips the desired state through
-  /// [setSystemProxy] so the readback always runs (the toggle must not write
-  /// the provider directly).
+  /// [setSystemProxy] so running sessions also confirm the OS state.
   void updateSystemProxy() {
     final next = !_ref.read(networkSettingProvider).systemProxy;
     unawaited(setSystemProxy(next));
@@ -2843,11 +4625,14 @@ class AppController {
   /// on `proxyStateProvider`; we give that a bounded moment and then observe, so
   /// the published state is the *post-SET* one. A failed or unavailable
   /// observation yields `unknown` — never a fabricated success.
+  /// While stopped, only the next-start preference is changed.
   Future<void> setSystemProxy(bool enabled) async {
     final changed = _ref.read(networkSettingProvider).systemProxy != enabled;
     _ref
         .read(networkSettingProvider.notifier)
         .updateState((state) => state.copyWith(systemProxy: enabled));
+    if (!_ref.read(runTimeProvider.notifier).isStart) return;
+    if (changed) _scheduleCheckIpRefresh();
 
     // Retry once so a slow platform backend does not surface a transient false
     // mismatch. The desired state is already applied — this only affects how
@@ -2914,9 +4699,16 @@ class AppController {
   /// observes and logs. Never throws.
   Future<void> _observeTun() async {
     if (!system.isDesktop) return;
+    final generation = _coreGeneration;
     final desired = _ref.read(patchClashConfigProvider).tun.enable;
+    bool current() =>
+        context.mounted &&
+        generation == _coreGeneration &&
+        _ref.read(runTimeProvider.notifier).isStart &&
+        _ref.read(patchClashConfigProvider).tun.enable == desired;
     for (var attempt = 1; attempt <= _tunConfirmAttempts; attempt++) {
       await Future<void>.delayed(_tunSetSettle);
+      if (!current()) return;
       try {
         final readback = await TunReadbackService.instance.read();
         final transient =
@@ -2940,6 +4732,9 @@ class AppController {
       'TUN readback: desired=ON but the OS interface is still absent '
       '($_tunConfirmAttempts attempts)',
     );
+    if (desired && current()) {
+      globalState.showNotifier(appLocalizations.tunMismatchOn);
+    }
   }
 
   Future<List<Package>> getPackages({bool forceRefresh = false}) async {
@@ -2953,14 +4748,20 @@ class AppController {
 
   void updateStart() {
     final pending = _ref.read(connectionTargetProvider);
-    unawaited(updateStatus(!(pending ?? _ref.read(runTimeProvider.notifier).isStart))
-        .catchError((Object error) => globalState.showNotifier(error.formatError)));
+    unawaited(
+      updateStatus(
+        !(pending ?? _ref.read(runTimeProvider.notifier).isStart),
+      ).catchError(
+        (Object error) => globalState.showNotifier(error.formatError),
+      ),
+    );
   }
 
   void updateCurrentSelectedMap(String groupName, String proxyName) {
     final currentProfile = _ref.read(currentProfileProvider);
     if (currentProfile != null &&
         currentProfile.selectedMap[groupName] != proxyName) {
+      _invalidateGroupDelays();
       final SelectedMap selectedMap = Map.from(currentProfile.selectedMap);
       if (proxyName.isEmpty) {
         selectedMap.remove(groupName);
@@ -2973,6 +4774,21 @@ class AppController {
     }
   }
 
+  void _invalidateGroupDelays() {
+    _groupDelayGeneration++;
+    final names = _ref.read(groupsProvider).map((group) => group.name).toSet();
+    _manualDelayTargets.removeWhere((target, _) => names.contains(target.name));
+    final delays = _ref.read(delayDataSourceProvider);
+    if (!delays.values.any((values) => values.keys.any(names.contains))) return;
+    _ref.read(delayDataSourceProvider.notifier).value = {
+      for (final entry in delays.entries)
+        entry.key: {
+          for (final value in entry.value.entries)
+            if (!names.contains(value.key)) value.key: value.value,
+        },
+    };
+  }
+
   void updateCurrentUnfoldSet(Set<String> value) {
     final currentProfile = _ref.read(currentProfileProvider);
     if (currentProfile == null) {
@@ -2983,7 +4799,14 @@ class AppController {
         .setProfile(currentProfile.copyWith(unfoldSet: value));
   }
 
-  Future<void> changeMode(Mode mode) async {
+  Future<void> changeMode(Mode mode, {bool reportFailure = false}) =>
+      _coreLifecycleLock.synchronized(
+        () => _changeMode(mode, reportFailure: reportFailure),
+      );
+
+  Future<void> _changeMode(Mode mode, {required bool reportFailure}) async {
+    final previousMode = _ref.read(patchClashConfigProvider).mode;
+    final previousGroup = _ref.read(currentProfileProvider)?.currentGroupName;
     _lastModeChangeTime = DateTime.now();
     _ref
         .read(patchClashConfigProvider.notifier)
@@ -3079,12 +4902,52 @@ class AppController {
     }
 
     try {
-      await _updateClashConfig();
+      await _updateClashConfig(requireConfirmation: reportFailure);
+      if (reportFailure && await clashCore.getMode() != mode) {
+        throw StateError(appLocalizations.quickControlUnconfirmed);
+      }
     } catch (e) {
       commonPrint.log('Failed to update clash config in changeMode: $e');
+      _ref
+          .read(patchClashConfigProvider.notifier)
+          .updateState((state) => state.copyWith(mode: previousMode));
+      for (final entry in previousSelected.entries) {
+        try {
+          await clashCore.changeProxy(
+            ChangeProxyParams(groupName: entry.key, proxyName: entry.value),
+          );
+          updateCurrentSelectedMap(entry.key, entry.value);
+        } catch (rollbackError) {
+          commonPrint.log(
+            'Mode node rollback failed: ${redactDiagnosticText(rollbackError.toString())}',
+          );
+        }
+      }
+      final profile = _ref.read(currentProfileProvider);
+      if (profile != null && profile.id == currentProfile?.id) {
+        _ref
+            .read(profilesProvider.notifier)
+            .setProfile(profile.copyWith(currentGroupName: previousGroup));
+      }
+      if (reportFailure) {
+        // Reconcile a successful write followed by a failed readback. The
+        // rollback uses the same serialized config path and the same nodes.
+        try {
+          await _updateClashConfig(requireConfirmation: true);
+        } catch (rollbackError) {
+          commonPrint.log(
+            'Mode rollback failed: ${redactDiagnosticText(rollbackError.toString())}',
+          );
+        }
+      }
+      if (reportFailure) rethrow;
+      globalState.showNotifier(redactDiagnosticText(e.toString()));
+      return;
     }
     updateGroupsDebounce();
-    await clashCore.closeConnections();
+    if (_ref.read(appSettingProvider).closeConnections) {
+      await clashCore.closeConnections();
+    }
     await clashCore.flushDnsCache();
     if (_ref.read(runTimeProvider.notifier).isStart) {
       _scheduleCheckIpRefresh();
@@ -3126,7 +4989,7 @@ class AppController {
     Rule? rule,
     String? profileId,
   ]) async {
-    final res = await globalState.showCommonDialog<Rule>(
+    final res = await globalState.showCommonDialog<List<Rule>>(
       child: AddRuleDialog(
         rule: rule,
         profileId: profileId,
@@ -3140,50 +5003,381 @@ class AppController {
     }
     ref.read(profileOverrideStateProvider.notifier).updateState((state) {
       final model = state.copyWith.overrideData!(
-        rule: state.overrideData!.rule.updateRules((rules) {
-          final index = rules.indexWhere((item) => item.id == res.id);
-          if (index == -1) {
-            return List.from([res, ...rules]);
-          }
-          return List.from(rules)..[index] = res;
-        }),
+        rule: state.overrideData!.rule.upsertRules(res),
       );
       return model;
     });
   }
 
   Future<bool> exportLogs() async {
-    final logsRaw = _ref.read(logsProvider).list.map((item) => item.toString());
-    final data = await Isolate.run<List<int>>(() async {
-      final logsRawString = logsRaw.join('\n');
-      return utf8.encode(logsRawString);
-    });
+    final logs = _ref.read(logsProvider).list;
+    final data = await Isolate.run(() => encodeLogExport(logs));
     return await picker.saveFile(utils.logFile, Uint8List.fromList(data)) !=
         null;
   }
 
-  Future<List<int>> backupData() async {
-    final home = await appPath.homeDirPath;
-    final config = globalState.config;
-    final configJson = jsonEncode(config);
-    final files = FluxoraBackupFiles(
-      config.profiles.map((p) => p.id).toSet(),
-      config.scriptProps.scripts.map((s) => s.id).toSet(),
+  /// Only a checked plaintext archive or a sealed envelope may leave the app.
+  /// Restore comparisons use an internal snapshot, never an export.
+  Future<Uint8List> backupData({
+    String? password,
+    bool allowUnencryptedSensitiveContent = false,
+    void Function(BackupInspection)? onInspect,
+  }) async {
+    if (password != null && password.trim().isEmpty) {
+      throw BackupValidationException(
+        appLocalizations.emptyTip(appLocalizations.password),
+      );
+    }
+    final plain = await _backupSnapshot(
+      plainExport: password == null,
+      allowUnencryptedSensitiveContent:
+          password == null && allowUnencryptedSensitiveContent,
     );
-    final defaultFiles = <String, Object?>{
-      'fixed_proxy_routes.json': {
-        'version': 1,
-        'routes': [for (final route in fixedProxyRoutes.routes) route.toJson()],
+    if (onInspect != null) onInspect(await inspectBackupData(plain));
+    if (password == null) return plain;
+    return Isolate.run(() => BackupCrypto.encrypt(plain, password));
+  }
+
+  Future<Uint8List> _backupSnapshot({
+    required bool plainExport,
+    bool allowUnencryptedSensitiveContent = false,
+  }) async {
+    await meshManager.init();
+    await fixedProxyRoutes.load();
+    final sensitiveMessage = appLocalizations.meshBackupBlocked;
+    final homeDirPath = await appPath.homeDirPath;
+    final config = globalState.config;
+    final scripts = [
+      for (final script in config.scriptProps.scripts)
+        script.copyWith(content: await script.readContent()),
+    ];
+    final iconCollections = await IconCollectionStore().load();
+    final validIds = config.profiles.map((profile) => profile.id).toSet();
+    final configJson = {
+      ...config.copyWith
+          .scriptProps(scripts: scripts, currentId: config.scriptProps.realId)
+          .toJson(),
+      'chainProxy': chainProxyManager.config.toJson(),
+      'meshNodes': meshManager.backup(),
+      'profileChains': {
+        for (final entry in profileChainManager.backupConfig().entries)
+          if (validIds.contains(entry.key)) entry.key: entry.value,
       },
-      'profile_chains.json': <String, dynamic>{},
-      'chain_proxies.json': chainProxyManager.config.toJson(),
-      'chain_fallback_pool.json': chainProxyManager.fallbackPool.toJson(),
-      'warp_config.json': warpManager.config.toJson(),
+      if (fixedProxyRoutes.routes.isNotEmpty)
+        'fixedProxyRoutes': fixedProxyRoutes.backupConfig(),
+      'iconCollections': [
+        for (final collection in iconCollections) collection.toJson(),
+      ],
+      'nodeOverrides': await NodeOverrideStore.instance.exportBackup(
+        profileIds: validIds,
+      ),
     };
-    return profileFilesLock.synchronized(
-      () => Isolate.run(() => files.encode(home, configJson, defaultFiles)),
+    return Isolate.run(() async {
+      final archive = Archive();
+      var expandedBytes = 0;
+      void addBytes(String name, List<int> bytes) {
+        expandedBytes += bytes.length;
+        if (bytes.length > backupMaxEntryBytes ||
+            expandedBytes > backupMaxExpandedBytes ||
+            archive.files.length >= backupMaxEntries - 1) {
+          throw const BackupValidationException(
+            'Backup contents exceed the supported size limit.',
+          );
+        }
+        if (plainExport &&
+            !allowUnencryptedSensitiveContent &&
+            backupRequiresEncryption(name, bytes)) {
+          throw BackupValidationException(sensitiveMessage);
+        }
+        archive.addFile(ArchiveFile.bytes(name, bytes));
+      }
+
+      void addJson(String name, Object data) {
+        addBytes(name, utf8.encode(jsonEncode(data)));
+      }
+
+      addJson('.fluxora_marker', {'app': 'Fluxora', 'version': '1.0'});
+      addJson('config.json', configJson);
+      final background = config.themeProps.backgroundImage;
+      if (background != null) {
+        final name = 'backgrounds/$background';
+        final file = File(await backupTargetPath(homeDirPath, name));
+        if (await file.exists()) {
+          if (await file.length() > backupMaxEntryBytes) {
+            throw const BackupValidationException('Background exceeds 32 MiB.');
+          }
+          addBytes(name, await file.readAsBytes());
+        }
+      }
+      for (final id in validIds) {
+        for (final extension in ['yaml', 'yml']) {
+          final name = 'profiles/$id.$extension';
+          final file = File(await backupTargetPath(homeDirPath, name));
+          if (await file.exists()) {
+            if (await file.length() > backupMaxEntryBytes) {
+              throw const BackupValidationException(
+                'A profile exceeds 32 MiB.',
+              );
+            }
+            addBytes(name, await file.readAsBytes());
+          }
+        }
+        final providerDirectory = Directory(
+          await backupTargetPath(homeDirPath, 'profiles/providers/$id'),
+        );
+        if (!await providerDirectory.exists()) continue;
+        await for (final entity in providerDirectory.list(
+          recursive: true,
+          followLinks: false,
+        )) {
+          final name = relative(
+            entity.path,
+            from: homeDirPath,
+          ).replaceAll('\\', '/');
+          await backupTargetPath(homeDirPath, name);
+          if (entity is File) {
+            if (await entity.length() > backupMaxEntryBytes) {
+              throw const BackupValidationException(
+                'A provider cache exceeds 32 MiB.',
+              );
+            }
+            addBytes(name, await entity.readAsBytes());
+          }
+        }
+      }
+      sealBackupArchive(archive, appVersion: AppIdentity.appVersion);
+      final bytes = ZipEncoder().encodeBytes(archive);
+      if (bytes.length > backupMaxBytes) {
+        throw const BackupValidationException('Backup exceeds 128 MiB.');
+      }
+      return bytes;
+    });
+  }
+
+  Future<BackupInspection> inspectBackupData(List<int> data) async {
+    return Isolate.run(() => inspectBackup(data));
+  }
+
+  Future<BackupRestorePreview> previewRecoveryData(
+    List<int> data,
+    RecoveryOption option,
+  ) async {
+    try {
+      return await _previewRecoveryData(data, option);
+    } on BackupValidationException {
+      rethrow;
+    } catch (_) {
+      throw const BackupValidationException(
+        'Cannot prepare a reliable restore preview. Check the backup format and local storage.',
+      );
+    }
+  }
+
+  Future<BackupRestorePreview> _previewRecoveryData(
+    List<int> data,
+    RecoveryOption option,
+  ) async {
+    final inspection = await inspectBackupData(data);
+    final current = await inspectBackupData(
+      await _backupSnapshot(plainExport: false),
+    );
+    final isLegacy = inspection.archive.findFile('.fluxora_marker') == null;
+    if (isLegacy) option = RecoveryOption.onlyProfiles;
+    final sourceConfig = isLegacy
+        ? await _readLegacyBackupConfig(inspection.archive)
+        : Config.compatibleFromJson(
+            jsonDecode(jsonEncode(inspection.config)) as Map<String, dynamic>,
+          ).withAggregateProfiles();
+    final strategy = _ref.read(appSettingProvider).recoveryStrategy;
+    final plan = _backupProfileRecoveryPlan(sourceConfig);
+    final incoming = _remapRecoveryConfig(sourceConfig, plan);
+    final profileDiffs = <BackupProfileDiff>[];
+    for (final entry in inspection.preflights.entries) {
+      final remapped = plan.remapArchiveFile(
+        inspection.archive.findFile(entry.key)!,
+      );
+      final before = current.archive.findFile(remapped.name);
+      final currentText = before == null ? '' : utf8.decode(before.content);
+      final candidateText = utf8.decode(
+        inspection.archive.findFile(entry.key)!.content,
+      );
+      if (before != null && currentText == candidateText) continue;
+      final currentMap =
+          current.preflights[remapped.name]?.config ?? <String, dynamic>{};
+      final diff = await Isolate.run(
+        () => diffConfigs(
+          currentMap,
+          entry.value.config ?? <String, dynamic>{},
+          currentText: currentText,
+          candidateText: candidateText,
+          maxEntries: 150,
+        ),
+      );
+      if (diff.hasChanges) {
+        profileDiffs.add(
+          BackupProfileDiff(redactConfigText(remapped.name), diff),
+        );
+      }
+    }
+    final currentSettings = current.config;
+    final candidate = _buildRecoveryConfig(
+      incoming,
+      option,
+      explicitAccessControl: () {
+        final control = backupAccessControl(
+          inspection.config,
+          restoreAll: option == RecoveryOption.all,
+        );
+        return control == null ? null : AccessControl.fromJson(control);
+      }(),
+    );
+    final candidateSettings = <String, dynamic>{
+      ...currentSettings,
+      ...candidate.toJson(),
+    };
+    if (option == RecoveryOption.all) {
+      if (inspection.config.containsKey('nodeOverrides')) {
+        final overrides = _remapBackupNodeOverrides(
+          inspection.config['nodeOverrides'],
+          plan,
+        );
+        final currentOverrides = NodeOverrideStore.validateBackup(
+          currentSettings['nodeOverrides'],
+        );
+        candidateSettings['nodeOverrides'] = {
+          for (final section in ['nodes', 'renames'])
+            section: {
+              if (strategy == RecoveryStrategy.compatible)
+                ...currentOverrides[section] as Map,
+              ...overrides[section] as Map,
+            },
+        };
+      }
+      if (inspection.config['chainProxy'] != null) {
+        candidateSettings['chainProxy'] = inspection.config['chainProxy'];
+      }
+      if (inspection.config['profileChains']
+          case final Map<String, dynamic> chains) {
+        candidateSettings['profileChains'] = {
+          if (strategy == RecoveryStrategy.compatible)
+            ...currentSettings['profileChains'] as Map<String, dynamic>,
+          for (final entry in chains.entries)
+            plan.targetId(entry.key)!: {
+              ...entry.value as Map<String, dynamic>,
+              'profileId': plan.targetId(entry.key),
+            },
+        };
+      }
+      if (inspection.config.containsKey('iconCollections')) {
+        candidateSettings['iconCollections'] = [
+          for (final item in IconCollectionStore.fromBackup(
+            inspection.config['iconCollections'],
+            existing: strategy == RecoveryStrategy.compatible
+                ? await IconCollectionStore().load()
+                : const [],
+          ))
+            item.toJson(),
+        ];
+      }
+      if (inspection.config.containsKey('meshNodes')) {
+        candidateSettings['meshNodes'] = [
+          ...currentSettings['meshNodes'] as List,
+          for (final node in MeshManager.importBackup(
+            inspection.config['meshNodes']!,
+            plan.targetId,
+          ))
+            node.toJson(backup: true),
+        ];
+      }
+      if (inspection.config.containsKey('fixedProxyRoutes')) {
+        final incomingRoutes = FixedProxyRoutes.importBackup(
+          inspection.config['fixedProxyRoutes'],
+          plan.targetId,
+        );
+        final existingRoutes = strategy == RecoveryStrategy.compatible
+            ? fixedProxyRoutes.routes
+            : const <FixedProxyRoute>[];
+        final merged = {
+          for (final route in existingRoutes) route.port: route,
+          for (final route in incomingRoutes) route.port: route,
+        }.values.toList()..sort((a, b) => a.port.compareTo(b.port));
+        candidateSettings['fixedProxyRoutes'] = {
+          'version': 1,
+          'routes': [for (final route in merged) route.toJson()],
+        };
+      } else if (strategy == RecoveryStrategy.override) {
+        candidateSettings.remove('fixedProxyRoutes');
+      }
+    }
+    // Replacement also removes profile metadata; show the removed profile's
+    // configuration contents, even though unused files are retained on disk.
+    if (strategy == RecoveryStrategy.override) {
+      final targetIds = incoming.profiles.map((profile) => profile.id).toSet();
+      for (final entry in current.preflights.entries) {
+        if (targetIds.contains(basenameWithoutExtension(entry.key))) continue;
+        final diff = await Isolate.run(
+          () => diffConfigs(entry.value.config ?? {}, {}, maxEntries: 150),
+        );
+        profileDiffs.add(BackupProfileDiff(redactConfigText(entry.key), diff));
+      }
+    }
+    final settingsDiff = await Isolate.run(
+      () => diffConfigs(
+        currentSettings,
+        candidateSettings,
+        currentOverrides: currentSettings['patchClashConfig'],
+        candidateOverrides: candidateSettings['patchClashConfig'],
+      ),
+    );
+    return BackupRestorePreview(
+      bytes: data,
+      inspection: inspection,
+      option: option,
+      strategy: strategy,
+      currentFingerprint: backupPayloadFingerprint(current.archive),
+      settingsDiff: settingsDiff,
+      profileDiffs: List.unmodifiable(profileDiffs),
+      sourceConfig: sourceConfig,
     );
   }
+
+  Future<BackupRestorePreview> previewRecoverableProfiles(
+    BackupRestorePreview original,
+  ) async {
+    final data = await Isolate.run(original.recoverableProfileBytes);
+    final preview = await previewRecoveryData(
+      data,
+      RecoveryOption.onlyProfiles,
+    );
+    if (preview.strategy != RecoveryStrategy.compatible ||
+        preview.currentFingerprint != original.currentFingerprint) {
+      throw const BackupValidationException(
+        'Settings changed while the preview was open. Preview the backup again.',
+      );
+    }
+    return preview;
+  }
+
+  /// The UI calls this only after showing and confirming this exact preview.
+  Future<List<String>> confirmRecovery(
+    BackupRestorePreview preview,
+  ) => _coreLifecycleLock.synchronized(() async {
+    final current = await inspectBackupData(
+      await _backupSnapshot(plainExport: false),
+    );
+    if (backupPayloadFingerprint(current.archive) !=
+            preview.currentFingerprint ||
+        _ref.read(appSettingProvider).recoveryStrategy != preview.strategy) {
+      throw const BackupValidationException(
+        'Settings changed while the preview was open. Preview the backup again.',
+      );
+    }
+    return recoveryData(
+      preview.bytes,
+      preview.option,
+      preparedConfig: preview.sourceConfig,
+    );
+  });
 
   Future<void> updateTray([
     bool focus = false,
@@ -3199,68 +5393,58 @@ class AppController {
     );
   }
 
-  Future<void> _processRecoveryArchive(
-    Future<Archive> Function() getArchive,
-    RecoveryOption recoveryOption,
-  ) async {
+  /// Programmatic entry also validates before touching storage. UI callers use
+  /// previewRecoveryData + confirmRecovery to bind consent to a fixed snapshot.
+  Future<List<String>> recoveryData(
+    List<int> data,
+    RecoveryOption recoveryOption, {
+    Config? preparedConfig,
+  }) async {
+    final inspection = await inspectBackupData(data);
+    if (inspection.archive.findFile('.fluxora_marker') == null) {
+      recoveryOption = RecoveryOption.onlyProfiles;
+    }
+    if (!inspection.canRestore(
+      onlyProfiles: recoveryOption == RecoveryOption.onlyProfiles,
+    )) {
+      throw const BackupValidationException(
+        'Backup is incomplete or contains invalid references. Nothing was restored.',
+      );
+    }
     try {
-      final archive = await getArchive();
-      commonPrint.log('Archive decoded: ${archive.files.length} files');
-      await _recoveryFromArchive(archive, recoveryOption);
-    } catch (e) {
-      commonPrint.log('Recovery failed: $e');
-      throw 'Backup file is corrupted or invalid: $e';
+      return await _coreLifecycleLock.synchronized(
+        () => _recoveryFromArchive(
+          inspection.archive,
+          recoveryOption,
+          preparedConfig: preparedConfig,
+        ),
+      );
+    } on BackupValidationException {
+      rethrow;
+    } on Object {
+      throw const BackupValidationException(
+        'Backup restore failed. No unverified error details are displayed.',
+      );
     }
   }
 
-  /// Restore data from bytes
-  Future<void> recoveryData(
-    List<int> data,
-    RecoveryOption recoveryOption,
-  ) async {
-    commonPrint.log('Starting recovery from bytes: ${data.length} bytes');
-    await _processRecoveryArchive(
-      () => Isolate.run<Archive>(() {
-        final zipDecoder = ZipDecoder();
-        return zipDecoder.decodeBytes(data);
-      }),
-      recoveryOption,
-    );
-  }
-
-  /// Restore data from file path
-  Future<void> recoveryDataFromFile(
+  Future<List<String>> recoveryDataFromFile(
     String path,
     RecoveryOption recoveryOption,
   ) async {
-    commonPrint.log('Starting recovery from file: $path');
-    await _processRecoveryArchive(
-      () => Isolate.run<Archive>(() {
-        try {
-          final input = InputFileStream(path);
-          final zipDecoder = ZipDecoder();
-          final result = zipDecoder.decodeStream(input);
-          input.close();
-          if (result.files.isNotEmpty) {
-            return result;
-          }
-        } catch (e) {
-          commonPrint.log('Stream decoding failed: $e');
-        }
-
-        final bytes = File(path).readAsBytesSync();
-        final zipDecoder = ZipDecoder();
-        return zipDecoder.decodeBytes(bytes);
-      }),
-      recoveryOption,
-    );
+    final file = File(path);
+    if (await file.length() > backupMaxBytes) {
+      throw const BackupValidationException('Backup exceeds 128 MiB.');
+    }
+    return recoveryData(await file.readAsBytes(), recoveryOption);
   }
 
   /// Unified recovery entry: check marker and dispatch to recovery logic
-  Future<void> _recoveryFromArchive(
+  Future<List<String>> _recoveryFromArchive(
     Archive archive,
-    RecoveryOption recoveryOption,
-  ) async {
+    RecoveryOption recoveryOption, {
+    Config? preparedConfig,
+  }) async {
     if (archive.files.isEmpty) {
       throw 'Backup file is empty or corrupted';
     }
@@ -3273,439 +5457,567 @@ class AppController {
     );
 
     if (hasFluxoraMarker) {
-      // Fluxora backup
-      await _recoveryFluxoraBackup(archive, recoveryOption, homeDirPath);
-    } else {
-      // Legacy backup
-      await _recoveryLegacyBackup(archive, recoveryOption, homeDirPath);
+      return _recoveryFluxoraBackup(
+        archive,
+        recoveryOption,
+        homeDirPath,
+        preparedConfig: preparedConfig,
+      );
     }
+    await _recoveryLegacyBackup(
+      archive,
+      recoveryOption,
+      homeDirPath,
+      preparedConfig: preparedConfig,
+    );
+    return const [];
   }
 
   /// Restore Fluxora
-  Future<void> _recoveryFluxoraBackup(
+  Future<List<String>> _recoveryFluxoraBackup(
     Archive archive,
     RecoveryOption recoveryOption,
-    String homeDirPath,
-  ) async {
-    final configFile = archive.find('config.json');
+    String homeDirPath, {
+    Config? preparedConfig,
+  }) async {
+    final configFile = archive.files.firstWhereOrNull(
+      (file) => file.name == 'config.json' && file.isFile,
+    );
     if (configFile == null || configFile.content.isEmpty) {
       throw const FormatException('Missing backup config.json');
     }
-    final rawConfig =
-        jsonDecode(utf8.decode(configFile.content)) as Map<String, dynamic>;
-    final restored = Config.compatibleFromJson(rawConfig);
-    final manifest = FluxoraBackupFiles(
-      restored.profiles.map((p) => p.id).toSet(),
-      restored.scriptProps.scripts.map((s) => s.id).toSet(),
-    );
-    final all = recoveryOption == RecoveryOption.all;
-    if (all) _validateRoutingBackup(archive);
-    final control = backupAccessControl(rawConfig, restoreAll: all);
-    final selection = control == null ? null : AccessControl.fromJson(control);
-    await _restoreProfileFiles(manifest, archive, homeDirPath, all: all);
-    if (all) {
-      if (archive.find('chain_proxies.json') != null ||
-          archive.find('chain_fallback_pool.json') != null) {
-        await chainProxyManager.reloadBackupConfiguration();
-      }
-      if (archive.find('profile_chains.json') != null) {
-        await profileChainManager.reload();
-      }
-      if (archive.find('warp_config.json') != null) await warpManager.reload();
-      final overwrite =
+    final raw =
+        json.decode(utf8.decode(configFile.content)) as Map<String, dynamic>;
+    var config =
+        preparedConfig ??
+        Config.compatibleFromJson(raw).withAggregateProfiles();
+    final fullRestore = recoveryOption == RecoveryOption.all;
+    final chainData = fullRestore ? raw['chainProxy'] : null;
+    final chainConfig = chainData == null
+        ? null
+        : ChainProxyConfig.fromJson(chainData as Map<String, dynamic>);
+    final profileChainData = fullRestore
+        ? raw['profileChains'] as Map<String, dynamic>?
+        : null;
+    final missingScripts = <String>[];
+    await _coreLifecycleLock.synchronized(() async {
+      final merge =
           _ref.read(appSettingProvider).recoveryStrategy ==
-          RecoveryStrategy.override;
-      if (archive.find('fixed_proxy_routes.json') != null || overwrite) {
-        await fixedProxyRoutes.reload();
-      }
-    }
-    _recovery(restored, recoveryOption, selection);
-    await _finishRecovery();
-  }
-
-  void _validateRoutingBackup(Archive archive) {
-    for (final name in routingBackupFiles) {
-      final file = archive.find(name);
-      if (file == null) continue;
-      final data =
-          jsonDecode(utf8.decode(file.content)) as Map<String, dynamic>;
-      switch (name) {
-        case 'fixed_proxy_routes.json':
-          if (data['version'] != 1) {
-            throw const FormatException('Unsupported fixed proxy configuration');
-          }
-          final ports = <int>{};
-          for (final item in data['routes'] as List) {
-            final route = FixedProxyRoute.fromJson(
-              item as Map<String, dynamic>,
+          RecoveryStrategy.compatible;
+      // Missing data in an older backup must not erase the local library.
+      final iconStore = IconCollectionStore();
+      final iconCollections = fullRestore && raw.containsKey('iconCollections')
+          ? IconCollectionStore.fromBackup(
+              raw['iconCollections'],
+              existing: merge ? await iconStore.load() : const [],
+            )
+          : null;
+      final profileRecovery = _backupProfileRecoveryPlan(config);
+      config = _remapRecoveryConfig(config, profileRecovery);
+      final recoveredProfileIds = config.profiles
+          .map((profile) => profile.id)
+          .toSet();
+      final profileChains = profileChainData == null
+          ? null
+          : {
+              for (final entry in profileChainData.entries)
+                if (recoveredProfileIds.contains(
+                  profileRecovery.targetId(entry.key),
+                ))
+                  profileRecovery.targetId(
+                    entry.key,
+                  )!: ProfileChainConfig.fromJson(
+                    entry.value as Map<String, dynamic>,
+                  ).copyWith(profileId: profileRecovery.targetId(entry.key)!),
+            };
+      final previousConfig = globalState.config;
+      await meshManager.init();
+      await fixedProxyRoutes.load();
+      final previousMesh = meshManager.nodes;
+      final previousFixedRoutes = fixedProxyRoutes.routes;
+      final recoveredMesh = fullRestore && raw.containsKey('meshNodes')
+          ? MeshManager.importBackup(
+              raw['meshNodes']!,
+              profileRecovery.targetId,
+            )
+          : null;
+      final recoveredFixedRoutes =
+          fullRestore && raw.containsKey('fixedProxyRoutes')
+          ? FixedProxyRoutes.importBackup(
+              raw['fixedProxyRoutes'],
+              profileRecovery.targetId,
+            )
+          : null;
+      final shouldUpdateFixedRoutes =
+          fullRestore &&
+          (recoveredFixedRoutes != null ||
+              (!merge && previousFixedRoutes.isNotEmpty));
+      final previousNodeOverrides = await NodeOverrideStore.instance
+          .exportBackup();
+      final previousChain = chainProxyManager.config;
+      final previousProfileChains = {
+        for (final entry in profileChainManager.backupConfig().entries)
+          entry.key: ProfileChainConfig.fromJson(
+            entry.value as Map<String, dynamic>,
+          ),
+      };
+      final transaction = BackupTransaction(homeDirPath, [
+        'profiles',
+        if (fullRestore) ...[
+          'scripts',
+          'backgrounds',
+          'icon-sets',
+          'chain_proxies.json',
+          'chain_proxies.json.bak',
+          'profile_chains.json',
+          'profile_chains.json.bak',
+          if (shouldUpdateFixedRoutes) ...[
+            'fixed_proxy_routes.json',
+            'fixed_proxy_routes.json.bak',
+          ],
+          if (recoveredMesh != null) ...[
+            'mesh/nodes.json',
+            'mesh/nodes.json.bak',
+          ],
+        ],
+      ]);
+      final restored = await transaction.run<Config>(
+        () async {
+          await restoreBackupFiles(
+            archive.files
+                .where((file) {
+                  final name = posix.normalize(file.name.replaceAll(r'\', '/'));
+                  return name.startsWith('$profilesDirectoryName/');
+                })
+                .map(profileRecovery.remapArchiveFile),
+            homeDirPath,
+          );
+          if (fullRestore) {
+            final background = config.themeProps.backgroundImage;
+            if (background != null) {
+              await restoreBackupFiles(
+                archive.files.where(
+                  (file) => file.name == 'backgrounds/$background',
+                ),
+                homeDirPath,
+              );
+              await PageBackgroundImage.provider(
+                File(
+                  await backupTargetPath(
+                    homeDirPath,
+                    'backgrounds/$background',
+                  ),
+                ),
+              ).evict();
+            }
+            if (raw.containsKey('nodeOverrides')) {
+              await NodeOverrideStore.instance.restoreBackup(
+                _remapBackupNodeOverrides(
+                  raw['nodeOverrides'],
+                  profileRecovery,
+                ),
+                merge: merge,
+              );
+            }
+            if (iconCollections != null) {
+              await iconStore.save(iconCollections);
+            }
+            final scripts = <Script>[];
+            for (final script in config.scriptProps.scripts) {
+              var content = script.content;
+              if (content.trim().isEmpty) {
+                final entry = archive.findFile(
+                  'scripts/${basename(script.id)}.js',
+                );
+                if (entry != null && entry.isFile) {
+                  content = utf8.decode(entry.content);
+                }
+              }
+              if (content.trim().isNotEmpty) {
+                scripts.add(await script.writeContent(content));
+                continue;
+              }
+              final local = await script.readContent();
+              if (local.trim().isNotEmpty && local.toMd5() == script.digest) {
+                scripts.add(script);
+              } else {
+                throw const BackupValidationException(
+                  'A required script body is missing.',
+                );
+              }
+            }
+            final currentId = config.scriptProps.currentId;
+            config = config.copyWith(
+              scriptProps: ScriptProps(
+                scripts: scripts,
+                currentId: scripts.any((script) => script.id == currentId)
+                    ? currentId
+                    : null,
+              ),
             );
-            if (route.port < 1 ||
-                route.port > 65535 ||
-                route.hops.isEmpty ||
-                !ports.add(route.port)) {
-              throw const FormatException('Invalid fixed proxy route');
+            if (chainConfig != null) {
+              await chainProxyManager.restoreBackupConfig(chainConfig);
+            }
+            if (profileChains != null) {
+              await profileChainManager.restoreBackupConfig(
+                profileChains,
+                merge: merge,
+              );
+            }
+            if (shouldUpdateFixedRoutes) {
+              await fixedProxyRoutes.restoreBackupConfig(
+                recoveredFixedRoutes ?? const [],
+                merge: merge,
+              );
+            }
+            if (recoveredMesh != null) {
+              await meshManager.update(
+                (nodes) => [...nodes, ...recoveredMesh],
+                apply: false,
+              );
             }
           }
-        case 'chain_proxies.json':
-        case 'chain_fallback_pool.json':
-          if (!PersistenceSchema.accepts(data)) {
-            throw FormatException('Unsupported $name');
+          final control = backupAccessControl(raw, restoreAll: fullRestore);
+          final restored = _buildRecoveryConfig(
+            config.withAggregateProfiles(),
+            recoveryOption,
+            explicitAccessControl:
+                control == null ? null : AccessControl.fromJson(control),
+          );
+          if (!await preferences.saveConfig(restored)) {
+            throw StateError('Failed to save restored settings');
           }
-          if (name == 'chain_proxies.json') {
-            ChainProxyConfig.fromJson(data);
-          } else {
-            ChainFallbackPool.fromJson(data);
+          return restored;
+        },
+        recoveryState: {
+          'nodeOverrides': previousNodeOverrides,
+          'config': previousConfig.toJson(),
+          'chainProxy': previousChain.toJson(),
+          'profileChains': {
+            for (final entry in previousProfileChains.entries)
+              entry.key: entry.value.toJson(),
+          },
+          if (shouldUpdateFixedRoutes)
+            'fixedProxyRoutes': {
+              'version': 1,
+              'routes': [for (final r in previousFixedRoutes) r.toJson()],
+            },
+        },
+        rollbackState: () async {
+          // Managers publish only persisted values. Restore their caches before
+          // the transaction restores the byte-for-byte filesystem snapshot.
+          var failed = false;
+          if (fullRestore) {
+            if (recoveredMesh != null) {
+              try {
+                await meshManager.update((_) => previousMesh, apply: false);
+              } catch (_) {
+                failed = true;
+              }
+            }
+            if (shouldUpdateFixedRoutes) {
+              try {
+                await fixedProxyRoutes.restoreBackupConfig(
+                  previousFixedRoutes,
+                  merge: false,
+                );
+              } catch (_) {
+                failed = true;
+              }
+            }
+            try {
+              await NodeOverrideStore.instance.restoreBackup(
+                previousNodeOverrides,
+                merge: false,
+              );
+            } catch (_) {
+              failed = true;
+            }
+            try {
+              await chainProxyManager.restoreBackupConfig(previousChain);
+            } catch (_) {
+              failed = true;
+            }
+            try {
+              await profileChainManager.restoreBackupConfig(
+                previousProfileChains,
+                merge: false,
+              );
+            } catch (_) {
+              failed = true;
+            }
           }
-        case 'profile_chains.json':
-          for (final item in data.values) {
-            ProfileChainConfig.fromJson(item as Map<String, dynamic>);
+          if (!await preferences.saveConfig(previousConfig)) failed = true;
+          if (failed) {
+            throw const BackupValidationException(
+              'Rollback persistence failed.',
+            );
           }
-        case 'warp_config.json':
-          WarpConfig.fromJson(data);
+        },
+      );
+      _publishRecoveredConfig(restored);
+    });
+    return missingScripts;
+  }
+
+  /// Legacy archives retain their subscriptions-only import scope. Database
+  /// metadata is read in a private temporary directory, never extracted at home.
+  Future<Config> _readLegacyBackupConfig(Archive archive) async {
+    final raw =
+        jsonDecode(utf8.decode(archive.findFile('config.json')!.content))
+            as Map<String, dynamic>;
+    final backupConfig = Config.compatibleFromJson(raw);
+    var profiles = backupConfig.profiles;
+    final database = archive.findFile('database.sqlite');
+    if (database != null && database.content.isNotEmpty) {
+      final temp = await Directory.systemTemp.createTemp(
+        'fluxora_legacy_metadata_',
+      );
+      try {
+        final file = await File(
+          join(temp.path, 'database.sqlite'),
+        ).writeAsBytes(database.content);
+        profiles = await FlClashDatabaseExtractor.extractProfiles(file.path);
+      } on Object {
+        throw const BackupValidationException(
+          'Legacy database metadata could not be read.',
+        );
+      } finally {
+        await temp.delete(recursive: true);
       }
     }
+    if (profiles.isEmpty) {
+      profiles = [
+        for (final file in archive.files)
+          if (file.name.split('/').length == 2 &&
+              file.name.startsWith('profiles/') &&
+              (file.name.endsWith('.yaml') || file.name.endsWith('.yml')))
+            Profile(
+              id: basenameWithoutExtension(file.name),
+              label: basenameWithoutExtension(file.name),
+              autoUpdateDuration: defaultUpdateDuration,
+            ),
+      ];
+    }
+    return globalState.config.copyWith(
+      profiles: profiles,
+      currentProfileId: profiles.firstOrNull?.id,
+      aggregates: const [],
+      currentAggregateId: null,
+    );
   }
 
-  Future<void> _finishRecovery() async {
-    await savePreferences();
-    if (globalState.isStart) await applyProfile(silence: true);
-  }
-
-  /// Restore legacy
   Future<void> _recoveryLegacyBackup(
     Archive archive,
     RecoveryOption recoveryOption,
-    String homeDirPath,
-  ) async {
-    // Separate config and profile files
-    final configs = archive.files
-        .where((item) => item.name.endsWith('.json'))
-        .toList();
-    final profileFiles = archive.files
-        .where(
-          (item) =>
-              !item.name.endsWith('.json') && !item.name.endsWith('.sqlite'),
-        )
-        .toList();
-
-    // Find config.json
-    final configIndex = configs.indexWhere(
-      (config) => config.name == 'config.json',
+    String homeDirPath, {
+    Config? preparedConfig,
+  }) async {
+    final limited = preparedConfig ?? await _readLegacyBackupConfig(archive);
+    final normalized = Archive();
+    for (final file in archive.files) {
+      if (file.name.startsWith('profiles/')) normalized.addFile(file);
+    }
+    normalized.addFile(
+      ArchiveFile.bytes('config.json', utf8.encode(jsonEncode(limited))),
     );
-    if (configIndex == -1) throw 'invalid backup file';
-
-    // Parse backup config
-    final configFile = configs[configIndex];
-    final configContent = configFile.content;
-    if (configContent.isEmpty) {
-      throw 'Config file is empty or corrupted';
+    // Revalidate identities obtained from SQLite before they can form paths.
+    final recheck = inspectBackup(ZipEncoder().encode(normalized));
+    if (!recheck.canRestore(onlyProfiles: true)) {
+      throw const BackupValidationException(
+        'Legacy backup is missing a required profile.',
+      );
     }
-    final rawConfig =
-        json.decode(utf8.decode(configContent)) as Map<String, dynamic>;
-    final backupConfig = Config.compatibleFromJson(rawConfig);
-
-    // Extract profiles from backup
-    List<Profile> profiles = [];
-    bool extractedFromDatabase = false;
-
-    // 1. Try SQLite database first (FlClash backup)
-    final dbFile = archive.files.firstWhereOrNull(
-      (file) => file.name.endsWith('database.sqlite'),
+    await _recoveryFluxoraBackup(
+      normalized,
+      RecoveryOption.onlyProfiles,
+      homeDirPath,
     );
-
-    if (dbFile != null && dbFile.content.isNotEmpty) {
-      try {
-        // Save database temporarily
-        final tempDbPath = join(await appPath.tempPath, 'temp_flclash.db');
-        final tempDb = File(tempDbPath);
-        await tempDb.writeAsBytes(dbFile.content);
-
-        // Extract profiles from database
-        profiles = await FlClashDatabaseExtractor.extractProfiles(tempDbPath);
-        extractedFromDatabase = true;
-
-        // Clean up temp file
-        if (await tempDb.exists()) {
-          await tempDb.delete();
-        }
-
-        commonPrint.log(
-          'Extracted ${profiles.length} profiles from FlClash database',
-        );
-      } catch (e) {
-        commonPrint.log(
-          'Failed to extract from database, fallback to file names: $e',
-        );
-        profiles = [];
-        extractedFromDatabase = false;
-      }
-    }
-
-    // 2. Fallback if database extraction failed
-    if (profiles.isEmpty) {
-      // Get from config.json
-      if (backupConfig.profiles.isNotEmpty) {
-        profiles = backupConfig.profiles;
-      } else {
-        // Extract ID from profile file names (FlClash mode)
-        for (final profileFile in profileFiles) {
-          final path = profileFile.name.replaceAll('\\', '/');
-          if (posix.dirname(path) != 'profiles') continue;
-          final fileName = posix.basename(path);
-          if (fileName.endsWith('.yaml') || fileName.endsWith('.yml')) {
-            final id = fileName.replaceAll(RegExp(r'\.(yaml|yml)$'), '');
-
-            // Try to extract friendly label from YAML
-            final label = await _extractLabelFromYaml(profileFile) ?? id;
-
-            // Create basic Profile object
-            profiles.add(
-              Profile(
-                id: id,
-                label: label,
-                autoUpdateDuration: defaultUpdateDuration,
-                url: '', // Mark empty, user needs to add
-              ),
-            );
-          }
-        }
-      }
-    }
-
-    final manifest = FluxoraBackupFiles(profiles.map((p) => p.id).toSet(), {});
-    final control = backupAccessControl(
-      rawConfig,
-      restoreAll: recoveryOption == RecoveryOption.all,
-    );
-    final selection = control == null ? null : AccessControl.fromJson(control);
-    await _restoreProfileFiles(manifest, archive, homeDirPath, all: false);
-    _restoreProfiles(profiles);
-    if (system.isAndroid && selection != null) {
-      _ref
-          .read(vpnSettingProvider.notifier)
-          .updateState((state) => state.copyWith(accessControl: selection));
-    }
-    _ensureCurrentProfile(profiles);
-    await _finishRecovery();
-
-    // Show recovery result message
-    _showRecoveryResultMessage(profiles, extractedFromDatabase);
   }
 
-  /// Extract label
-  Future<String?> _extractLabelFromYaml(ArchiveFile profileFile) async {
-    try {
-      final yamlContent = utf8.decode(profileFile.content);
-
-      // Try to extract from comments
-      final lines = yamlContent.split('\n');
-      for (final line in lines) {
-        if (line.trim().startsWith('#')) {
-          final comment = line.trim().substring(1).trim();
-          if (comment.isNotEmpty &&
-              comment.length < 50 &&
-              !comment.startsWith('!')) {
-            return comment;
-          }
-        }
-      }
-
-      // Try to extract from first proxy name
-      final yamlMap = loadYaml(yamlContent);
-      if (yamlMap is Map && yamlMap['proxies'] is List) {
-        final proxies = yamlMap['proxies'] as List;
-        if (proxies.isNotEmpty && proxies[0] is Map) {
-          final firstProxy = proxies[0] as Map;
-          final name = firstProxy['name'];
-          if (name != null && name.toString().isNotEmpty) {
-            return 'Sub - $name';
-          }
-        }
-      }
-    } catch (e) {
-      commonPrint.log('Failed to extract label from YAML: $e');
-    }
-    return null;
-  }
-
-  /// Show results
-  void _showRecoveryResultMessage(
-    List<Profile> profiles,
-    bool extractedFromDatabase,
+  Map<String, dynamic> _remapBackupNodeOverrides(
+    Object? raw,
+    ProfileRecoveryPlan plan,
   ) {
-    if (profiles.isEmpty) return;
-
-    final hasEmptyUrl = profiles.any((p) => p.url.isEmpty);
-
-    String message;
-    if (extractedFromDatabase) {
-      // Successfully extracted from database
-      message = 'Restored ${profiles.length} subscriptions with URLs.';
-    } else if (hasEmptyUrl) {
-      // Partial recovery, missing URLs
-      message =
-          'Restored ${profiles.length} subscriptions.\n\n'
-          'Warning: URLs not included. Edit subscriptions to add URLs for auto-update.';
-    } else {
-      // Complete recovery
-      message = 'Restored ${profiles.length} subscriptions.';
-    }
-
-    globalState.showMessage(
-      title: appLocalizations.recoverySuccess,
-      message: TextSpan(text: message),
-      cancelable: false,
-    );
+    final overrides = NodeOverrideStore.validateBackup(raw);
+    return {
+      for (final section in ['nodes', 'renames'])
+        section: {
+          for (final entry
+              in (overrides[section] as Map<String, dynamic>).entries)
+            plan.targetId(entry.key)!: entry.value,
+        },
+    };
   }
 
-  Future<void> _restoreProfileFiles(
-    FluxoraBackupFiles manifest,
-    Archive archive,
-    String home, {
-    required bool all,
-  }) {
-    final overwrite =
-        _ref.read(appSettingProvider).recoveryStrategy == RecoveryStrategy.override;
-    return restoreBackupFiles(
-      manifest.entriesForRestore(archive, all: all, overwrite: overwrite),
-      home,
-    );
+  ProfileRecoveryPlan _backupProfileRecoveryPlan(Config config) {
+    final merge =
+        _ref.read(appSettingProvider).recoveryStrategy ==
+        RecoveryStrategy.compatible;
+    final localAggregates = {
+      for (final aggregate in globalState.config.aggregates)
+        aggregate.id: aggregate,
+    };
+    final sourceIds = {
+      for (final aggregate in [
+        ...config.aggregates,
+        ...localAggregates.values,
+      ]) ...[aggregate.baseProfileId, ...aggregate.memberIds],
+    };
+    return merge
+        ? ProfileRecoveryPlan.compatible(
+            config.profiles,
+            _ref.read(profilesProvider),
+            generatedProfileIds: {
+              for (final aggregate in config.aggregates)
+                if (aggregate.profileId case final incomingId?
+                    when !sourceIds.contains(incomingId))
+                  if (localAggregates[aggregate.id]?.profileId
+                      case final localId?
+                      when !sourceIds.contains(localId) &&
+                          globalState.config.profiles
+                                  .getProfile(localId)
+                                  ?.url ==
+                              '')
+                    incomingId: localId,
+            },
+          )
+        : ProfileRecoveryPlan.exact(config.profiles);
   }
 
-  void _restoreProfiles(List<Profile> profiles) {
-    final recoveryStrategy = _ref.read(
-      appSettingProvider.select((state) => state.recoveryStrategy),
-    );
-    if (recoveryStrategy == RecoveryStrategy.override) {
-      _ref.read(profilesProvider.notifier).value = profiles;
-    } else {
-      for (final profile in profiles) {
-        _ref.read(profilesProvider.notifier).setProfile(profile);
-      }
-    }
-  }
-
-  void _ensureCurrentProfile(List<Profile> profiles) {
-    final currentProfile = _ref.read(currentProfileProvider);
-    if (currentProfile == null && profiles.isNotEmpty) {
-      _ref.read(currentProfileIdProvider.notifier).value = profiles.first.id;
-    }
-  }
-
-  /// Full restore
-  void _recovery(
+  Config _remapRecoveryConfig(
     Config config,
-    RecoveryOption recoveryOption,
-    AccessControl? selection,
+    ProfileRecoveryPlan profileRecovery,
   ) {
-    final profiles = config.profiles;
+    final recoveredProfileIds = profileRecovery.profiles
+        .map((profile) => profile.id)
+        .toSet();
+    final restoredAggregateIds = config.aggregates
+        .map((aggregate) => aggregate.id)
+        .toSet();
+    final currentProfileId = profileRecovery.targetId(config.currentProfileId);
+    return config.copyWith(
+      profiles: profileRecovery.profiles,
+      currentProfileId: recoveredProfileIds.contains(currentProfileId)
+          ? currentProfileId
+          : null,
+      currentAggregateId:
+          restoredAggregateIds.contains(config.currentAggregateId)
+          ? config.currentAggregateId
+          : null,
+      aggregates: [
+        for (final aggregate in config.aggregates)
+          aggregate.copyWith(
+            profileId: profileRecovery.targetId(aggregate.profileId),
+            baseProfileId: profileRecovery.targetId(aggregate.baseProfileId),
+            memberIds: <String>{
+              for (final memberId in aggregate.memberIds)
+                if (recoveredProfileIds.contains(
+                  profileRecovery.targetId(memberId),
+                ))
+                  profileRecovery.targetId(memberId)!,
+            }.toList(),
+          ),
+      ],
+    );
+  }
 
-    // Restore subscriptions
-    _restoreProfiles(profiles);
-
-    final onlyProfiles = recoveryOption == RecoveryOption.onlyProfiles;
-    if (!onlyProfiles) {
-      // Restore settings
-
-      // 1. Clash config
-      if (system.isDesktop) {
-        // Desktop: preserve current TUN state, avoid mobile backup override
-        final currentTunEnable = _ref.read(patchClashConfigProvider).tun.enable;
-        _ref.read(patchClashConfigProvider.notifier).value = config
-            .patchClashConfig
-            .copyWith
-            .tun(enable: currentTunEnable);
-      } else {
-        // Mobile: restore directly
-        _ref.read(patchClashConfigProvider.notifier).value =
-            config.patchClashConfig;
-      }
-
-      // 2. App settings
-      final backupAppSetting = config.appSetting;
-
-      _ref.read(appSettingProvider.notifier).value = backupAppSetting.copyWith(
-        mobileDashboardWidgets: backupAppSetting.mobileDashboardWidgets,
-        desktopDashboardWidgets: backupAppSetting.desktopDashboardWidgets,
-        dashboardWidgets: system.isAndroid
-            ? backupAppSetting.mobileDashboardWidgets
-            : backupAppSetting.desktopDashboardWidgets,
+  Config _buildRecoveryConfig(
+    Config incoming,
+    RecoveryOption option, {
+    AccessControl? explicitAccessControl,
+  }) {
+    final current = globalState.config;
+    final merge =
+        _ref.read(appSettingProvider).recoveryStrategy ==
+        RecoveryStrategy.compatible;
+    final profiles = {
+      if (merge)
+        for (final item in current.profiles) item.id: item,
+      for (final item in incoming.profiles) item.id: item,
+    }.values.toList();
+    final aggregates = {
+      if (merge)
+        for (final item in current.aggregates) item.id: item,
+      for (final item in incoming.aggregates) item.id: item,
+    }.values.toList();
+    var result = option == RecoveryOption.onlyProfiles ? current : incoming;
+    result = result.copyWith(profiles: profiles, aggregates: aggregates);
+    if (option == RecoveryOption.all) {
+      result = result.copyWith(
+        patchClashConfig: system.isDesktop
+            ? incoming.patchClashConfig.copyWith.tun(
+                enable: current.patchClashConfig.tun.enable,
+              )
+            : incoming.patchClashConfig,
+        appSetting: incoming.appSetting.copyWith(
+          dashboardWidgets: system.isAndroid
+              ? incoming.appSetting.mobileDashboardWidgets
+              : incoming.appSetting.desktopDashboardWidgets,
+        ),
+        windowProps: system.isDesktop
+            ? incoming.windowProps
+            : current.windowProps,
+        networkProps: system.isDesktop
+            ? incoming.networkProps
+            : current.networkProps,
+        hotKeyActions: system.isDesktop
+            ? incoming.hotKeyActions
+            : current.hotKeyActions,
+        vpnProps: system.isDesktop
+            ? incoming.vpnProps.copyWith(enable: current.vpnProps.enable)
+            : incoming.vpnProps.copyWith(
+                accessControl:
+                    explicitAccessControl ??
+                    (incoming.vpnProps.accessControl.enable ||
+                            incoming
+                                .vpnProps
+                                .accessControl
+                                .acceptList
+                                .isNotEmpty ||
+                            incoming
+                                .vpnProps
+                                .accessControl
+                                .rejectList
+                                .isNotEmpty
+                        ? incoming.vpnProps.accessControl
+                        : current.vpnProps.accessControl),
+              ),
       );
-
-      // 3. Restore current profile ID
-      _ref.read(currentProfileIdProvider.notifier).value =
-          config.currentProfileId;
-
-      // 4. Restore WebDAV settings
-      _ref.read(appDAVSettingProvider.notifier).value = config.dav;
-
-      // 5. Restore theme settings
-      _ref.read(themeSettingProvider.notifier).value = config.themeProps;
-
-      // 6. Restore window settings (desktop only)
-      if (system.isDesktop) {
-        _ref.read(windowSettingProvider.notifier).value = config.windowProps;
-      }
-
-      // 7. VPN settings
-      if (system.isAndroid) {
-        final currentVpnProps = _ref.read(vpnSettingProvider);
-        _ref.read(vpnSettingProvider.notifier).value = config.vpnProps.copyWith(
-          accessControl: selection ?? currentVpnProps.accessControl,
-        );
-      } else if (system.isDesktop) {
-        // Desktop: restore network settings, preserve TUN state
-        final currentVpnProps = _ref.read(vpnSettingProvider);
-        _ref.read(networkSettingProvider.notifier).value = config.networkProps;
-
-        // Only restore non-platform-specific VPN settings
-        _ref.read(vpnSettingProvider.notifier).value = config.vpnProps.copyWith(
-          enable: currentVpnProps.enable, // Preserve current TUN state
-        );
-      }
-
-      // 8. Restore proxy style
-      _ref.read(proxiesStyleSettingProvider.notifier).value =
-          config.proxiesStyle;
-
-      _ref.read(overrideDnsProvider.notifier).value = config.overrideDns;
-      _ref.read(overrideNtpProvider.notifier).value = config.overrideNtp;
-      _ref.read(overrideSnifferProvider.notifier).value =
-          config.overrideSniffer;
-      _ref.read(overrideTunnelProvider.notifier).value = config.overrideTunnel;
-      _ref.read(overrideExperimentalProvider.notifier).value =
-          config.overrideExperimental;
-      _ref.read(overrideTestUrlProvider.notifier).value =
-          config.overrideTestUrl;
-      _ref.read(nodeExcludeFilterProvider.notifier).value =
-          config.nodeExcludeFilter;
-      _ref.read(healthCheckTimeoutProvider.notifier).value =
-          config.healthCheckTimeout;
-      globalState.config = globalState.config.copyWith(
-        aggregates: config.aggregates,
-        currentAggregateId: config.currentAggregateId,
-        aggregateMode: config.aggregateMode,
-        aggregateScriptTiming: config.aggregateScriptTiming,
-        aggregateMergeNodes: config.aggregateMergeNodes,
-        aggregateMergeGroups: config.aggregateMergeGroups,
-        aggregateMergeRules: config.aggregateMergeRules,
-        aggregateMergeRuleProviders: config.aggregateMergeRuleProviders,
-        aggregateMergeMemberScripts: config.aggregateMergeMemberScripts,
-        aggregateApplyNodeOverrides: config.aggregateApplyNodeOverrides,
-        aggregateOverrideData: config.aggregateOverrideData,
-      );
-
-      // 10. Restore hotkey settings (desktop only)
-      if (system.isDesktop) {
-        _ref.read(hotKeyActionsProvider.notifier).value = config.hotKeyActions;
-      }
-
-      // 11. Restore script settings
-      _ref.read(scriptStateProvider.notifier).value = config.scriptProps;
     }
+    if (!profiles.any((item) => item.id == result.currentProfileId)) {
+      result = result.copyWith(currentProfileId: profiles.firstOrNull?.id);
+    }
+    if (!aggregates.any((item) => item.id == result.currentAggregateId)) {
+      result = result.copyWith(currentAggregateId: null);
+    }
+    return result;
+  }
 
-    // Ensure current profile exists
-    _ensureCurrentProfile(profiles);
+  /// Publish once every file and preference has committed. Existing listeners
+  /// own subsequent runtime application; restore itself does not execute Core.
+  void _publishRecoveredConfig(Config config) {
+    globalState.config = config;
+    _ref.invalidate(profilesProvider);
+    _ref.invalidate(currentProfileIdProvider);
+    _ref.invalidate(appSettingProvider);
+    _ref.invalidate(patchClashConfigProvider);
+    _ref.invalidate(appDAVSettingProvider);
+    _ref.invalidate(themeSettingProvider);
+    _ref.invalidate(windowSettingProvider);
+    _ref.invalidate(vpnSettingProvider);
+    _ref.invalidate(networkSettingProvider);
+    _ref.invalidate(proxiesStyleSettingProvider);
+    _ref.invalidate(overrideDnsProvider);
+    _ref.invalidate(overrideNtpProvider);
+    _ref.invalidate(overrideSnifferProvider);
+    _ref.invalidate(overrideTunnelProvider);
+    _ref.invalidate(overrideExperimentalProvider);
+    _ref.invalidate(overrideTestUrlProvider);
+    _ref.invalidate(hotKeyActionsProvider);
+    _ref.invalidate(scriptStateProvider);
+    _ref.invalidate(nodeExcludeFilterProvider);
+    _ref.invalidate(healthCheckTimeoutProvider);
   }
 
   Future<T?> safeRun<T>(

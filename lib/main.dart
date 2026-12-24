@@ -3,17 +3,20 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math';
 import 'dart:ui';
 
 import 'package:fluxora/plugins/app.dart';
 import 'package:fluxora/plugins/clipboard_ext.dart';
 import 'package:fluxora/plugins/service.dart' show Service;
+import 'package:fluxora/plugins/notification_switch_transport.dart';
 import 'package:fluxora/plugins/tile.dart';
 import 'package:fluxora/plugins/vpn.dart';
 import 'package:fluxora/state.dart';
 import 'package:code_forge/code_forge.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_displaymode/flutter_displaymode.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:synchronized/synchronized.dart';
 
@@ -21,6 +24,8 @@ import 'application.dart';
 import 'clash/core.dart';
 import 'clash/lib.dart';
 import 'common/common.dart';
+import 'common/startup_timing.dart';
+import 'common/startup_cancellation.dart';
 import 'common/external_control.dart';
 import 'common/network_matcher.dart';
 import 'models/models.dart';
@@ -32,6 +37,7 @@ ReceivePort? _messageReceiverPort;
 Future<void> main(List<String> args) async {
   globalState.isService = false;
   WidgetsFlutterBinding.ensureInitialized();
+  StartupTiming.begin();
 
   // Portable builds must not write the plugin's default settings file
   // (`%APPDATA%\Fluxora\Fluxora\shared_preferences.json`): the Windows store
@@ -85,35 +91,105 @@ Future<void> main(List<String> args) async {
   // R7-15.1 the waiters fail fast, but an uncaught throw here would still skip
   // `runApp()` — so the failure is captured, logged with its stack, and shown in
   // the UI once the first frame is up.
-  final startupError = await runStartupTasks(
-    initApp: () => globalState.initApp(version),
-    preload: () => clashCore.preload(),
-  );
-
-  try {
-    await uiManager.initializeUI();
-  } catch (e) {
-    commonPrint.log('Failed to initialize UI: $e');
+  Object? preloadError;
+  var firstFrameRendered = false;
+  void reportPreloadError(Object error) {
+    preloadError = error;
+    if (!firstFrameRendered) return;
+    globalState.showNotifier(
+      '${appLocalizations.ipCheckCoreNotReady}: ${error.formatError}',
+    );
   }
 
+  final startupError = await runStartupTasks(
+    initApp: () async {
+      final localStateTimer = Stopwatch()..start();
+      await globalState.initApp(version);
+      StartupTiming.mark(
+        'local_state_ready',
+        duration: localStateTimer.elapsed,
+      );
+    },
+    preload: () async {
+      final transportTimer = Stopwatch()..start();
+      try {
+        final ready = await clashCore.preload();
+        StartupTiming.mark(
+          ready ? 'core_transport_ready' : 'core_transport_not_ready',
+          duration: transportTimer.elapsed,
+        );
+        return ready;
+      } catch (_) {
+        StartupTiming.mark(
+          'core_transport_failed',
+          duration: transportTimer.elapsed,
+        );
+        rethrow;
+      }
+    },
+    waitForPreload: false,
+    onPreloadError: reportPreloadError,
+  );
   await _runApp(startupError: startupError);
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    StartupTiming.flush(commonPrint.log);
+    StartupTiming.mark('first_frame', log: commonPrint.log);
+    firstFrameRendered = true;
+    final error = preloadError;
+    if (startupError == null && error != null) reportPreloadError(error);
+  });
 }
 
-/// Runs the two futures that must both succeed before the UI comes up.
+/// Runs local initialization and starts Core transport readiness concurrently.
 ///
-/// Returns `null` on success and the error on failure — it **never rethrows**,
-/// which is what lets `main()` reach `_runApp()` instead of dying before
-/// `runApp()` and leaving a blank window. The exception *and* its stack are
-/// logged here; only the exception is handed to the UI.
+/// By default this preserves the historical wait-for-both behavior. The main
+/// app path opts out of waiting for the Core transport so it can render its
+/// initializing state while Core starts. Any deferred Core failure is reported
+/// through [onPreloadError]; local initialization errors still reach the UI.
 ///
 /// Extracted from `main()` so the failure path can be tested without launching
 /// the app.
 Future<Object?> runStartupTasks({
   required Future<void> Function() initApp,
   required Future<bool> Function() preload,
+  bool waitForPreload = true,
+  void Function(Object error)? onPreloadError,
 }) async {
+  if (!waitForPreload) {
+    final preloadTask = Future<bool>.sync(preload).then<void>((ready) {
+      if (!ready) throw StateError('Core service IPC is not ready');
+    });
+    unawaited(
+      preloadTask.then<void>(
+        (_) {},
+        onError: (Object error, StackTrace stack) {
+          commonPrint.log('Core startup failed: $error\n$stack');
+          try {
+            onPreloadError?.call(error);
+          } catch (callbackError) {
+            commonPrint.log(
+              'Could not surface Core startup failure: $callbackError',
+            );
+          }
+        },
+      ),
+    );
+    try {
+      await initApp();
+      return null;
+    } catch (e, st) {
+      commonPrint.log('Local startup failed: $e\n$st');
+      return e;
+    }
+  }
+
   try {
-    await Future.wait([initApp(), preload()]);
+    await Future.wait<void>([
+      initApp(),
+      preload().then<void>((ready) {
+        if (!ready) throw StateError('Core service IPC is not ready');
+      }),
+    ]);
     return null;
   } catch (e, st) {
     commonPrint.log('Core startup failed: $e\n$st');
@@ -286,13 +362,16 @@ Future<bool> _probeRunningInstance() async {
   }
 }
 
-Future<void> _runApp({Object? startupError}) async {
+Future<void> _initCodeForge() async {
   try {
     await RustLib.init();
   } catch (e) {
     commonPrint.log('Failed to initialize code_forge RustLib: $e');
   }
+}
 
+Future<void> _runApp({Object? startupError}) async {
+  await _initCodeForge();
   if (system.isAndroid) {
     try {
       await FlutterDisplayMode.setHighRefreshRate();
@@ -315,7 +394,7 @@ Future<void> _runApp({Object? startupError}) async {
     // rather than swallowed — the log in `main()` carries the stack.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       globalState.showNotifier(
-        '${appLocalizations.ipCheckCoreNotReady}: $startupError',
+        '${appLocalizations.ipCheckCoreNotReady}: ${startupError.formatError}',
       );
     });
   }
@@ -338,6 +417,38 @@ Future<void> _service(List<String> flags) async {
     final quickStart = flags.contains('quick');
     final bootStart = flags.contains('boot');
     final clashLibHandler = ClashLibHandler();
+    final quickStartCancellation = Completer<void>();
+    Completer<void>? tileStartCancellation;
+    Service().addNativeEventCallback((method, arguments) async {
+      if (method == 'runStateChanged' && arguments == 'STOP') {
+        if (!quickStartCancellation.isCompleted) {
+          quickStartCancellation.complete();
+        }
+        final cancellation = tileStartCancellation;
+        if (cancellation != null && !cancellation.isCompleted) {
+          cancellation.complete();
+        }
+      }
+    });
+    const MethodChannel('switch_card').setMethodCallHandler(
+      switchCardHandler(
+        (action) => clashLibHandler.invokeAction(
+          action,
+          timeout: Duration(
+            milliseconds:
+                max(
+                  globalState.config.healthCheckTimeout,
+                  delayTestTimeout.inMilliseconds,
+                ) +
+                2000,
+          ),
+        ),
+        testTimeoutMillis: () => max(
+          globalState.config.healthCheckTimeout,
+          delayTestTimeout.inMilliseconds,
+        ),
+      ),
+    );
     final smartAutoStopLock = Lock();
 
     Future<void> checkSmartAutoStop() async {
@@ -364,11 +475,9 @@ Future<void> _service(List<String> flags) async {
           if (shouldStop && !isSmartStopped) {
             final isRunning = await vpn?.getStatus() ?? false;
             if (isRunning) {
-              await vpn?.setSmartStopped(true);
               await vpn?.smartStop();
             }
           } else if (!shouldStop && isSmartStopped) {
-            await vpn?.setSmartStopped(false);
             await vpn?.smartResume(clashLibHandler.getAndroidVpnOptions());
           }
         });
@@ -380,26 +489,46 @@ Future<void> _service(List<String> flags) async {
     tile?.addListener(
       _TileListenerWithService(
         onStart: () async {
-          await app.tip(appLocalizations.startVpn);
+          if (tileStartCancellation != null) return;
+          final cancellation = Completer<void>();
+          tileStartCancellation = cancellation;
           try {
+            await app.tipLocalized((l10n) => l10n.startVpn);
+            checkStartupCancellation(cancellation);
             if (!await clashLibHandler.startListener()) {
               throw StateError(appLocalizations.checkError);
             }
+            checkStartupCancellation(cancellation);
             if (!await Service().waitForVpnStart(
               options: clashLibHandler.getAndroidVpnOptions(),
+              cancellation: cancellation.future,
             )) {
+              checkStartupCancellation(cancellation);
               throw StateError(appLocalizations.networkErrorRetryLater);
             }
+          } on StartupCancelled {
+            // Native stop owns cancellation; finish closing the listener even
+            // if its asynchronous start completed after the stop event.
+            await globalState.handleStop();
           } catch (error) {
             await globalState.handleStop();
-            await vpn?.stop();
-            await app.tip(error.formatError);
+            await app.tipLocalized((_) => error.formatError);
+          } finally {
+            if (identical(tileStartCancellation, cancellation)) {
+              tileStartCancellation = null;
+            }
           }
         },
         onStop: () async {
-          await app.tip(appLocalizations.stopVpn);
-          await clashLibHandler.stopListener();
-          await vpn?.stop();
+          final cancellation = tileStartCancellation;
+          if (cancellation != null && !cancellation.isCompleted) {
+            cancellation.complete();
+          }
+          if (!quickStartCancellation.isCompleted) {
+            quickStartCancellation.complete();
+          }
+          await app.tipLocalized((l10n) => l10n.stopVpn);
+          await globalState.handleStop();
         },
         onReconnectIpc: () {
           commonPrint.log(
@@ -415,13 +544,35 @@ Future<void> _service(List<String> flags) async {
         onDnsChanged: (String dns) {
           clashLibHandler.updateDns(dns);
         },
-        onNetworkChanged: checkSmartAutoStop,
+        onNetworkChanged: () async {
+          try {
+            await clashLibHandler.refreshAndroidPrivateDns();
+          } catch (error) {
+            commonPrint.log('Service: Private DNS refresh failed: $error');
+            await app.tipLocalized((l10n) => l10n.uiPrivateDnsRefreshFailed);
+          }
+          await checkSmartAutoStop();
+        },
       ),
     );
+    try {
+      final dns = await (vpn?.getCurrentDns() ?? Future<String>.value(''))
+          .timeout(const Duration(seconds: 2));
+      if (dns.isNotEmpty) clashLibHandler.updateDns(dns);
+    } catch (e) {
+      commonPrint.log('Service: initial DNS sync failed: $e');
+    }
 
     if (!quickStart && !bootStart) {
       _handleMainIpc(clashLibHandler);
       _startNotificationSpeedLoop(clashLibHandler);
+      return;
+    }
+
+    // Stop can precede Dart channel registration during a cold engine launch.
+    // Re-read native intent before doing any configuration/listener work.
+    if (!await Service().isAutomaticStartAllowed()) {
+      _handleMainIpc(clashLibHandler);
       return;
     }
 
@@ -439,8 +590,12 @@ Future<void> _service(List<String> flags) async {
     if (globalState.config.appSetting.smartDelayLaunch) {
       unawaited(preferences.markPendingAutoDelayTest());
     }
-    await ClashCore.initGeo();
-    app.tip(appLocalizations.startVpn);
+    final quickStartTimer = Stopwatch()..start();
+    final codeForgeInit = globalState.config.scriptProps.scripts.isNotEmpty
+        ? _initCodeForge()
+        : Future<void>.value();
+    await Future.wait([ClashCore.initGeo(), codeForgeInit]);
+    app.tipLocalized((l10n) => l10n.startVpn);
     final homeDirPath = await appPath.homeDirPath;
     final version = await system.version;
     final clashConfig = globalState.config.patchClashConfig.copyWith.tun(
@@ -449,37 +604,55 @@ Future<void> _service(List<String> flags) async {
 
     Future(() async {
       try {
-        final params = await globalState.getSetupParams(
-          pathConfig: clashConfig,
-        );
         final profileId = globalState.config.currentProfileId;
         if (profileId == null) {
           // headless 引擎没有任何界面，静默 return 等于"磁贴按了没反应"。
           // 至少要让用户知道为什么没起来。
-          await app.tip('Quick start failed: no profile selected');
+          await app.tipLocalized(
+            (l10n) => l10n.uiQuickStartFailed(l10n.noProfileInEffect),
+          );
           await vpn?.stop();
           return;
         }
         final res = await clashLibHandler.quickStart(
           InitParams(homeDir: homeDirPath, version: version),
-          params,
+          () => globalState.getSetupParams(
+            pathConfig: clashConfig,
+            preferCachedProviderNodes: true,
+            cancellation: quickStartCancellation,
+          ),
           globalState.getCoreState(),
+          cancellation: quickStartCancellation,
         );
+        final configReadyMs = quickStartTimer.elapsedMilliseconds;
+        checkStartupCancellation(quickStartCancellation);
         commonPrint.log(res);
         if (res.isNotEmpty) {
           commonPrint.log('QuickStart failed with error: $res');
-          await app.tip('Quick start failed: $res');
+          await app.tipLocalized(
+            (l10n) => l10n.uiQuickStartFailed(res.formatError),
+          );
           await vpn?.stop();
           return;
         }
         if (!await clashLibHandler.startListener()) {
           throw StateError(appLocalizations.checkError);
         }
+        final listenerReadyMs = quickStartTimer.elapsedMilliseconds;
+        checkStartupCancellation(quickStartCancellation);
         if (!await Service().waitForVpnStart(
           options: clashLibHandler.getAndroidVpnOptions(),
+          cancellation: quickStartCancellation.future,
         )) {
           throw StateError(appLocalizations.networkErrorRetryLater);
         }
+        final totalStartupMs = quickStartTimer.elapsedMilliseconds;
+        commonPrint.log(
+          '[Startup] path=headless config=${configReadyMs}ms '
+          'listener=${listenerReadyMs - configReadyMs}ms '
+          'vpn=${totalStartupMs - listenerReadyMs}ms '
+          'total=${totalStartupMs}ms',
+        );
         Future.delayed(const Duration(seconds: 2), checkSmartAutoStop);
 
         if (globalState.config.appSetting.openLogs) {
@@ -498,11 +671,15 @@ Future<void> _service(List<String> flags) async {
         // matters. This isolate owns the core (`clashLibHandler`), so the tick
         // costs one direct FFI call and no IPC round-trip.
         _startNotificationSpeedLoop(clashLibHandler);
+      } on StartupCancelled {
+        commonPrint.log('Quick start cancelled before VPN activation');
       } catch (e) {
+        if (quickStartCancellation.isCompleted) return;
         commonPrint.log('Fatal error during service background start: $e');
-        await app.tip('Quick start failed: $e');
-        await clashLibHandler.stopListener();
-        await vpn?.stop();
+        await app.tipLocalized(
+          (l10n) => l10n.uiQuickStartFailed(e.formatError),
+        );
+        await globalState.handleStop();
       }
     });
   }
@@ -569,8 +746,21 @@ void _handleMainIpc(ClashLibHandler clashLibHandler) {
 
   _serviceReceiverPort = ReceivePort();
   _serviceReceiverPort!.listen((message) async {
-    final res = await clashLibHandler.invokeAction(message);
-    _safeSend(sendPort, res);
+    try {
+      final res = await clashLibHandler.invokeAction(message);
+      _safeSend(sendPort, res);
+    } catch (error) {
+      final action = jsonDecode(message as String) as Map;
+      _safeSend(
+        sendPort,
+        jsonEncode({
+          'id': action['id'],
+          'method': action['method'],
+          'code': 1,
+          'data': error.toString(),
+        }),
+      );
+    }
   });
   _safeSend(sendPort, _serviceReceiverPort!.sendPort);
 
@@ -579,7 +769,6 @@ void _handleMainIpc(ClashLibHandler clashLibHandler) {
   _messageReceiverPort!.listen((message) {
     _safeSend(sendPort, message);
   });
-
 }
 
 void _safeSend(SendPort sendPort, dynamic message) {
@@ -598,26 +787,26 @@ void _safeSend(SendPort sendPort, dynamic message) {
 
 @immutable
 class _TileListenerWithService with TileListener {
-  final Function() _onStart;
-  final Function() _onStop;
-  final Function() _onReconnectIpc;
+  final FutureOr<void> Function() _onStart;
+  final FutureOr<void> Function() _onStop;
+  final FutureOr<void> Function() _onReconnectIpc;
 
   const _TileListenerWithService({
-    required Function() onStart,
-    required Function() onStop,
-    required Function() onReconnectIpc,
+    required FutureOr<void> Function() onStart,
+    required FutureOr<void> Function() onStop,
+    required FutureOr<void> Function() onReconnectIpc,
   }) : _onStart = onStart,
        _onStop = onStop,
        _onReconnectIpc = onReconnectIpc;
 
   @override
-  void onStart() => _onStart();
+  FutureOr<void> onStart() => _onStart();
 
   @override
-  void onStop() => _onStop();
+  FutureOr<void> onStop() => _onStop();
 
   @override
-  void onReconnectIpc() => _onReconnectIpc();
+  FutureOr<void> onReconnectIpc() => _onReconnectIpc();
 }
 
 @immutable

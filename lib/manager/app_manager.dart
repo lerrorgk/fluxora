@@ -11,8 +11,8 @@ import 'package:fluxora/plugins/vpn.dart';
 import 'package:fluxora/providers/providers.dart';
 import 'package:fluxora/widgets/aurora_navigation_rail.dart';
 import 'package:fluxora/widgets/glass_surface.dart';
+import 'package:fluxora/widgets/preview_badge.dart';
 import 'package:fluxora/state.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -33,17 +33,11 @@ final notificationDetailsProvider = Provider((ref) {
     final mode = ref.watch(patchClashConfigProvider.select((s) => s.mode));
     if (mode != Mode.direct) {
       final groups = ref.watch(groupsProvider);
-      final groupName = mode == Mode.global
-          ? GroupName.GLOBAL.name
-          : profile.currentGroupName;
-      var group =
-          groups.getGroup(groupName ?? '') ??
-          groups
-              .where(
-                (group) =>
-                    group.hidden != true && group.name != GroupName.GLOBAL.name,
-              )
-              .firstOrNull;
+      var group = activeProxyGroup(
+        mode: mode,
+        groups: groups,
+        preferredName: profile.currentGroupName,
+      );
       final visited = <String>{};
       while (group != null && visited.add(group.name)) {
         final selected = group.getCurrentSelectedName(
@@ -101,17 +95,49 @@ class _AppStateManagerState extends ConsumerState<AppStateManager>
         }
       });
     });
+    ref.listenManual(connectionRouteKeyProvider, (previous, next) {
+      if (previous == null || previous == next) return;
+      mediaUnlockState.startCheckOnNodeChange();
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      if ((lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
+          ref.read(checkIpProvider).b) {
+        detectionState.startCheck(clearPrevious: true);
+      } else {
+        detectionState.invalidate(clearPrevious: true);
+      }
+    });
     ref.listenManual(checkIpProvider, (prev, next) {
-      if (next.b && (prev?.a != next.a)) {
-        detectionState.startCheck();
+      if (prev?.a != next.a) {
+        if (next.b) {
+          detectionState.startCheck(clearPrevious: true);
+        } else {
+          detectionState.invalidate(clearPrevious: true);
+        }
       }
     });
     ref.listenManual(checkMediaUnlockProvider, (prev, next) {
-      if (next.b && (prev?.a != next.a)) {
+      if (prev?.a != next.a) {
         mediaUnlockState.startCheckOnNodeChange();
       }
     });
     if (system.isAndroid) {
+      ref.listenManual(
+        appSettingProvider.select(
+          (setting) => setting.quickControl.tileLongPressQuickControl,
+        ),
+        (_, enabled) {
+          unawaited(
+            Vpn().setTileLongPressQuickControl(enabled).catchError((
+              Object error,
+            ) {
+              commonPrint.log(
+                'Quick control tile preference sync failed: $error',
+              );
+            }),
+          );
+        },
+        fireImmediately: true,
+      );
       ref.listenManual(notificationDetailsProvider, (_, details) {
         unawaited(
           Vpn().setNotificationDetails(
@@ -255,6 +281,8 @@ class _AppStateManagerState extends ConsumerState<AppStateManager>
         (state == AppLifecycleState.inactive && !system.isDesktop);
 
     if (isBackgroundState) {
+      detectionState.pause();
+      mediaUnlockState.invalidate();
       _missedUpdateCheckTimer?.cancel();
       globalState.appController.savePreferences();
       await globalState.handleBackground();
@@ -272,20 +300,22 @@ class _AppStateManagerState extends ConsumerState<AppStateManager>
       final hasDetection = ref
           .read(dashboardStateProvider)
           .dashboardWidgets
-          .contains(DashboardWidget.networkDetection);
+          .contains(DashboardWidget.startButton);
       if (hasDetection) {
         detectionState.tryStartCheck();
       }
       mediaUnlockState.tryStartCheck();
     }
     if (state == AppLifecycleState.resumed && system.isAndroid) {
-      final hidden = ref.read(appSettingProvider.select((s) => s.hidden));
-      app.updateExcludeFromRecents(hidden);
+      // AppPlugin reapplies the persisted task flag from its native activity
+      // resume callback. AndroidManager already syncs user changes; sending a
+      // second unawaited channel call here only races that request and can
+      // surface a platform error as an unhandled async exception.
       SystemChrome.setSystemUIOverlayStyle(
         globalState.appState.systemUiOverlayStyle,
       );
     }
-    if (state == AppLifecycleState.inactive) {
+    if (state == AppLifecycleState.inactive && system.isDesktop) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         detectionState.tryStartCheck();
       });
@@ -305,80 +335,41 @@ class _AppStateManagerState extends ConsumerState<AppStateManager>
   }
 }
 
-class AppEnvManager extends StatelessWidget {
-  final Widget child;
-
-  const AppEnvManager({super.key, required this.child});
-
-  @override
-  Widget build(BuildContext context) {
-    if (kDebugMode) {
-      if (globalState.isPre) {
-        return Banner(
-          message: 'DEBUG',
-          location: BannerLocation.topEnd,
-          child: child,
-        );
-      }
-    }
-    if (globalState.isPre) {
-      return Banner(
-        message: 'PRE',
-        location: BannerLocation.topEnd,
-        child: child,
-      );
-    }
-    return child;
-  }
-}
-
 class AppSidebarContainer extends ConsumerWidget {
   final Widget child;
 
   const AppSidebarContainer({super.key, required this.child});
 
-  Widget _buildLoading() {
-    return Consumer(
-      builder: (_, ref, _) {
-        final loading = ref.watch(loadingProvider);
-        final isMobileView = ref.watch(isMobileViewProvider);
-        return loading && !isMobileView
-            ? RotatedBox(
-                quarterTurns: 1,
-                child: const LinearProgressIndicator(),
-              )
-            : Container();
-      },
-    );
-  }
-
   Widget _buildBackground({
     required BuildContext context,
     required Widget child,
+    required double minHeight,
   }) {
-    final isLight = context.colorScheme.brightness == Brightness.light;
     final material = FluxoraMaterial.of(context);
     return GlassSurface(
-      radius: 0,
+      floating: false,
+      readable: true,
       border: false,
       child: Container(
+        constraints: BoxConstraints(
+          minHeight: minHeight.clamp(0, double.infinity),
+        ),
         decoration: BoxDecoration(
           color: material.enabled
               ? Colors.transparent
               : context.colorScheme.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(FluxoraRadius.card),
         ),
-        foregroundDecoration: BoxDecoration(
-          border: Border(
-            // Softer than the pre-Phase-02 hairline (0.6 / 0.45): the rail now
-            // carries its own selection affordances, so the divider only has to
-            // separate two surfaces, not announce the boundary.
-            right: BorderSide(
-              color: context.colorScheme.outlineVariant.withValues(
-                alpha: isLight ? 0.5 : 0.35,
+        foregroundDecoration: material.liquid
+            ? null
+            : BoxDecoration(
+                borderRadius: BorderRadius.circular(FluxoraRadius.card),
+                border: Border.all(
+                  color: context.colorScheme.outlineVariant.withValues(
+                    alpha: material.enabled ? .45 : 1,
+                  ),
+                ),
               ),
-            ),
-          ),
-        ),
         child: Material(color: Colors.transparent, child: child),
       ),
     );
@@ -403,12 +394,12 @@ class AppSidebarContainer extends ConsumerWidget {
         final sidebarWidth = extended
             ? AuroraNavigationRail.extendedWidth
             : AuroraNavigationRail.collapsedWidth;
-        final chinese = Localizations.localeOf(context).languageCode == 'zh';
+
         final toggleLabel = !canExpand
-            ? (chinese ? '窗口加宽后可展开导航' : 'Widen the window to expand navigation')
+            ? (context.l10n.uiWidenTheWindowToExpandNavigation)
             : (extended
-                  ? (chinese ? '收起导航' : 'Collapse navigation')
-                  : (chinese ? '展开导航' : 'Expand navigation'));
+                  ? (context.l10n.uiCollapseNavigation)
+                  : (context.l10n.uiExpandNavigation));
         final layout = Row(
           children: [
             // Animating this width would relayout every kept page each frame.
@@ -416,167 +407,109 @@ class AppSidebarContainer extends ConsumerWidget {
               key: const ValueKey('desktop-sidebar'),
               width: sidebarWidth,
               child: Stack(
-                alignment: Alignment.topRight,
+                alignment: Alignment.topCenter,
                 children: [
-                  _buildBackground(
-                    context: context,
-                    child: SafeArea(
-                      left: true,
-                      top: true,
-                      right: false,
-                      bottom: false,
-                      child: Column(
-                        children: [
-                          if (system.isMacOS) const SizedBox(height: 22),
-                          const SizedBox(height: FluxoraSpacing.lg),
-                          if (!system.isMacOS) ...[
-                            Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: FluxoraSpacing.md,
-                              ),
-                              child: LayoutBuilder(
-                                builder: (context, constraints) => Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    const AppIcon(),
-                                    if (extended &&
-                                        constraints.maxWidth >= 120) ...[
-                                      const SizedBox(width: FluxoraSpacing.md),
-                                      Expanded(
-                                        child: Text(
-                                          appName,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: Theme.of(
-                                            context,
-                                          ).textTheme.titleSmall,
-                                        ),
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                              ),
+                  SafeArea(
+                    left: false,
+                    top: true,
+                    right: false,
+                    bottom: false,
+                    child: Padding(
+                      padding: EdgeInsets.only(
+                        top: system.isMacOS ? 22 : FluxoraSpacing.sm,
+                      ),
+                      child: ScrollConfiguration(
+                        behavior: ShowBarScrollBehavior(),
+                        child: SingleChildScrollView(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: FluxoraSpacing.sm,
+                              vertical: FluxoraSpacing.xs,
                             ),
-                            const SizedBox(height: FluxoraSpacing.sm),
-                          ],
-                          Align(
-                            alignment: AlignmentDirectional.centerStart,
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: FluxoraSpacing.md,
-                              ),
-                              child: IconButton(
-                                key: const ValueKey('toggle-desktop-sidebar'),
-                                tooltip: toggleLabel,
-                                icon: Icon(
-                                  showLabel ? Icons.menu_open : Icons.menu,
-                                ),
-                                onPressed: !canExpand
-                                    ? null
-                                    : () => ref
+                            child: _buildBackground(
+                              context: context,
+                              minHeight:
+                                  constraints.maxHeight -
+                                  MediaQuery.viewPaddingOf(context).vertical -
+                                  (system.isMacOS ? 38 : 24),
+                              child: CallbackShortcuts(
+                                bindings: <ShortcutActivator, VoidCallback>{
+                                  const SingleActivator(
+                                    LogicalKeyboardKey.arrowUp,
+                                  ): () {
+                                    if (currentIndex > 0) {
+                                      globalState.appController.toPage(
+                                        navigationItems[currentIndex - 1].label,
+                                      );
+                                    }
+                                  },
+                                  const SingleActivator(
+                                    LogicalKeyboardKey.arrowDown,
+                                  ): () {
+                                    if (currentIndex <
+                                        navigationItems.length - 1) {
+                                      globalState.appController.toPage(
+                                        navigationItems[currentIndex + 1].label,
+                                      );
+                                    }
+                                  },
+                                  const SingleActivator(
+                                    LogicalKeyboardKey.select,
+                                  ): () {},
+                                  const SingleActivator(
+                                    LogicalKeyboardKey.enter,
+                                  ): () {},
+                                },
+                                child: Focus(
+                                  autofocus: true,
+                                  child: AuroraNavigationRail(
+                                    header: _buildNavigationHeader(
+                                      context: context,
+                                      showLabel: extended,
+                                      canExpand: canExpand,
+                                      toggleLabel: toggleLabel,
+                                      onToggle: () => ref
                                           .read(appSettingProvider.notifier)
                                           .updateState(
                                             (state) => state.copyWith(
                                               showLabel: !state.showLabel,
                                             ),
                                           ),
-                              ),
-                            ),
-                          ),
-                          const Divider(
-                            indent: FluxoraSpacing.md,
-                            endIndent: FluxoraSpacing.md,
-                          ),
-                          Expanded(
-                            child: ScrollConfiguration(
-                              behavior: ShowBarScrollBehavior(),
-                              child: LayoutBuilder(
-                                builder: (context, constraints) {
-                                  return SingleChildScrollView(
-                                    child: ConstrainedBox(
-                                      constraints: BoxConstraints(
-                                        minHeight: constraints.maxHeight,
-                                      ),
-                                      child: CallbackShortcuts(
-                                        bindings: <ShortcutActivator, VoidCallback>{
-                                          const SingleActivator(
-                                            LogicalKeyboardKey.arrowUp,
-                                          ): () {
-                                            if (currentIndex > 0) {
-                                              globalState.appController.toPage(
-                                                navigationItems[currentIndex -
-                                                        1]
-                                                    .label,
-                                              );
-                                            }
-                                          },
-                                          const SingleActivator(
-                                            LogicalKeyboardKey.arrowDown,
-                                          ): () {
-                                            if (currentIndex <
-                                                navigationItems.length - 1) {
-                                              globalState.appController.toPage(
-                                                navigationItems[currentIndex +
-                                                        1]
-                                                    .label,
-                                              );
-                                            }
-                                          },
-                                          const SingleActivator(
-                                            LogicalKeyboardKey.select,
-                                          ): () {},
-                                          const SingleActivator(
-                                            LogicalKeyboardKey.enter,
-                                          ): () {},
-                                        },
-                                        child: Focus(
-                                          autofocus: true,
-                                          child: AuroraNavigationRail(
-                                            destinations: navigationItems
-                                                .map(
-                                                  (e) => AuroraRailDestination(
-                                                    icon: e.icon,
-                                                    label:
-                                                        e.label.localizedName,
-                                                  ),
-                                                )
-                                                .toList(),
-                                            selectedIndex: currentIndex,
-                                            extended: extended,
-                                            onDestinationSelected: (index) {
-                                              final label =
-                                                  navigationItems[index].label;
-                                              if (currentIndex == index) {
-                                                final pageContext =
-                                                    GlobalObjectKey(
-                                                      label,
-                                                    ).currentContext;
-                                                if (pageContext != null) {
-                                                  Navigator.of(
-                                                    pageContext,
-                                                  ).popUntil(
-                                                    (route) => route.isFirst,
-                                                  );
-                                                }
-                                              }
-                                              globalState.appController.toPage(
-                                                label,
-                                              );
-                                            },
-                                          ),
-                                        ),
-                                      ),
                                     ),
-                                  );
-                                },
+                                    destinations: navigationItems
+                                        .map(
+                                          (e) => AuroraRailDestination(
+                                            icon: e.icon,
+                                            label: e.label.localizedName,
+                                          ),
+                                        )
+                                        .toList(),
+                                    selectedIndex: currentIndex,
+                                    extended: extended,
+                                    onDestinationSelected: (index) {
+                                      final label =
+                                          navigationItems[index].label;
+                                      if (currentIndex == index) {
+                                        final pageContext = GlobalObjectKey(
+                                          label,
+                                        ).currentContext;
+                                        if (pageContext != null) {
+                                          Navigator.of(
+                                            pageContext,
+                                          ).popUntil((route) => route.isFirst);
+                                        }
+                                      }
+                                      globalState.appController.toPage(label);
+                                    },
+                                  ),
+                                ),
                               ),
                             ),
                           ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
-                  _buildLoading(),
                 ],
               ),
             ),
@@ -593,8 +526,63 @@ class AppSidebarContainer extends ConsumerWidget {
           ],
         );
         // The sidebar sits outside the Navigator's overlay.
-        return Overlay.wrap(child: layout);
+        return Overlay.wrap(child: GlassCanvas(child: layout));
       },
+    );
+  }
+
+  Widget _buildNavigationHeader({
+    required BuildContext context,
+    required bool showLabel,
+    required bool canExpand,
+    required String toggleLabel,
+    required VoidCallback onToggle,
+  }) {
+    final toggle = IconButton(
+      key: const ValueKey('toggle-desktop-sidebar'),
+      tooltip: toggleLabel,
+      icon: Icon(showLabel ? Icons.menu_open : Icons.menu),
+      onPressed: canExpand ? onToggle : null,
+    );
+
+    if (showLabel) {
+      return Row(
+        children: [
+          const AppIcon(size: 32),
+          const SizedBox(width: FluxoraSpacing.sm),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  appName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+                if (globalState.isPre) ...[
+                  const SizedBox(height: 4),
+                  const PreviewBadge(compact: true),
+                ],
+              ],
+            ),
+          ),
+          toggle,
+        ],
+      );
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const AppIcon(size: 36),
+        if (globalState.isPre) ...[
+          const SizedBox(height: 4),
+          const PreviewBadge(compact: true),
+        ],
+        toggle,
+      ],
     );
   }
 }

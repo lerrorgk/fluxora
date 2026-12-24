@@ -6,6 +6,8 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import io.fluxora.app.GlobalState
+import io.fluxora.app.RunState
+import io.fluxora.app.SessionLifecycle
 import io.fluxora.app.models.VpnOptions
 
 class FluxoraService : Service(), BaseServiceInterface {
@@ -19,6 +21,7 @@ class FluxoraService : Service(), BaseServiceInterface {
 
     override fun onCreate() {
         super.onCreate()
+        SessionLifecycle.event("service_created", "type=proxy")
         fairMemoryHelper.register(
             context = this,
             onTrim = { GlobalState.getCurrentVPNPlugin()?.requestGc() },
@@ -68,17 +71,38 @@ class FluxoraService : Service(), BaseServiceInterface {
 
     override fun onBind(intent: Intent): IBinder = binder
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        SessionLifecycle.event("task_removed", "type=proxy state=${GlobalState.currentRunState.name}")
+        super.onTaskRemoved(rootIntent)
+    }
+
     /// Notification action dispatch.
     ///
     /// Stop is handled here (nothing else needs to know); switch, reset and
     /// speed test are forwarded to the app, because they operate on the config,
     /// the connection table and the delay state — all of which live in Dart.
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        handleNotificationAction(intent)
-        return START_NOT_STICKY
+        if (intent?.action == ACTION_KEEP_ALIVE &&
+            (isStopped || GlobalState.isCurrentlyStopping() ||
+                (GlobalState.currentRunState == RunState.STOP && !GlobalState.isSmartStopped))) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        if (handleNotificationAction(intent)) {
+            return if (intent?.action == ACTION_STOP) START_NOT_STICKY else START_STICKY
+        }
+        if (intent == null) {
+            if (!GlobalState.wasRunningBeforeRestart()) {
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
+            GlobalState.handleStart(skipDebounce = true)
+        }
+        return START_STICKY
     }
 
     companion object {
+        const val ACTION_KEEP_ALIVE = "io.fluxora.app.action.KEEP_ALIVE"
         const val ACTION_STOP = "io.fluxora.app.action.STOP"
         const val ACTION_SWITCH = "io.fluxora.app.action.SWITCH"
         const val ACTION_RESET = "io.fluxora.app.action.RESET"
@@ -91,6 +115,7 @@ class FluxoraService : Service(), BaseServiceInterface {
     }
 
     override fun onDestroy() {
+        io.fluxora.app.plugins.VpnPlugin.onServiceDestroyed(this)
         stop()
         fairMemoryHelper.unregister(this)
         super.onDestroy()

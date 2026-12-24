@@ -102,21 +102,26 @@ class ChainSupportPackageService implements IChainSupportPackageService {
 
     // 4. Intelligence
     if (package.includedSections.contains(ChainSupportSection.intelligence)) {
-      final intJson = jsonEncode({
-        'healthScore': diag.intelligence.healthScore,
-        'dominantFailure': diag.intelligence.failureAnalytics.topErrorCode,
-        'averageLatency': diag.intelligence.averageLatencyMs,
-      });
+      final intJson = jsonEncode(
+        sanitizeEnhanced({
+          'healthScore': diag.intelligence.healthScore,
+          'dominantFailure': diag.intelligence.failureAnalytics.topErrorCode,
+          'averageLatency': diag.intelligence.averageLatencyMs,
+        }),
+      );
       addFile('intelligence.json', intJson);
     }
 
     // 5. Insight
     if (package.includedSections.contains(ChainSupportSection.insight)) {
-      final insightJson = jsonEncode({
-        'forecast': diag.insight.forecast.name,
-        'anomalyDescription': diag.insight.anomalyDetection.anomalyDescription,
-        'failureCorrelation': diag.insight.failureCorrelation.description,
-      });
+      final insightJson = jsonEncode(
+        sanitizeEnhanced({
+          'forecast': diag.insight.forecast.name,
+          'anomalyDescription':
+              diag.insight.anomalyDetection.anomalyDescription,
+          'failureCorrelation': diag.insight.failureCorrelation.description,
+        }),
+      );
       addFile('insight.json', insightJson);
     }
 
@@ -130,7 +135,7 @@ class ChainSupportPackageService implements IChainSupportPackageService {
     final zipData = ZipEncoder().encode(archive);
 
     // Save to temp
-    final tempDir = Directory.systemTemp;
+    final tempDir = await Directory.systemTemp.createTemp('fluxora_support_');
     final filename =
         'Fluxora_Chain_Diagnostic_${_formatDate(package.createdAt)}.zip';
     final file = File('${tempDir.path}/$filename');
@@ -144,42 +149,7 @@ class ChainSupportPackageService implements IChainSupportPackageService {
   }
 
   static Map<String, dynamic>? sanitizeEnhanced(Map<String, dynamic>? data) {
-    if (data == null) return null;
-    final sanitized = <String, dynamic>{};
-    final sensitiveKeys = [
-      'password',
-      'passwd',
-      'secret',
-      'token',
-      'uuid',
-      'subscription',
-      'url',
-      'credential',
-      'auth',
-      'header',
-      'privatekey',
-      'secretkey',
-      'accesstoken',
-      'refreshtoken',
-      'cookie',
-      'authorization',
-      'proxypassword',
-    ];
-
-    data.forEach((key, value) {
-      final lowerKey = key.toLowerCase();
-      bool isSensitive = sensitiveKeys.any((s) => lowerKey.contains(s));
-      if (isSensitive) {
-        sanitized[key] = '[REDACTED]';
-      } else {
-        if (value is String && value.length > 256) {
-          sanitized[key] = '${value.substring(0, 256)}...[TRUNCATED]';
-        } else {
-          sanitized[key] = value;
-        }
-      }
-    });
-    return sanitized;
+    return ChainDiagnosticExportService.sanitizeDiagnosticData(data);
   }
 }
 

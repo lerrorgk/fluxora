@@ -2,10 +2,12 @@ package dns
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"net"
+	"reflect"
 	"sync"
 
+	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/sockopt"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
@@ -18,7 +20,8 @@ var (
 	serverMu      sync.Mutex
 	serverEnabled = true
 	configured    serverConfig
-	server        *Server
+	address       string
+	server        = &Server{}
 
 	dnsDefaultTTL uint32 = 600
 )
@@ -30,13 +33,12 @@ type serverConfig struct {
 }
 
 type Server struct {
-	addr      string
-	ctx       context.Context
-	cancel    context.CancelFunc
-	serviceMu sync.RWMutex
-	service   resolver.Service
-	tcpServer *D.Server
-	udpServer *D.Server
+	service      atomic.TypedValue[resolver.Service]
+	listenConfig C.InboundListenConfig
+	ctx          context.Context
+	cancel       context.CancelFunc
+	tcpServer    *D.Server
+	udpServer    *D.Server
 }
 
 type serverHandler struct {
@@ -46,14 +48,11 @@ type serverHandler struct {
 
 // ServeDNS implement D.Handler ServeDNS
 func (s serverHandler) ServeDNS(w D.ResponseWriter, r *D.Msg) {
-	s.serviceMu.RLock()
-	service := s.service
-	s.serviceMu.RUnlock()
 	ctx := s.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	msg, err := service.ServeMsg(ctx, r)
+	msg, err := s.service.Load().ServeMsg(ctx, r)
 	if err != nil {
 		m := new(D.Msg)
 		m.SetRcode(r, D.RcodeServerFailure)
@@ -79,18 +78,40 @@ func (s *Server) TCPHandler() D.Handler {
 }
 
 func (s *Server) SetService(service resolver.Service) {
-	s.serviceMu.Lock()
-	defer s.serviceMu.Unlock()
-	s.service = service
+	s.service.Store(service)
 }
 
-func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) {
+func stopServerLocked(s *Server) {
+	if s == nil {
+		return
+	}
+	if s.cancel != nil {
+		s.cancel()
+	}
+	ctx := s.ctx
+	if s.tcpServer != nil {
+		if ctx != nil {
+			_ = s.tcpServer.ShutdownContext(ctx)
+		} else {
+			_ = s.tcpServer.Shutdown()
+		}
+	}
+	if s.udpServer != nil {
+		if ctx != nil {
+			_ = s.udpServer.ShutdownContext(ctx)
+		} else {
+			_ = s.udpServer.Shutdown()
+		}
+	}
+}
+
+// ReCreateServerChecked binds both transports before retiring a working server.
+// Configuration transactions must not acknowledge a partially bound listener.
+func ReCreateServerChecked(addr string, lc C.InboundListenConfig, service resolver.Service) error {
 	serverMu.Lock()
 	defer serverMu.Unlock()
-	configured = serverConfig{addr, lc, service}
-	if err := applyServer(); err != nil {
-		log.Errorln("Start DNS server error: %s", err)
-	}
+	configured = serverConfig{addr: addr, listen: lc, service: service}
+	return applyCheckedServerLocked(addr, lc, service)
 }
 
 // SetServerEnabled controls the external sockets while preserving the latest
@@ -99,85 +120,170 @@ func SetServerEnabled(enabled bool) {
 	serverMu.Lock()
 	defer serverMu.Unlock()
 	serverEnabled = enabled
-	if err := applyServer(); err != nil {
-		log.Errorln("Start DNS server error: %s", err)
-	}
+	applyServerLocked(configured.addr, configured.listen, configured.service)
 }
 
-func applyServer() error {
-	cfg := configured
-	active := serverEnabled && cfg.addr != "" && cfg.listen != nil && cfg.service != nil
-	if server != nil && (!active || cfg.addr != server.addr) {
-		// Release both sockets immediately, even if an upstream query is slow.
-		server.cancel()
-		if server.tcpServer != nil {
-			_ = server.tcpServer.ShutdownContext(server.ctx)
-		}
-		if server.udpServer != nil {
-			_ = server.udpServer.ShutdownContext(server.ctx)
-		}
-		server = nil
-	}
-	if !active {
+func ServerEnabled() bool {
+	serverMu.Lock()
+	defer serverMu.Unlock()
+	return serverEnabled
+}
+
+func applyCheckedServerLocked(addr string, lc C.InboundListenConfig, service resolver.Service) error {
+	if !serverEnabled || addr == "" || lc == nil || service == nil {
+		stopServerLocked(server)
+		address, server = "", &Server{}
 		return nil
 	}
-
-	if server == nil {
-		_, port, err := net.SplitHostPort(cfg.addr)
-		if err != nil || port == "" || port == "0" {
-			return err
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("DNS listener: %w", err)
+	}
+	if port == "0" || port == "" {
+		stopServerLocked(server)
+		address, server = "", &Server{}
+		return nil
+	}
+	if addr == address && server.udpServer != nil && server.tcpServer != nil && reflect.DeepEqual(server.listenConfig, lc) {
+		server.SetService(service)
+		return nil
+	}
+	old, oldAddress := server, address
+	_, oldPort, _ := net.SplitHostPort(oldAddress)
+	// A narrower/wider bind on the same port (or a routing-mark edit) needs
+	// to release our own socket first. Restore it if the replacement fails.
+	retired := oldPort == port && old.listenConfig != nil
+	if retired {
+		stopServerLocked(old)
+	}
+	next, err := bindCheckedServer(addr, lc, service)
+	if err != nil {
+		if retired {
+			restored, restoreErr := bindCheckedServer(oldAddress, old.listenConfig, old.service.Load())
+			if restoreErr != nil {
+				address, server = "", &Server{}
+				return fmt.Errorf("%w; DNS listener rollback: %v", err, restoreErr)
+			}
+			server = restored
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		server = &Server{addr: cfg.addr, service: cfg.service, ctx: ctx, cancel: cancel}
-	} else {
-		server.SetService(cfg.service)
+		return err
+	}
+	if !retired {
+		stopServerLocked(old)
+	}
+	address, server = addr, next
+	return nil
+}
+
+func bindCheckedServer(addr string, lc C.InboundListenConfig, service resolver.Service) (*Server, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	next := &Server{listenConfig: lc, ctx: ctx, cancel: cancel}
+	next.SetService(service)
+	udp, err := lc.ListenPacket(context.Background(), "udp", addr)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("DNS UDP listener: %w", err)
+	}
+	tcp, err := lc.Listen(context.Background(), "tcp", addr)
+	if err != nil {
+		cancel()
+		_ = udp.Close()
+		return nil, fmt.Errorf("DNS TCP listener: %w", err)
+	}
+	_ = sockopt.UDPReuseaddr(udp)
+	next.udpServer = &D.Server{Addr: addr, PacketConn: udp, Handler: next.UDPHandler()}
+	next.tcpServer = &D.Server{Addr: addr, Listener: tcp, Handler: next.TCPHandler()}
+	if !activateDNSListener(next.udpServer, "UDP", udp.LocalAddr()) {
+		cancel()
+		_ = udp.Close()
+		_ = tcp.Close()
+		return nil, fmt.Errorf("DNS UDP listener failed to start")
+	}
+	if !activateDNSListener(next.tcpServer, "TCP", tcp.Addr()) {
+		cancel()
+		_ = next.udpServer.ShutdownContext(ctx)
+		_ = tcp.Close()
+		return nil, fmt.Errorf("DNS TCP listener failed to start")
+	}
+	return next, nil
+}
+
+func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) {
+	serverMu.Lock()
+	defer serverMu.Unlock()
+	configured = serverConfig{addr: addr, listen: lc, service: service}
+	applyServerLocked(addr, lc, service)
+}
+
+func applyServerLocked(addr string, lc C.InboundListenConfig, service resolver.Service) {
+	if !serverEnabled || addr != address || lc == nil || service == nil {
+		stopServerLocked(server)
+		address = ""
+		server = &Server{}
 	}
 
-	var udpErr, tcpErr error
+	if !serverEnabled || addr == "" || lc == nil || service == nil {
+		return
+	}
+
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		log.Errorln("Start DNS server error: %s", err)
+		return
+	}
+	if port == "0" || port == "" {
+		return
+	}
+
+	if server.ctx == nil {
+		server.ctx, server.cancel = context.WithCancel(context.Background())
+	}
+	address = addr
+	server.listenConfig = lc
+	server.SetService(service)
 	if server.udpServer == nil {
-		var p net.PacketConn
-		p, udpErr = cfg.listen.ListenPacket(context.Background(), "udp", cfg.addr)
-		if udpErr == nil {
+		p, err := lc.ListenPacket(context.Background(), "udp", addr)
+		if err != nil {
+			log.Errorln("Start DNS server(UDP) error: %s", err)
+		} else {
 			if err := sockopt.UDPReuseaddr(p); err != nil {
 				log.Warnln("Failed to Reuse UDP Address: %s", err)
 			}
-			server.udpServer, udpErr = startDNSServer(&D.Server{PacketConn: p, Handler: server.UDPHandler()})
-			if udpErr != nil {
-				p.Close()
+			udp := &D.Server{Addr: addr, PacketConn: p, Handler: server.UDPHandler()}
+			if activateDNSListener(udp, "UDP", p.LocalAddr()) {
+				server.udpServer = udp
+			} else {
+				_ = p.Close()
 			}
 		}
 	}
+
 	if server.tcpServer == nil {
-		var l net.Listener
-		l, tcpErr = cfg.listen.Listen(context.Background(), "tcp", cfg.addr)
-		if tcpErr == nil {
-			server.tcpServer, tcpErr = startDNSServer(&D.Server{Listener: l, Handler: server.TCPHandler()})
-			if tcpErr != nil {
-				l.Close()
+		l, err := lc.Listen(context.Background(), "tcp", addr)
+		if err != nil {
+			log.Errorln("Start DNS server(TCP) error: %s", err)
+		} else {
+			tcp := &D.Server{Addr: addr, Listener: l, Handler: server.TCPHandler()}
+			if activateDNSListener(tcp, "TCP", l.Addr()) {
+				server.tcpServer = tcp
+			} else {
+				_ = l.Close()
 			}
 		}
 	}
-	return errors.Join(udpErr, tcpErr)
 }
 
-func startDNSServer(s *D.Server) (*D.Server, error) {
+func activateDNSListener(s *D.Server, protocol string, addr net.Addr) bool {
 	ready := make(chan struct{})
 	done := make(chan error, 1)
 	s.NotifyStartedFunc = func() { close(ready) }
-	go func() {
-		done <- s.ActivateAndServe()
-	}()
+	go func() { done <- s.ActivateAndServe() }()
 	select {
 	case <-ready:
-		var addr net.Addr
-		if s.Listener != nil {
-			addr = s.Listener.Addr()
-		} else {
-			addr = s.PacketConn.LocalAddr()
-		}
-		log.Infoln("DNS server(%s) listening at: %s", addr.Network(), addr)
-		return s, nil
+		log.Infoln("DNS server(%s) listening at: %s", protocol, addr)
+		return true
 	case err := <-done:
-		return nil, err
+		log.Errorln("Start DNS server(%s) error: %s", protocol, err)
+		return false
 	}
 }

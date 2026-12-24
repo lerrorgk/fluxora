@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'chip.dart';
+import 'fluxora/fluxora_action_capsule.dart';
 import 'text.dart';
 import 'glass_surface.dart';
 
@@ -33,6 +34,9 @@ class CommonScaffold extends StatefulWidget {
   final Widget? titleWidget;
   final Widget? leading;
   final List<Widget>? actions;
+
+  /// Groups compact toolbar actions without changing their individual behavior.
+  final bool actionsInCapsule;
   final bool? centerTitle;
   final Widget? floatingActionButton;
   final AppBarEditState? editState;
@@ -48,6 +52,7 @@ class CommonScaffold extends StatefulWidget {
     this.title,
     this.titleWidget,
     this.actions,
+    this.actionsInCapsule = false,
     this.centerTitle,
     this.editState,
     this.searchState,
@@ -240,7 +245,7 @@ class CommonScaffoldState extends State<CommonScaffold> {
         ),
       ]);
     }
-    return genActions([
+    final toolbarActions = <Widget>[
       if (hasSearch)
         IconButton(
           onPressed: () {
@@ -256,7 +261,22 @@ class CommonScaffoldState extends State<CommonScaffold> {
           tooltip: appLocalizations.search,
         ),
       ...actions,
-    ], space: MediaQuery.sizeOf(context).width < 360 ? 0 : null);
+    ];
+    if (widget.actionsInCapsule && !_isEdit && toolbarActions.isNotEmpty) {
+      return [
+        Padding(
+          padding: const EdgeInsetsDirectional.only(top: 4, bottom: 4, end: 8),
+          child: FluxoraActionCapsule(
+            key: const ValueKey('toolbar-action-capsule'),
+            children: toolbarActions,
+          ),
+        ),
+      ];
+    }
+    return genActions(
+      toolbarActions,
+      space: MediaQuery.sizeOf(context).width < 360 ? 0 : null,
+    );
   }
 
   Widget _buildAppBarWrap(Widget child) {
@@ -304,8 +324,11 @@ class CommonScaffoldState extends State<CommonScaffold> {
                   return _buildAppBarWrap(
                     AppBar(
                       centerTitle: widget.centerTitle ?? false,
+                      leadingWidth: MediaQuery.sizeOf(context).width < 360
+                          ? 48
+                          : null,
                       titleSpacing: MediaQuery.sizeOf(context).width < 360
-                          ? 8
+                          ? 4
                           : null,
                       // Aurora paints the toolbar with a palette role, so the
                       // surface-tint overlay has to be off.
@@ -327,16 +350,20 @@ class CommonScaffoldState extends State<CommonScaffold> {
                       // the toolbar on purpose: the global `surfaceTint` question
                       // (native `Card`, dialogs) is still an open decision.
                       surfaceTintColor: Colors.transparent,
-                      flexibleSpace: FluxoraMaterial.of(context).enabled
-                          ? FluxoraMaterial.of(context).isObsidian
-                                ? const GlassCanvas(child: SizedBox.expand())
-                                : const GlassSurface(
-                                    radius: 0,
-                                    border: false,
-                                    child: SizedBox.expand(),
-                                  )
+                      // The scaffold already paints one continuous glass canvas.
+                      elevation:
+                          FluxoraMaterial.of(context).enabled ||
+                              FluxoraMaterial.of(context).hasCustomBackground
+                          ? 0
                           : null,
-                      backgroundColor: FluxoraMaterial.of(context).enabled
+                      scrolledUnderElevation:
+                          FluxoraMaterial.of(context).enabled ||
+                              FluxoraMaterial.of(context).hasCustomBackground
+                          ? 0
+                          : null,
+                      backgroundColor:
+                          FluxoraMaterial.of(context).enabled ||
+                              FluxoraMaterial.of(context).hasCustomBackground
                           ? Colors.transparent
                           : null,
                       leading: _buildLeading(),
@@ -419,7 +446,10 @@ class CommonScaffoldState extends State<CommonScaffold> {
           resizeToAvoidBottomInset: true,
           backgroundColor:
               widget.backgroundColor ??
-              (FluxoraMaterial.of(context).enabled ? Colors.transparent : null),
+              (FluxoraMaterial.of(context).enabled ||
+                      FluxoraMaterial.of(context).hasCustomBackground
+                  ? Colors.transparent
+                  : null),
           floatingActionButton:
               widget.floatingActionButton ??
               ValueListenableBuilder<Widget?>(

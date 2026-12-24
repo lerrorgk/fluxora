@@ -4,10 +4,10 @@ package main
 
 import "C"
 import (
-	"context"
 	bridge "core/dart-bridge"
 	"core/platform"
 	"core/state"
+	"core/trafficinsights"
 	t "core/tun"
 	"encoding/json"
 	"errors"
@@ -18,10 +18,8 @@ import (
 	"github.com/metacubex/mihomo/dns"
 	"github.com/metacubex/mihomo/listener/sing_tun"
 	"github.com/metacubex/mihomo/log"
-	"golang.org/x/sync/semaphore"
 	"net"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -33,41 +31,47 @@ type TunHandler struct {
 	listener *sing_tun.Listener
 	callback unsafe.Pointer
 
-	limit *semaphore.Weighted
+	callbacks *tunCallbackGate
+	ready     atomic.Bool
 }
 
 func (t *TunHandler) close() {
-	_ = t.limit.Acquire(context.TODO(), 4)
-	defer t.limit.Release(4)
+	t.ready.Store(false)
 	removeTunHook()
-	if t.listener != nil {
-		_ = t.listener.Close()
-	}
-
-	if t.callback != nil {
-		releaseObject(t.callback)
-	}
-	t.callback = nil
-	t.listener = nil
+	t.callbacks.close(func() {
+		if t.listener != nil {
+			_ = t.listener.Close()
+		}
+	}, func() {
+		if t.callback != nil {
+			releaseObject(t.callback)
+		}
+		t.callback = nil
+		t.listener = nil
+	})
 }
 
-func (t *TunHandler) handleProtect(fd int) {
-	_ = t.limit.Acquire(context.Background(), 1)
-	defer t.limit.Release(1)
+func (t *TunHandler) handleProtect(fd int) bool {
+	if !t.callbacks.enter() {
+		return false
+	}
+	defer t.callbacks.leave()
 
 	cb := t.callback
 	if cb == nil {
-		return
+		return false
 	}
 
-	Protect(cb, fd)
+	return Protect(cb, fd)
 }
 
 func (t *TunHandler) handleResolveProcess(source, target net.Addr) string {
-	_ = t.limit.Acquire(context.Background(), 1)
-	defer t.limit.Release(1)
+	if !t.callbacks.enter() {
+		return ""
+	}
+	defer t.callbacks.leave()
 
-	if t.listener == nil {
+	if !t.ready.Load() {
 		return ""
 	}
 	var protocol int
@@ -80,6 +84,11 @@ func (t *TunHandler) handleResolveProcess(source, target net.Addr) string {
 	}
 	if version < 29 {
 		uid = platform.QuerySocketUidFromProcFs(source, target)
+	}
+	// Negative protocol requests enriched local metadata on the same lookup.
+	// Disabled recording keeps the legacy callback and its routing behavior.
+	if trafficHistory.apps.Load() {
+		protocol = -protocol
 	}
 	return ResolveProcess(t.callback, protocol, source.String(), target.String(), uid)
 }
@@ -98,17 +107,35 @@ func init() {
 		}
 		handler := tunHandler.Load()
 		if handler != nil {
-			return conn.Control(func(fd uintptr) {
-				handler.handleProtect(int(fd))
+			protected := false
+			err := conn.Control(func(fd uintptr) {
+				protected = handler.handleProtect(int(fd))
 			})
+			if err != nil {
+				return err
+			}
+			if !protected {
+				return net.ErrClosed
+			}
 		}
 		return nil
 	}
 }
 
 func handleStopTun() {
+	runLock.Lock()
+	defer runLock.Unlock()
 	tunLock.Lock()
 	defer tunLock.Unlock()
+	stopTunLocked()
+	_ = setMeshRunning(currentConfig, false)
+	checkpointTrafficHistory()
+}
+
+// Called with runLock held, which also protects native TUN start/stop writes.
+func meshServiceReady() bool { return isRunning && runTime != nil }
+
+func stopTunLocked() {
 	runTime = nil
 	handler := tunHandler.Swap(nil)
 	if handler != nil {
@@ -117,9 +144,12 @@ func handleStopTun() {
 }
 
 func handleStartTun(fd int, callback unsafe.Pointer) bool {
-	handleStopTun()
+	runLock.Lock()
+	defer runLock.Unlock()
 	tunLock.Lock()
 	defer tunLock.Unlock()
+	newSession := runTime == nil
+	stopTunLocked()
 	if fd != 0 {
 		if currentConfig == nil {
 			log.Warnln("[APP] handleStartTun called before setupConfig")
@@ -128,15 +158,16 @@ func handleStartTun(fd int, callback unsafe.Pointer) bool {
 			return false
 		}
 		handler := &TunHandler{
-			callback: callback,
-			limit:    semaphore.NewWeighted(4),
+			callback:  callback,
+			callbacks: newTunCallbackGate(),
 		}
 		tunHandler.Store(handler)
 		initTunHook()
-		tunListener, _ := t.Start(fd, currentConfig.General.Tun.Device, currentConfig.General.Tun.Stack, currentConfig.General.Tun.DisableICMPForwarding, uint32(currentConfig.General.Tun.MTU), currentConfig.General.IPv6)
+		tunListener, _ := t.Start(fd, currentConfig.General.Tun, currentConfig.General.IPv6, currentConfig.DNS.Enable)
 		if tunListener != nil {
 			log.Infoln("TUN address: %v", tunListener.Address())
 			handler.listener = tunListener
+			handler.ready.Store(true)
 		} else {
 			tunHandler.Store(nil)
 			handler.close()
@@ -147,6 +178,13 @@ func handleStartTun(fd int, callback unsafe.Pointer) bool {
 	}
 	now := time.Now()
 	runTime = &now
+	if err := setMeshRunning(currentConfig, true); err != nil {
+		stopTunLocked()
+		return false
+	}
+	if newSession {
+		trafficSessionBoundary()
+	}
 	return true
 }
 
@@ -169,7 +207,11 @@ func initTunHook() {
 		if handler == nil {
 			return "", errors.New("tun is closed")
 		}
-		return handler.handleResolveProcess(src, dst), nil
+		name, identity := trafficinsights.AndroidIdentity(handler.handleResolveProcess(src, dst))
+		metadata.TrafficAppKey = identity.Key
+		metadata.TrafficAppName = identity.Name
+		metadata.TrafficAppStatus = identity.Status
+		return name, nil
 	}
 }
 
@@ -213,11 +255,8 @@ func handleGetAndroidVpnOptions() string {
 }
 
 func handleUpdateDns(value string) {
-	go func() {
-		log.Infoln("[DNS] updateDns %s", value)
-		dns.UpdateSystemDNS(strings.Split(value, ","))
-		dns.FlushCacheWithDefaultResolver()
-	}()
+	dns.UpdateSystemDNS(state.AndroidSystemDNSServers(value))
+	dns.FlushCacheWithDefaultResolver()
 }
 
 func handleGetCurrentProfileName() string {

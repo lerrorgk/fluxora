@@ -1,9 +1,20 @@
+import 'dart:convert';
+
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/models/models.dart';
+import 'package:fluxora/models/quick_control.dart';
+import 'package:fluxora/plugins/vpn.dart';
 import 'package:fluxora/state.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
+import 'package:synchronized/synchronized.dart';
 
 part 'generated/config.g.dart';
+
+final scriptOptionsAvailableProvider = FutureProvider.autoDispose
+    .family<bool, Script>((ref, script) async {
+      return (await script.refreshCompatibility()).isCompatibleWithFluxora;
+    });
 
 @riverpod
 class AppSetting extends _$AppSetting with AutoDisposeNotifierMixin {
@@ -19,6 +30,51 @@ class AppSetting extends _$AppSetting with AutoDisposeNotifierMixin {
 
   void updateState(AppSettingProps Function(AppSettingProps state) builder) {
     state = builder(state).copyWith(minimizeOnExit: true);
+  }
+
+  Future<void> updateQuickControl(QuickControlPreferences value) async {
+    final keepAlive = ref.keepAlive();
+    final previous = state.quickControl;
+    final changesTile =
+        system.isAndroid &&
+        previous.tileLongPressQuickControl != value.tileLongPressQuickControl;
+    var nativeSaved = false;
+    try {
+      if (changesTile) {
+        // The native entry also runs when the Flutter engine is not alive.
+        await Vpn().setTileLongPressQuickControl(
+          value.tileLongPressQuickControl,
+        );
+        nativeSaved = true;
+      }
+      updateState((s) => s.copyWith(quickControl: value));
+      if (changesTile && !await preferences.saveConfig(globalState.config)) {
+        throw StateError('Unable to save quick control settings');
+      }
+    } catch (_) {
+      if (nativeSaved) {
+        // Keep the native cold-start choice and backed-up Flutter preference
+        // consistent when either write fails. Preserve unrelated settings.
+        updateState((s) => s.copyWith(quickControl: previous));
+        try {
+          await Vpn().setTileLongPressQuickControl(
+            previous.tileLongPressQuickControl,
+          );
+          if (!await preferences.saveConfig(globalState.config)) {
+            commonPrint.log(
+              'Quick control settings rollback could not be saved.',
+            );
+          }
+        } catch (rollbackError) {
+          commonPrint.log(
+            'Quick control settings rollback failed: $rollbackError',
+          );
+        }
+      }
+      rethrow;
+    } finally {
+      keepAlive.close();
+    }
   }
 }
 
@@ -88,6 +144,36 @@ class ThemeSetting extends _$ThemeSetting with AutoDisposeNotifierMixin {
   void updateState(ThemeProps Function(ThemeProps state) builder) {
     state = builder(state);
   }
+
+  Future<void> saveBackground(ThemeProps next) async {
+    final keepAlive = ref.keepAlive();
+    ThemeProps apply(ThemeProps value) => value.copyWith(
+      backgroundImage: next.backgroundImage,
+      backgroundBlur: next.backgroundBlur,
+      backgroundShade: next.backgroundShade,
+      backgroundCardOpacity: next.backgroundCardOpacity,
+    );
+    try {
+      // Publish only persisted settings, so leaving this page during I/O is safe.
+      final candidate = globalState.config.copyWith(themeProps: apply(state));
+      if (!await preferences.saveConfig(candidate)) {
+        throw StateError('Cannot save background settings');
+      }
+      state = apply(state);
+    } catch (_) {
+      // SharedPreferences can update its cache even when the write fails.
+      try {
+        if (!await preferences.saveConfig(globalState.config)) {
+          commonPrint.log('Background settings rollback could not be saved.');
+        }
+      } catch (_) {
+        commonPrint.log('Background settings rollback could not be saved.');
+      }
+      rethrow;
+    } finally {
+      keepAlive.close();
+    }
+  }
 }
 
 @riverpod
@@ -99,7 +185,16 @@ class Profiles extends _$Profiles with AutoDisposeNotifierMixin {
 
   @override
   onUpdate(value) {
-    globalState.config = globalState.config.copyWith(profiles: value);
+    globalState.config = globalState.config.copyWith(
+      profiles: value,
+      aggregates: [
+        for (final aggregate in globalState.config.aggregates)
+          aggregate.copyWith(
+            name:
+                value.getProfile(aggregate.profileId)?.label ?? aggregate.name,
+          ),
+      ],
+    );
   }
 
   String? _getLabel(String? label, String id) {
@@ -159,7 +254,10 @@ class CurrentProfileId extends _$CurrentProfileId
 
   @override
   onUpdate(value) {
-    globalState.config = globalState.config.copyWith(currentProfileId: value);
+    globalState.config = globalState.config.copyWith(
+      currentProfileId: value,
+      currentAggregateId: globalState.config.aggregateForProfile(value)?.id,
+    );
   }
 }
 
@@ -292,8 +390,13 @@ class ProxiesStyleSetting extends _$ProxiesStyleSetting
   }
 }
 
+enum ScriptSyncResult { updated, unchanged, rejected, failed }
+
 @riverpod
 class ScriptState extends _$ScriptState with AutoDisposeNotifierMixin {
+  final _syncing = <String, Future<ScriptSyncResult>>{};
+  final _writes = Lock();
+
   @override
   ScriptProps build() {
     return globalState.config.scriptProps;
@@ -315,31 +418,58 @@ class ScriptState extends _$ScriptState with AutoDisposeNotifierMixin {
     state = state.copyWith(scripts: list);
   }
 
-  void setId(String id) {
+  Future<void> setId(String id) async {
     state = state.copyWith(currentId: state.currentId != id ? id : null);
+    final selected = state.currentScript;
+    if (!await preferences.saveConfig(globalState.config)) {
+      throw StateError('Failed to save script selection');
+    }
+    if (selected == null || selected.compatible) return;
+    final checked = await selected.refreshCompatibility();
+    if (ref.mounted &&
+        !identical(checked, selected) &&
+        state.scripts.contains(selected)) {
+      setScript(checked);
+    }
   }
 
-  Future<void> del(String label) async {
-    final list = List<Script>.from(state.scripts);
-    final index = list.indexWhere((item) => item.label == label);
-    String? removedId;
-    if (index != -1) {
-      final removed = list.removeAt(index);
-      removedId = removed.id;
-      // P1 ② — the side file outlives the list entry unless removed here.
-      try {
-        await removed.deleteContent();
-      } catch (e) {
-        commonPrint.log('Failed to delete script file: $e');
-      }
+  Future<void> del(String label) => _writes.synchronized(() async {
+    final removed = state.scripts
+        .where((item) => item.label == label)
+        .firstOrNull;
+    if (removed == null) return;
+    try {
+      await removed.deleteContent();
+    } catch (e) {
+      commonPrint.log('Failed to delete script file: ${e.runtimeType}');
     }
-    final nextId =
-        (removedId != null && removedId == state.currentId) ||
-            label == state.currentId
-        ? null
-        : state.currentId;
-    state = state.copyWith(scripts: list, currentId: nextId);
-  }
+    if (!ref.mounted) return;
+    state = state.copyWith(
+      scripts: state.scripts.where((s) => s.id != removed.id).toList(),
+      currentId: state.currentId == removed.id || state.currentId == label
+          ? null
+          : state.currentId,
+    );
+  });
+
+  Future<Script> saveEdited(
+    Script draft,
+    String content, {
+    required bool create,
+  }) => _writes.synchronized(() async {
+    final current = state.scripts.where((s) => s.id == draft.id).firstOrNull;
+    if ((current == null) != create ||
+        state.scripts.any((s) => s.id != draft.id && s.label == draft.label)) {
+      throw StateError(appLocalizations.syncFailed);
+    }
+    final previous = await current?.readContent();
+    final saved = await draft.writeContent(content);
+    if (previous != null && previous != content) {
+      JavaScriptRuntimeManager.invalidateCachedOptions(previous);
+    }
+    if (ref.mounted) setScript(saved);
+    return saved;
+  });
 
   bool isExits(String label) {
     return state.scripts.indexWhere((item) => item.label == label) != -1;
@@ -356,18 +486,58 @@ class ScriptState extends _$ScriptState with AutoDisposeNotifierMixin {
     return '$baseLabel$i';
   }
 
-  Future<void> syncScript(String id) async {
-    final script = state.scripts.firstWhere((item) => item.id == id);
-    final url = script.url;
-    if (url == null || url.isEmpty) return;
-    final res = await request.getTextResponseForUrl(url);
-    // 订阅源被改成网页（比如 GitHub 改了重定向）时不要把旧脚本覆盖掉。
-    if (!JavaScriptRuntimeManager.looksLikeScript(res.data)) return;
-    final oldContent = await script.readContent();
-    if (oldContent != res.data) {
-      JavaScriptRuntimeManager.invalidateCachedOptions(oldContent);
+  Future<ScriptSyncResult> syncScript(
+    String id, {
+    Future<List<int>> Function(String url)? download,
+  }) => _syncing.putIfAbsent(
+    id,
+    () => _syncScript(id, download).whenComplete(() {
+      _syncing.remove(id);
+    }),
+  );
+
+  Future<ScriptSyncResult> _syncScript(
+    String id,
+    Future<List<int>> Function(String url)? download,
+  ) async {
+    final keepAlive = ref.keepAlive();
+    try {
+      final script = state.scripts.firstWhere((item) => item.id == id);
+      final url = script.url;
+      if (url == null || url.isEmpty) return ScriptSyncResult.failed;
+      final bytes = download != null
+          ? await download(url)
+          : (await request.getFileResponseForUrl(url)).data as List<int>;
+      final String source;
+      try {
+        source = utf8.decode(bytes);
+      } on FormatException {
+        return ScriptSyncResult.rejected;
+      }
+      if (!JavaScriptRuntimeManager.looksLikeScript(source)) {
+        return ScriptSyncResult.rejected;
+      }
+      // Keep the download outside the short edit/delete critical section.
+      return await _writes.synchronized(() async {
+        if (!ref.mounted || !state.scripts.contains(script)) {
+          return ScriptSyncResult.failed;
+        }
+        final oldContent = await script.readContent();
+        if (oldContent == source) return ScriptSyncResult.unchanged;
+        final saved = await script.writeContent(source);
+        JavaScriptRuntimeManager.invalidateCachedOptions(oldContent);
+        if (!ref.mounted) return ScriptSyncResult.failed;
+        final latest = state.scripts.where((s) => s.id == id).firstOrNull;
+        if (latest == null) return ScriptSyncResult.failed;
+        setScript(saved.copyWith(customOptions: latest.customOptions));
+        return ScriptSyncResult.updated;
+      });
+    } catch (_) {
+      // Transport errors may contain the complete script URL and credentials.
+      return ScriptSyncResult.failed;
+    } finally {
+      keepAlive.close();
     }
-    setScript(await script.writeContent(res.data));
   }
 }
 
@@ -384,7 +554,13 @@ class PatchClashConfig extends _$PatchClashConfig
     if (newState == null) {
       return;
     }
-    state = newState;
+    state = newState.dns != state.dns && newState.dns.configurationVersion == 0
+        ? newState.copyWith(
+            dns: Dns.fromJson(
+              newState.dns.toCoreJson(),
+            ).copyWith(configurationVersion: 1),
+          )
+        : newState;
   }
 
   @override
@@ -428,4 +604,3 @@ class HealthCheckTimeout extends _$HealthCheckTimeout
     state = builder(state);
   }
 }
-

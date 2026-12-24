@@ -1,14 +1,18 @@
 import 'dart:convert';
+import 'dart:async';
+import 'package:fluxora/views/quick_control.dart';
 
 import 'package:fluxora/clash/clash.dart';
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/models/models.dart';
 import 'package:fluxora/enum/enum.dart';
 import 'package:fluxora/state.dart';
+import 'package:fluxora/providers/providers.dart';
 import 'package:fluxora/views/proxies/common.dart';
 import 'package:fluxora/views/proxies/notification_switch_card.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 /// 卡片只显示一次。
 ///
@@ -38,6 +42,27 @@ abstract mixin class VpnListener {
 class Vpn {
   static final Vpn _instance = Vpn._internal();
   final MethodChannel methodChannel = const MethodChannel('vpn');
+  int _cardModeRevision = 0;
+
+  Future<void> setTileLongPressQuickControl(bool enabled) async {
+    if (!system.isAndroid) return;
+    final saved = await methodChannel.invokeMethod<bool>(
+      'setTileLongPressQuickControl',
+      enabled,
+    );
+    if (saved != true) {
+      throw StateError('Unable to save tile long-press preference');
+    }
+  }
+
+  Future<bool> _syncCardMode() async {
+    final revision = ++_cardModeRevision;
+    final active = await methodChannel.invokeMethod<bool>('isCardOnlyLaunch');
+    if (revision == _cardModeRevision && active != null) {
+      globalState.cardOnlyMode.value = active;
+    }
+    return globalState.cardOnlyMode.value;
+  }
 
   /// Notification buttons are drawn by Android, so their labels have to be
   /// handed over: string resources follow the system language, not the in-app
@@ -65,21 +90,25 @@ class Vpn {
   }
 
   Future<void> consumePendingNotificationAction() async {
-    // Checked before the navigator: in card-only mode the root is replaced, so
-    // there is never a navigator to wait for.
+    if (globalState.isService) return;
+    // Cold start and resume both read the current host. The main navigator
+    // remains mounted offstage while the transparent control surface is active.
     try {
-      final cardOnly = await methodChannel.invokeMethod<bool>(
-        'isCardOnlyLaunch',
-      );
-      if (cardOnly == true) {
-        globalState.cardOnlyMode.value = true;
-        return;
-      }
+      if (await _syncCardMode()) return;
     } catch (e) {
       commonPrint.log('isCardOnlyLaunch failed: $e');
     }
     for (var attempt = 0; attempt < 20; attempt++) {
-      if (globalState.navigatorKey.currentContext != null) {
+      if (globalState.navigatorKey.currentContext != null &&
+          globalState.hasAppController) {
+        // A visible navigator does not mean the service attachment/config is
+        // settled. Application drains the same native queue after init.
+        if (!ProviderScope.containerOf(
+          globalState.navigatorKey.currentContext!,
+          listen: false,
+        ).read(initProvider)) {
+          return;
+        }
         String? action;
         try {
           action = await methodChannel.invokeMethod<String>(
@@ -90,12 +119,20 @@ class Vpn {
         }
         // Re-read after the await: the navigator may have been replaced.
         final context = globalState.navigatorKey.currentContext;
+        if (action == 'quickControl' && context != null && context.mounted) {
+          // Route presentation must not keep the native queue busy until the
+          // user dismisses it. showQuickControl coalesces repeated requests.
+          unawaited(showQuickControl());
+        }
         if (action == 'profiles' && context != null) {
           globalState.appController.toPage(PageLabel.profiles);
         }
         if (action == 'switch' && context != null && _shouldShowSwitchCard()) {
           // ignore: use_build_context_synchronously
           showNotificationSwitchCard(context);
+        }
+        if (action == 'reset' || action == 'speedTest') {
+          await _handleControllerAction(action!);
         }
         return;
       }
@@ -107,8 +144,12 @@ class Vpn {
     // A notification button can cold-start the app, so the request may already
     // be waiting before this handler exists. Push the labels and consume it
     // once the channel is live.
-    _syncNotificationLabels();
-    consumePendingNotificationAction();
+    if (!globalState.isService) {
+      _syncNotificationLabels();
+      consumePendingNotificationAction().catchError((Object error) {
+        commonPrint.log('Initial notification action failed: $error');
+      });
+    }
     methodChannel.setMethodCallHandler((call) async {
       switch (call.method) {
         case 'gc':
@@ -137,10 +178,16 @@ class Vpn {
           }
           break;
         // Notification action buttons.
+        case 'notificationActionPending':
+          await consumePendingNotificationAction();
+          break;
         case 'cardModeOff':
-          // 卡片 Activity 正在销毁：把根节点切回主界面。不切的话下次正常
-          // 打开 App 会又只显示一张卡片，而那个窗口是不透明的，看起来就是黑屏。
+          _cardModeRevision++;
           globalState.cardOnlyMode.value = false;
+          break;
+        case 'quickControlModeChanged':
+          _cardModeRevision++;
+          globalState.cardOnlyMode.value = call.arguments == true;
           break;
         case 'notificationStop':
           // The app's own stop path, not a bare service kill: it also tears
@@ -149,13 +196,7 @@ class Vpn {
           await globalState.handleStop();
           break;
         case 'notificationSwitch':
-          // A card-only launch replaces the whole tree, so there is no dialog to
-          // show: flip the root instead.
-          if (await methodChannel.invokeMethod<bool>('isCardOnlyLaunch') ==
-              true) {
-            globalState.cardOnlyMode.value = true;
-            break;
-          }
+          if (await _syncCardMode()) break;
           // The activity is launched before this arrives, but on a cold start
           // the navigator is not mounted yet. Retry briefly rather than drop
           // the request — a button that silently does nothing is the worst
@@ -182,12 +223,6 @@ class Vpn {
           }
           break;
         case 'notificationReset':
-          // ownbox's RESET_UPSTREAM_CONNECTIONS semantics: drop the existing
-          // upstream connections and let the core rebuild them from the current
-          // config, so the selected node and profile stay exactly as they are.
-          // Restart the core rather than only dropping connections: that is the
-          // existing recovery path, and it rebuilds DNS and every upstream at
-          // once. A reset that leaves a broken resolver in place is not a reset.
           commonPrint.log('notificationReset: restarting core');
           if (globalState.isService) {
             // The tile can cold-start only the service engine. It already owns
@@ -203,36 +238,31 @@ class Vpn {
             );
             await resetHeadlessCore(setup, handler.invokeAction);
           } else {
-            await globalState.appController.restartCore();
+            await _handleControllerAction('reset');
           }
           break;
         case 'notificationSpeedTest':
-          final controller = globalState.appController;
-          final groupName = controller.getCurrentGroupName();
-          final group = globalState.appState.groups
-              .where((element) => element.name == groupName)
-              .firstOrNull;
-          if (group == null) {
-            commonPrint.log(
-              'notificationSpeedTest: group "$groupName" not found '
-              '(${globalState.appState.groups.length} groups)',
-            );
-            break;
-          }
-          commonPrint.log(
-            'notificationSpeedTest: group "$groupName", '
-            '${group.all.length} proxies',
-          );
-          await delayTest(
-            group.all,
-            testUrl: group.testUrl,
-            groupName: groupName,
-          );
-          commonPrint.log('notificationSpeedTest: done');
+          await _handleControllerAction('speedTest');
           break;
         default:
       }
     });
+  }
+
+  Future<void> _handleControllerAction(String action) async {
+    if (globalState.isService || !globalState.hasAppController) return;
+    final controller = globalState.appController;
+    if (!controller.context.mounted) return;
+    if (action == 'reset') {
+      await controller.restartCore();
+      return;
+    }
+    final groupName = controller.getCurrentGroupName();
+    final group = globalState.appState.groups
+        .where((element) => element.name == groupName)
+        .firstOrNull;
+    if (group == null) return;
+    await delayTest(group.all, testUrl: group.testUrl, groupName: groupName);
   }
 
   factory Vpn() => _instance;
@@ -279,6 +309,10 @@ class Vpn {
   Future<List<String>> getLocalGateways() async {
     return await methodChannel.invokeListMethod<String>('getLocalGateways') ??
         const [];
+  }
+
+  Future<String> getCurrentDns() async {
+    return await methodChannel.invokeMethod<String>('getCurrentDns') ?? '';
   }
 
   Future<void> setSmartStopped(bool value) async {

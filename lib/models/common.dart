@@ -1,8 +1,10 @@
+import 'package:fluxora/common/localized_format.dart';
 // ignore_for_file: invalid_annotation_target
 
 import 'dart:io';
 import 'dart:math';
 
+import 'package:fluxora/common/atomic_file.dart';
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/enum/enum.dart';
 import 'package:flutter/material.dart';
@@ -42,7 +44,8 @@ abstract class Package with _$Package {
       _$PackageFromJson(json);
 }
 
-@freezed
+// Block-bodied decoders need explicit generation for the JSON helpers they use.
+@Freezed(fromJson: true, toJson: true)
 abstract class Metadata with _$Metadata {
   const factory Metadata({
     @Default(0) int uid,
@@ -64,11 +67,22 @@ abstract class Metadata with _$Metadata {
     @Default('') String specialProxy,
   }) = _Metadata;
 
-  factory Metadata.fromJson(Map<String, Object?> json) =>
-      _$MetadataFromJson(json);
+  factory Metadata.fromJson(Map<String, Object?> json) {
+    // Optional diagnostics must not discard an entire connection snapshot when
+    // a newer core adds a DNS mode or represents a port as a number.
+    final normalized = Map<String, Object?>.from(json);
+    if (!_$DnsModeEnumMap.containsValue(normalized['dnsMode'])) {
+      normalized['dnsMode'] = null;
+    }
+    for (final key in ['sourcePort', 'destinationPort']) {
+      final value = normalized[key];
+      if (value is num) normalized[key] = value.toString();
+    }
+    return _$MetadataFromJson(normalized);
+  }
 }
 
-@freezed
+@Freezed(fromJson: true, toJson: true)
 abstract class TrackerInfo with _$TrackerInfo {
   const factory TrackerInfo({
     required String id,
@@ -83,11 +97,23 @@ abstract class TrackerInfo with _$TrackerInfo {
     int? uploadSpeed,
   }) = _TrackerInfo;
 
-  factory TrackerInfo.fromJson(Map<String, Object?> json) =>
-      _$TrackerInfoFromJson(json);
+  factory TrackerInfo.fromJson(Map<String, Object?> json) {
+    final normalized = Map<String, Object?>.from(json);
+    final start = json['start'];
+    normalized['start'] = start is String && DateTime.tryParse(start) != null
+        ? start
+        : DateTime.fromMillisecondsSinceEpoch(0, isUtc: true).toIso8601String();
+    normalized['metadata'] = json['metadata'] ?? <String, Object?>{};
+    normalized['chains'] = json['chains'] ?? <String>[];
+    normalized['rule'] = json['rule'] ?? '';
+    normalized['rulePayload'] = json['rulePayload'] ?? '';
+    return _$TrackerInfoFromJson(normalized);
+  }
 }
 
 extension TrackerInfoExt on TrackerInfo {
+  bool get hasKnownStart => start.millisecondsSinceEpoch != 0;
+
   String get desc {
     var text = '${metadata.network}://';
     final ips = [
@@ -113,6 +139,10 @@ String _logDateTime(dynamic _) {
   return DateTime.now().showFull;
 }
 
+final _logModulePattern = RegExp(
+  r'^\[([a-zA-Z][a-zA-Z0-9_-]{0,15}(?: [a-zA-Z0-9_-]{1,15})?)\]',
+);
+
 // String _logId(_) {
 //   return utils.id;
 // }
@@ -129,13 +159,32 @@ abstract class Log with _$Log {
   factory Log.app(String payload) {
     return Log(
       logLevel: LogLevel.info,
-      payload: payload,
+      payload: payload.startsWith('[APP]') ? payload : '[APP] $payload',
       dateTime: _logDateTime(null),
       // id: _logId(null),
     );
   }
 
   factory Log.fromJson(Map<String, Object?> json) => _$LogFromJson(json);
+}
+
+extension LogCategory on Log {
+  String get message {
+    final prefix = _logModulePattern.firstMatch(payload);
+    return prefix == null ? payload : payload.substring(prefix.end).trimLeft();
+  }
+
+  String get category {
+    final module = _logModulePattern
+        .firstMatch(payload)
+        ?.group(1)
+        ?.toUpperCase();
+    return switch (module) {
+      'DNS SERVER' => 'DNS',
+      'METADATA PREHANDLE' => 'METADATA',
+      _ => module ?? 'CORE',
+    };
+  }
 }
 
 @freezed
@@ -331,9 +380,9 @@ class TrafficValue {
   String get show => '$showValue $showUnit';
 
   String get shortShow =>
-      '${trafficValueShow.value.fixed(decimals: 1)} $showUnit';
+      '${localizedDecimal(trafficValueShow.value, decimals: 1)} $showUnit';
 
-  String get showValue => trafficValueShow.value.fixed();
+  String get showValue => localizedDecimal(trafficValueShow.value, decimals: 2);
 
   String get showUnit => trafficValueShow.unit.name;
 
@@ -431,6 +480,14 @@ class IpInfo {
   final String? asDomain;
   final String? continent;
   final String? continentCode;
+  final String? timezone;
+  final int? utcOffsetMinutes;
+
+  /// Elapsed milliseconds for the successful public-IP probe that produced
+  /// this record. Kept separate from proxy-node latency.
+  final int? probeDurationMs;
+  final DateTime? observedAt;
+  final String? source;
 
   const IpInfo({
     required this.ip,
@@ -444,6 +501,11 @@ class IpInfo {
     this.asDomain,
     this.continent,
     this.continentCode,
+    this.timezone,
+    this.utcOffsetMinutes,
+    this.probeDurationMs,
+    this.observedAt,
+    this.source,
   });
 
   String? get flagCountryCode =>
@@ -461,6 +523,43 @@ class IpInfo {
   }
 
   static IpInfo fromJson(Map<String, dynamic> json) {
+    final zone =
+        json['timezone'] ??
+        json['time_zone'] ??
+        (json['location'] is Map ? json['location']['timezone'] : null);
+    final id = zone is String
+        ? zone
+        : zone is Map
+        ? zone['id']?.toString()
+        : null;
+    final rawOffset =
+        json['utc_offset'] ??
+        (zone is Map ? zone['utc'] ?? zone['offset'] : null);
+    int? offset;
+    if (json['utcOffsetMinutes'] is num) {
+      offset = (json['utcOffsetMinutes'] as num).toInt();
+    } else if (rawOffset is String) {
+      final match = RegExp(
+        r'^(?:UTC)?([+-])(\d{2}):?(\d{2})$',
+      ).firstMatch(rawOffset);
+      if (match != null) {
+        final hours = int.parse(match[2]!);
+        final minutes = int.parse(match[3]!);
+        if (hours <= 14 && minutes < 60 && (hours < 14 || minutes == 0)) {
+          offset = (hours * 60 + minutes) * (match[1] == '-' ? -1 : 1);
+        }
+      }
+    }
+    if (offset != null && offset.abs() > 14 * 60) offset = null;
+    final probeDurationMs = (json['probeDurationMs'] as num?)?.toInt();
+    return _fromJson(json).copyWith(
+      timezone: id?.trim().isNotEmpty == true ? id!.trim() : null,
+      utcOffsetMinutes: offset,
+      probeDurationMs: probeDurationMs,
+    );
+  }
+
+  static IpInfo _fromJson(Map<String, dynamic> json) {
     if (json['ret'] == 'ok' && json['data'] is Map) {
       final data = json['data'] as Map;
       final ip = data['ip']?.toString() ?? '';
@@ -549,7 +648,7 @@ class IpInfo {
               ?.toString();
       final city = json['city']?.toString();
       final isp = json['isp']?.toString();
-      final org = json['org']?.toString();
+      final org = (json['org'] ?? json['asOrganization'])?.toString();
       final asName = org?.isNotEmpty == true
           ? org
           : (json['as_name']?.toString());
@@ -561,7 +660,9 @@ class IpInfo {
       ).firstMatch(rawAs.trim());
       final asn = asnMatch != null
           ? asnMatch.group(1)!.toUpperCase()
-          : (rawAs.isNotEmpty ? rawAs.trim().split(' ').first : null);
+          : (RegExp(r'^\d+$').hasMatch(rawAs.trim())
+                ? 'AS${rawAs.trim()}'
+                : (rawAs.isNotEmpty ? rawAs.trim().split(' ').first : null));
 
       if (ip.isNotEmpty) {
         return IpInfo(
@@ -733,6 +834,15 @@ class IpInfo {
       asDomain: mergedAsDomain,
       continent: mergedContinent,
       continentCode: mergedContinentCode,
+      timezone: primary.timezone ?? (isSameIp ? secondary.timezone : null),
+      utcOffsetMinutes:
+          primary.utcOffsetMinutes ??
+          (isSameIp ? secondary.utcOffsetMinutes : null),
+      probeDurationMs:
+          primary.probeDurationMs ??
+          (isSameIp ? secondary.probeDurationMs : null),
+      observedAt: primary.observedAt,
+      source: primary.source,
     );
   }
 
@@ -748,6 +858,11 @@ class IpInfo {
     String? asDomain,
     String? continent,
     String? continentCode,
+    String? timezone,
+    int? utcOffsetMinutes,
+    int? probeDurationMs,
+    DateTime? observedAt,
+    String? source,
   }) {
     return IpInfo(
       ip: ip ?? this.ip,
@@ -761,6 +876,11 @@ class IpInfo {
       asDomain: asDomain ?? this.asDomain,
       continent: continent ?? this.continent,
       continentCode: continentCode ?? this.continentCode,
+      timezone: timezone ?? this.timezone,
+      utcOffsetMinutes: utcOffsetMinutes ?? this.utcOffsetMinutes,
+      probeDurationMs: probeDurationMs ?? this.probeDurationMs,
+      observedAt: observedAt ?? this.observedAt,
+      source: source ?? this.source,
     );
   }
 
@@ -777,6 +897,9 @@ class IpInfo {
       if (asDomain != null) 'as_domain': asDomain,
       if (continent != null) 'continent': continent,
       if (continentCode != null) 'continent_code': continentCode,
+      if (timezone != null) 'timezone': timezone,
+      if (utcOffsetMinutes != null) 'utcOffsetMinutes': utcOffsetMinutes,
+      if (probeDurationMs != null) 'probeDurationMs': probeDurationMs,
     };
   }
 
@@ -815,6 +938,7 @@ class PopupMenuItemData {
   const PopupMenuItemData({
     this.icon,
     this.section,
+    this.type = PopupMenuItemType.primary,
     required this.label,
     required this.onPressed,
   });
@@ -823,6 +947,7 @@ class PopupMenuItemData {
   final String label;
   final VoidCallback? onPressed;
   final IconData? icon;
+  final PopupMenuItemType type;
 }
 
 @freezed
@@ -899,6 +1024,18 @@ extension ScriptExt on Script {
   /// be scanned out of the content text; it is now persisted at store time.
   bool get isCompatibleWithFluxora => compatible;
 
+  Future<Script> refreshCompatibility() async {
+    if (compatible) return this;
+    try {
+      if (_declaresCustomOptions(await readContent())) {
+        return copyWith(compatible: true);
+      }
+    } on FileSystemException {
+      // The next execution reports a missing or unreadable script.
+    }
+    return this;
+  }
+
   /// Content lives in a side file once stored. Inline content — legacy configs
   /// that have not been migrated yet — still takes precedence.
   Future<String> readContent() async {
@@ -912,16 +1049,11 @@ extension ScriptExt on Script {
   /// crash mid-write can never leave a half-written script behind. The config
   /// only keeps the digest afterwards.
   Future<Script> writeContent(String value) async {
-    final path = await appPath.getScriptPath(id);
-    final temp = File('$path.${DateTime.now().microsecondsSinceEpoch}.tmp');
-    await temp.parent.create(recursive: true);
-    await temp.writeAsString(value, flush: true);
-    await temp.rename(path);
-    final head = value.length > 2000 ? value.substring(0, 2000) : value;
+    await writeTextAtomically(File(await appPath.getScriptPath(id)), value);
     return copyWith(
       content: '',
       digest: value.toMd5(),
-      compatible: head.contains('Compatible_With_Fluxora'),
+      compatible: _declaresCustomOptions(value),
       volatile: volatileScriptPattern.hasMatch(value),
     );
   }
@@ -931,5 +1063,11 @@ extension ScriptExt on Script {
     if (await file.exists()) {
       await file.delete();
     }
+  }
+
+  bool _declaresCustomOptions(String value) {
+    return value.contains('Compatible_With_Fluxora') ||
+        value.contains('Compatible_With_Bettbox') ||
+        RegExp(r'\bruleOptionsEnable\s*(?:=|:)').hasMatch(value);
   }
 }

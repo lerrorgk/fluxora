@@ -11,6 +11,8 @@ import 'package:fluxora/models/models.dart';
 import 'package:fluxora/providers/providers.dart';
 import 'package:fluxora/state.dart';
 import 'package:fluxora/widgets/aurora_navigation_rail.dart';
+import 'package:fluxora/widgets/glass_surface.dart';
+import 'package:fluxora/widgets/liquid_backdrop.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -57,11 +59,17 @@ void main() {
     double scale = 1,
     double width = 1200,
     double height = 800,
+    FluxoraSurfaceStyle surfaceStyle = FluxoraSurfaceStyle.hybrid,
   }) async {
     tester.view.physicalSize = Size(width, height);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
+    globalState.config = globalState.config.copyWith(
+      themeProps: globalState.config.themeProps.copyWith(
+        surfaceStyle: surfaceStyle,
+      ),
+    );
     final container = ProviderContainer(
       overrides: [
         navigationStateProvider.overrideWith((ref) {
@@ -98,9 +106,12 @@ void main() {
             GlobalWidgetsLocalizations.delegate,
           ],
           supportedLocales: AppLocalizations.delegate.supportedLocales,
-          theme: ThemeData(
-            fontFamily: 'HarmonyOS_Sans',
-            colorScheme: container.read(genColorSchemeProvider(brightness)),
+          theme: fluxoraMaterialTheme(
+            ThemeData(
+              fontFamily: 'HarmonyOS_Sans',
+              colorScheme: container.read(genColorSchemeProvider(brightness)),
+            ),
+            surfaceStyle,
           ),
           home: Builder(
             builder: (context) => MediaQuery(
@@ -184,6 +195,31 @@ void main() {
     },
   );
 
+  testWidgets('desktop navigation fills the available top aligned surface', (
+    tester,
+  ) async {
+    await pumpSidebar(tester);
+
+    final rail = find.byType(AuroraNavigationRail);
+    expect(tester.getTopLeft(rail).dy, lessThan(80));
+    expect(
+      tester.getSize(rail).height,
+      greaterThan(700),
+      reason: 'the sidebar panel should span the available desktop height',
+    );
+    expect(
+      find.descendant(of: rail, matching: getToggle()),
+      findsOneWidget,
+      reason: 'the brand and the sidebar control share one navigation surface',
+    );
+
+    await tester.tap(getToggle());
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(rail).dy, lessThan(80));
+    expect(tester.getSize(rail).height, greaterThan(700));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'collapsed destinations have tooltips, accessible names and real routes',
     (tester) async {
@@ -216,6 +252,36 @@ void main() {
   );
 
   testWidgets(
+    'collapsed rail centers each fixed-width item inside the sidebar',
+    (tester) async {
+      final container = await pumpSidebar(tester);
+      await tester.tap(getToggle());
+      await tester.pumpAndSettle();
+
+      final sidebar = tester.getRect(getSidebar());
+      final itemCount = container
+          .read(navigationStateProvider)
+          .navigationItems
+          .length;
+      for (var index = 0; index < itemCount; index++) {
+        final item = find.byKey(ValueKey('aurora-rail-destination-$index'));
+        final pill = find.descendant(
+          of: item,
+          matching: find.byKey(const ValueKey('aurora-collapsed-pill')),
+        );
+        expect(pill, findsOneWidget);
+        final rect = tester.getRect(pill);
+        expect(rect.width, 48);
+        expect(rect.left, greaterThanOrEqualTo(sidebar.left));
+        expect(rect.right, lessThanOrEqualTo(sidebar.right));
+        expect(rect.center.dx, closeTo(sidebar.center.dx, .5));
+      }
+      expect(find.byKey(const ValueKey('aurora-rail-accent')), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'narrow window temporarily folds without changing saved preference',
     (tester) async {
       final container = await pumpSidebar(tester);
@@ -237,7 +303,121 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('desktop rail keeps a static glass panel across themes and widths', (
+    tester,
+  ) async {
+    for (final brightness in Brightness.values) {
+      await tester.pumpWidget(const SizedBox());
+      globalState.config = globalState.config.copyWith(
+        appSetting: globalState.config.appSetting.copyWith(showLabel: true),
+      );
+      final container = await pumpSidebar(
+        tester,
+        brightness: brightness,
+        surfaceStyle: FluxoraSurfaceStyle.liquid,
+      );
+      for (final collapsed in [false, true]) {
+        if (collapsed) {
+          await tester.tap(getToggle());
+          await tester.pumpAndSettle();
+        }
+        expect(
+          find.descendant(
+            of: getSidebar(),
+            matching: find.byType(GlassSurface),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: getSidebar(),
+            matching: find.byType(LiquidBackdrop),
+          ),
+          findsNothing,
+          reason:
+              'the full-height rail uses a static panel to avoid a large blur',
+        );
+        expect(
+          find.descendant(
+            of: getSidebar(),
+            matching: find.byType(BackdropFilter),
+          ),
+          findsNothing,
+        );
+        expect(tester.takeException(), isNull);
+        final boundary = tester.renderObject<RenderRepaintBoundary>(
+          find.byKey(const ValueKey('sidebar-capture')),
+        );
+        await tester.runAsync(() async {
+          final screenshot = await boundary.toImage();
+          final bytes = await screenshot.toByteData(
+            format: ui.ImageByteFormat.png,
+          );
+          final file = File(
+            'build/sidebar_navigation/liquid_${brightness.name}_${collapsed ? 'collapsed' : 'expanded'}.png',
+          );
+          file.parent.createSync(recursive: true);
+          file.writeAsBytesSync(bytes!.buffer.asUint8List());
+          screenshot.dispose();
+        });
+      }
+      expect(container.read(appSettingProvider).showLabel, isFalse);
+    }
+  });
+
   for (final brightness in Brightness.values) {
+    testWidgets(
+      'initialization keeps the sidebar clear and usable in $brightness',
+      (tester) async {
+        final container = await pumpSidebar(tester, brightness: brightness);
+        container.read(loadingProvider.notifier).value = true;
+        await tester.pump();
+
+        for (final collapsed in [false, true]) {
+          if (collapsed) {
+            await tester.tap(getToggle());
+            await tester.pump(const Duration(milliseconds: 400));
+          }
+          expect(container.read(loadingProvider), isTrue);
+          expect(tester.getSize(getSidebar()).width, collapsed ? 68 : 208);
+          expect(
+            find.descendant(
+              of: getSidebar(),
+              matching: find.byType(LinearProgressIndicator),
+            ),
+            findsNothing,
+            reason: 'initialization must not paint over the navigation items',
+          );
+          await tester.tap(find.byIcon(Icons.folder_open_outlined));
+          await tester.pump(const Duration(milliseconds: 400));
+          expect(controller.pages.last, PageLabel.profiles);
+          expect(tester.takeException(), isNull);
+
+          if (const bool.fromEnvironment('SIDEBAR_CAPTURE')) {
+            final boundary = tester.renderObject<RenderRepaintBoundary>(
+              find.byKey(const ValueKey('sidebar-capture')),
+            );
+            await tester.runAsync(() async {
+              final screenshot = await boundary.toImage();
+              final bytes = await screenshot.toByteData(
+                format: ui.ImageByteFormat.png,
+              );
+              final file = File(
+                'build/sidebar_navigation/initializing_${brightness.name}_${collapsed ? 'collapsed' : 'expanded'}.png',
+              );
+              file.parent.createSync(recursive: true);
+              file.writeAsBytesSync(bytes!.buffer.asUint8List());
+              screenshot.dispose();
+            });
+          }
+        }
+        container.read(loadingProvider.notifier).value = false;
+        await tester.pumpAndSettle();
+        expect(tester.getSize(getSidebar()).width, 68);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
     testWidgets('both widths fit short windows and 200% text in $brightness', (
       tester,
     ) async {
@@ -287,6 +467,27 @@ void main() {
       }
     }
   }, skip: !const bool.fromEnvironment('SIDEBAR_CAPTURE'));
+
+  testWidgets('reduced motion removes the rail selection color transition', (
+    tester,
+  ) async {
+    await pumpSidebar(tester, reduce: true);
+    final selected = find.byKey(const ValueKey('aurora-rail-destination-0'));
+    final itemMaterial = tester.widget<Material>(
+      find.descendant(of: selected, matching: find.byType(Material)).first,
+    );
+    final selectedScale = find.descendant(
+      of: selected,
+      matching: find.byType(AnimatedScale),
+    );
+
+    expect(itemMaterial.animationDuration, Duration.zero);
+    expect(
+      tester.widget<AnimatedScale>(selectedScale.first).duration,
+      Duration.zero,
+    );
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _PageCounter extends StatefulWidget {

@@ -5,6 +5,7 @@ import android.os.Looper
 import android.util.Log
 import io.fluxora.app.GlobalState
 import io.fluxora.app.RunState
+import io.fluxora.app.SessionLifecycle
 import io.fluxora.app.models.VpnOptions
 import com.google.gson.Gson
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -60,19 +61,18 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         when (call.method) {
             "startVpn" -> handleStartVpn(call, result)
             "stopVpn" -> {
-                VpnPlugin.handleStop(force = true)
-                result.success(true)
+                SessionLifecycle.explicitStop("dart_disconnect")
+                VpnPlugin.completeStop(VpnPlugin.handleStop(force = true), result)
             }
             "smartStop" -> {
-                VpnPlugin.handleSmartStop()
-                result.success(true)
+                VpnPlugin.completeStop(VpnPlugin.handleSmartStop(), result)
             }
             "getNetworkInfo" -> result.success(VpnPlugin.getNetworkInfo())
+            "getPrivateDnsServerName" -> result.success(VpnPlugin.getPrivateDnsServerName())
             "smartResume" -> {
                 val data = call.argument<String>("data")
                 val options = gson.fromJson(data, VpnOptions::class.java)
-                VpnPlugin.handleSmartResume(options)
-                result.success(true)
+                result.success(VpnPlugin.handleSmartResume(options))
             }
             "setSmartStopped" -> {
                 GlobalState.isSmartStopped = call.argument<Boolean>("value") ?: false
@@ -92,6 +92,8 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             }
             "isServiceEngineRunning" -> result.success(GlobalState.isServiceEngineRunning())
             "status" -> result.success(VpnPlugin.getStatus())
+            "runState" -> result.success(GlobalState.currentRunState.name)
+            "automaticStartAllowed" -> result.success(SessionLifecycle.automaticStartAllowed())
             "reconnectIpc" -> {
                 GlobalState.reconnectIpc()
                 result.success(true)

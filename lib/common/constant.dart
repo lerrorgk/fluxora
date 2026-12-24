@@ -27,14 +27,13 @@ const minTextScale = 0.8;
 /// re-seeds a `null` locale with the concrete system locale on every launch, so
 /// an explicit "Default" choice would not survive a restart.
 const systemLocaleValue = 'system';
-final baseInfoEdgeInsets = EdgeInsets.symmetric(
-  vertical: 16.ap,
-  horizontal: 16.ap,
-);
+// Keep card spacing stable; larger text needs the available content area.
+const baseInfoEdgeInsets = EdgeInsets.all(FluxoraSpacing.lg);
 
 final defaultTextScaleFactor =
     WidgetsBinding.instance.platformDispatcher.textScaleFactor;
 const httpTimeoutDuration = Duration(milliseconds: 5000);
+const delayTestTimeout = Duration(seconds: 10);
 // Native core/common.go has 50 delay workers; queue before starting IPC deadlines.
 const maxConcurrentDelayTests = 50;
 const moreDuration = Duration(milliseconds: 100);
@@ -137,14 +136,14 @@ double getFloatingBottomBarFABReserveHeight(BuildContext context) {
   return _bottomBarReserveFloor - min(viewBottom, 12.0);
 }
 
-const defaultTestUrl = 'https://www.apple.com/library/test/success.html';
+const defaultTestUrl = 'https://cp.cloudflare.com/generate_204';
 
 // Preset test URLs
 const presetTestUrls = [
   'https://g.cn/generate_204',
   'https://www.gstatic.com/generate_204',
   'https://www.google.com/generate_204',
-  'https://cp.cloudflare.com/generate_204',
+  defaultTestUrl,
   'https://www.apple.com/library/test/success.html',
 ];
 
@@ -161,22 +160,11 @@ const presetNtpServers = [
 // Network detection URL (primary IP source)
 // Default must match the previous hardcoded primary source so that
 // behavior is unchanged when the user never configures this.
-/// Whether the title-bar start switch is shown by default on this platform.
-///
-/// Android TV always showed it. A phone now does too: the Hero sits at the top
-/// of the dashboard grid, but the title-bar switch is the one control that stays
-/// reachable **without scrolling** — which is the whole point of having it.
-/// Desktop keeps it off, where the tray and the prominent Hero already cover it.
-///
-/// Extracted so the platform rule is unit-testable via `system.platformOverride`
-/// instead of living inline in `GlobalState`'s constructor.
-bool defaultShowStartSwitch({required bool isAndroidTV}) =>
-    isAndroidTV || system.isAndroid;
-
-const defaultNetworkDetectionUrl = 'http://ip-api.com/json/?lang=zh-CN';
+const defaultNetworkDetectionUrl = 'https://my.ippure.com/v1/info';
 
 // Preset network detection URLs (deduped from the existing built-in sources)
 const presetNetworkDetectionUrls = [
+  defaultNetworkDetectionUrl,
   'http://ip-api.com/json/?lang=zh-CN',
   'http://ip-api.com/json',
   'https://get.geojs.io/v1/ip/geo.json',

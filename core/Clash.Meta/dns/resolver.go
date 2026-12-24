@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/arc"
@@ -12,6 +13,7 @@ import (
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/trie"
 	C "github.com/metacubex/mihomo/constant"
+	icontext "github.com/metacubex/mihomo/context"
 	"github.com/metacubex/mihomo/log"
 
 	D "github.com/miekg/dns"
@@ -44,10 +46,13 @@ type Resolver struct {
 	fallbackDomainFilters []C.DomainMatcher
 	fallbackIPFilters     []C.IpMatcher
 	fallbackLazyQuery     bool
+	resetMu               sync.RWMutex
+	generation            uint64
 	group                 singleflight.Group[*D.Msg]
 	cache                 dnsCache
 	policy                []dnsPolicy
-	defaultResolver       *Resolver
+	resetClients          []dnsClient
+	resetPeers            []*Resolver
 }
 
 func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
@@ -74,37 +79,58 @@ func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []
 	return ip, nil
 }
 
-func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr, err error) {
-	ch := make(chan []netip.Addr, 1)
-	go func() {
-		defer close(ch)
-		ip, err := r.lookupIP(ctx, host, D.TypeAAAA)
-		if err != nil {
-			return
+func (r *Resolver) LookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type answer struct {
+		kind uint16
+		ips  []netip.Addr
+	}
+	answers := make(chan answer, 2)
+	for _, kind := range []uint16{D.TypeA, D.TypeAAAA} {
+		go func(kind uint16) {
+			ips, _ := r.lookupIP(ctx, host, kind)
+			answers <- answer{kind: kind, ips: ips}
+		}(kind)
+	}
+	var ipv4, ipv6 []netip.Addr
+	var waitOther *time.Timer
+	var wait <-chan time.Time
+	defer func() {
+		if waitOther != nil {
+			waitOther.Stop()
 		}
-
-		ch <- ip
 	}()
-
-	ips, err = r.lookupIP(ctx, host, D.TypeA)
-	var waitIPv6 *time.Timer
-	if r != nil && r.ipv6Timeout > 0 {
-		waitIPv6 = time.NewTimer(r.ipv6Timeout)
-	} else {
-		waitIPv6 = time.NewTimer(100 * time.Millisecond)
-	}
-	defer waitIPv6.Stop()
-	select {
-	case ipv6s, open := <-ch:
-		if !open && err != nil {
-			return nil, resolver.ErrIPNotFound
+	for remaining := 2; remaining > 0; {
+		select {
+		case result := <-answers:
+			remaining--
+			if result.kind == D.TypeA {
+				ipv4 = result.ips
+			} else {
+				ipv6 = result.ips
+			}
+			// Bound the wait after either family succeeds. Waiting for A first
+			// strands a usable IPv6 connection for the full upstream DNS timeout.
+			if len(result.ips) > 0 && remaining > 0 && waitOther == nil {
+				budget := 100 * time.Millisecond
+				if r != nil && r.ipv6Timeout > 0 {
+					budget = r.ipv6Timeout
+				}
+				waitOther = time.NewTimer(budget)
+				wait = waitOther.C
+			}
+		case <-wait:
+			return append(ipv4, ipv6...), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		ips = append(ips, ipv6s...)
-	case <-waitIPv6.C:
-		// wait ipv6 result
 	}
-
-	return ips, nil
+	if len(ipv4)+len(ipv6) == 0 {
+		return nil, resolver.ErrIPNotFound
+	}
+	return append(ipv4, ipv6...), nil
 }
 
 // LookupIPv4 request with TypeA
@@ -167,6 +193,9 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	q := m.Question[0]
 	domain := msgToDomain(m)
 	msg, expireTime, hit := getMsgFromCache(r.cache, q)
+	if dnsContext, ok := ctx.(*icontext.DNSContext); ok {
+		dnsContext.SetCacheHit(hit)
+	}
 	if hit {
 		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
 		now := time.Now()
@@ -186,6 +215,8 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
 	q := m.Question[0]
 
+	r.resetMu.RLock()
+	generation := r.generation
 	retryNum := 0
 	retryMax := 3
 	fn := func() (result *D.Msg, err error) {
@@ -202,7 +233,12 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 			}
 
 			if cache {
-				putMsgToCache(r.cache, q, result)
+				// A detached lookup can still finish after a network change.
+				r.resetMu.RLock()
+				if generation == r.generation {
+					putMsgToCache(r.cache, q, result)
+				}
+				r.resetMu.RUnlock()
 			}
 		}()
 
@@ -220,7 +256,9 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 		return
 	}
 
-	ch := r.group.DoChan(q.String(), fn)
+	key := q.String()
+	ch := r.group.DoChan(key, fn)
+	r.resetMu.RUnlock()
 
 	var result singleflight.Result[*D.Msg]
 
@@ -236,7 +274,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 				result := <-ch
 				ret, err, shared := result.Val, result.Err, result.Shared
 				if err != nil && !shared && ret.Opcode < retryMax { // retry
-					r.group.DoChan(q.String(), fn)
+					r.retryLookup(generation, key, fn)
 				}
 			}()
 			return nil, ctx.Err()
@@ -245,7 +283,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 
 	ret, err, shared := result.Val, result.Err, result.Shared
 	if err != nil && !shared && ret.Opcode < retryMax { // retry
-		r.group.DoChan(q.String(), fn)
+		r.retryLookup(generation, key, fn)
 	}
 
 	if err == nil {
@@ -256,6 +294,14 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 	}
 
 	return
+}
+
+func (r *Resolver) retryLookup(generation uint64, key string, fn func() (*D.Msg, error)) {
+	r.resetMu.RLock()
+	if generation == r.generation {
+		r.group.DoChan(key, fn)
+	}
+	r.resetMu.RUnlock()
 }
 
 func (r *Resolver) matchPolicy(m *D.Msg) []dnsClient {
@@ -396,17 +442,32 @@ func (r *Resolver) ClearCache() {
 	}
 }
 
+func (r *Resolver) resetLookups() {
+	if r == nil {
+		return
+	}
+	r.resetMu.Lock()
+	r.generation++
+	r.group.Reset()
+	r.resetMu.Unlock()
+}
+
 func (r *Resolver) ResetConnection() {
 	if r != nil {
-		for _, c := range r.main {
+		// All resolvers share transports but have independent in-flight queries.
+		reset := func() {
+			r.resetLookups()
+			for _, peer := range r.resetPeers {
+				if peer != r {
+					peer.resetLookups()
+				}
+			}
+		}
+		reset()
+		for _, c := range r.resetClients {
 			c.ResetConnection()
 		}
-		for _, c := range r.fallback {
-			c.ResetConnection()
-		}
-		if dr := r.defaultResolver; dr != nil {
-			dr.ResetConnection()
-		}
+		reset()
 	}
 }
 
@@ -509,17 +570,13 @@ func (rs Resolvers) ClearCache() {
 	rs.DirectResolver.ClearCache()
 }
 
-func (rs Resolvers) ResetConnection() {
-	rs.Resolver.ResetConnection()
-	rs.ProxyResolver.ResetConnection()
-	rs.DirectResolver.ResetConnection()
-}
-
 func NewResolverFromClient(client dnsClient) *Resolver {
+	clients := []dnsClient{client}
 	return &Resolver{
-		ipv6:  true,
-		main:  []dnsClient{client},
-		cache: Config{}.newCache(),
+		ipv6:         true,
+		main:         clients,
+		cache:        Config{}.newCache(),
+		resetClients: clients,
 	}
 }
 
@@ -529,6 +586,8 @@ func NewResolver(config Config) (rs Resolvers) {
 		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
 	}
+	// Keep a single reset list for all transports, including policy-only clients.
+	resetClients := append([]dnsClient(nil), defaultResolver.main...)
 
 	var nameServerCache []struct {
 		NameServer
@@ -555,6 +614,7 @@ func NewResolver(config Config) (rs Resolvers) {
 					continue
 				}
 				dc = built[0]
+				resetClients = append(resetClients, dc)
 			}
 			nameServerCache = append(nameServerCache, struct {
 				NameServer
@@ -601,7 +661,6 @@ func NewResolver(config Config) (rs Resolvers) {
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
 		policy:      makePolicy(config.Policy),
 	}
-	r.defaultResolver = defaultResolver
 	rs.Resolver = r
 
 	if len(config.ProxyServer) != 0 {
@@ -633,6 +692,13 @@ func NewResolver(config Config) (rs Resolvers) {
 		r.fallbackLazyQuery = config.FallbackLazyQuery
 	}
 
+	peers := []*Resolver{rs.Resolver, rs.ProxyResolver, rs.DirectResolver, defaultResolver}
+	for _, r := range peers {
+		if r != nil {
+			r.resetPeers = peers
+			r.resetClients = resetClients
+		}
+	}
 	return
 }
 

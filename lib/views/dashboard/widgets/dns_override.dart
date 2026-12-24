@@ -55,6 +55,17 @@ class DnsOverride extends StatelessWidget {
               return AdaptiveSheetScaffold(
                 type: type,
                 title: 'DNS',
+                actions: [
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: FluxoraActionCapsule(
+                      children: [
+                        const DnsConfigEditorButton(),
+                        if (type != SheetType.page) const CloseButton(),
+                      ],
+                    ),
+                  ),
+                ],
                 body: const DnsListView(),
               );
             },
@@ -75,7 +86,7 @@ class DnsOverride extends StatelessWidget {
                 flex: 1,
                 child: TooltipText(
                   text: Text(
-                    appLocalizations.override,
+                    context.l10n.override,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(

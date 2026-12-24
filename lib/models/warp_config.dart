@@ -1,15 +1,27 @@
+import 'package:fluxora/common/app_localizations.dart';
 import 'dart:convert';
+import 'dart:io';
+import 'package:fluxora/common/provider_route_nodes.dart';
+import 'package:fluxora/services/runtime_config_patch.dart';
 import 'package:fluxora/common/curve25519.dart';
 
+import 'chain_proxy.dart';
+
 enum WarpMode {
-  googleAndAi('智能防送中与 AI 解锁 (推荐)', '针对 Google、OpenAI、Claude、Gemini 等平台套 WARP 出口，其余保持机场原生高速'),
-  all('全局接管模式', '所有代理出站流量全部经过 WARP 进行二次封装，隐藏真实机场落地 IP'),
-  custom('自定义规则分流', '根据指定域名或 IP 规则决定是否通过 WARP 出口');
+  googleAndAi,
+  all,
+  custom;
 
-  final String label;
-  final String description;
-
-  const WarpMode(this.label, this.description);
+  String get label => switch (this) {
+    googleAndAi => appLocalizations.warpModeSmart,
+    all => appLocalizations.warpModeAll,
+    custom => appLocalizations.warpModeCustom,
+  };
+  String get description => switch (this) {
+    googleAndAi => appLocalizations.warpModeSmartDesc,
+    all => appLocalizations.warpModeAllDesc,
+    custom => appLocalizations.warpModeCustomDesc,
+  };
 
   static WarpMode fromString(String? val) {
     if (val == null) return WarpMode.googleAndAi;
@@ -23,17 +35,25 @@ enum WarpMode {
 }
 
 enum WarpRoutingMode {
-  warpOverProxy('通过代理路由 WARP', '通过代理路由 WARP (推荐: 机场套 WARP 出口，防送中、解锁流媒体与 AI)'),
-  proxyOverWarp('通过 WARP 路由代理', '通过 WARP 路由代理 (WARP 作为前置跳板连通被封锁的节点)');
+  direct,
+  warpOverProxy,
+  proxyOverWarp;
 
-  final String label;
-  final String description;
-
-  const WarpRoutingMode(this.label, this.description);
+  String get label => switch (this) {
+    direct => appLocalizations.uiDirectWARP,
+    warpOverProxy => appLocalizations.warpRouteWarpOverProxy,
+    proxyOverWarp => appLocalizations.warpRouteProxyOverWarp,
+  };
+  String get description => switch (this) {
+    direct => appLocalizations.domainWarpDirectHint,
+    warpOverProxy => appLocalizations.warpStr72,
+    proxyOverWarp => appLocalizations.warpStr71,
+  };
 
   static WarpRoutingMode fromString(String? val) {
     if (val == null) return WarpRoutingMode.warpOverProxy;
     final lower = val.toLowerCase().trim();
+    if (lower == 'direct') return WarpRoutingMode.direct;
     if (lower.contains('proxy_over_warp') ||
         lower.contains('proxyoverwarp') ||
         lower.contains('warp_as_entry') ||
@@ -62,7 +82,9 @@ class WarpConfig {
 
   final bool enable;
   final String proxyName;
+  final bool createDedicatedGroup;
   final String dedicatedGroupName;
+  final Map<String, List<String>> injectionGroupsByProfile;
   final String privateKey;
   final String publicKey;
   final String peerPublicKey;
@@ -75,6 +97,7 @@ class WarpConfig {
   final int mtu;
   final bool udp;
   final bool remoteDnsResolve;
+  final bool handshakeCompatibility;
   final String defaultDialerProxy;
   final WarpRoutingMode routingMode;
   final WarpMode mode;
@@ -91,7 +114,9 @@ class WarpConfig {
   const WarpConfig({
     this.enable = false,
     this.proxyName = defaultProxyName,
+    this.createDedicatedGroup = true,
     this.dedicatedGroupName = defaultDedicatedGroupName,
+    this.injectionGroupsByProfile = const {},
     this.privateKey = '',
     this.publicKey = '',
     this.peerPublicKey = defaultPeerPublicKey,
@@ -104,6 +129,7 @@ class WarpConfig {
     this.mtu = 1280,
     this.udp = true,
     this.remoteDnsResolve = true,
+    this.handshakeCompatibility = true,
     this.defaultDialerProxy = '',
     this.routingMode = WarpRoutingMode.warpOverProxy,
     this.mode = WarpMode.googleAndAi,
@@ -117,6 +143,125 @@ class WarpConfig {
     this.noiseDelay = '10-30',
     this.customRules = const [],
   });
+
+  String get _exitName => dedicatedGroupName.trim().isEmpty
+      ? defaultDedicatedGroupName
+      : dedicatedGroupName.trim();
+
+  String? get exitGroupName =>
+      createDedicatedGroup && routingMode != WarpRoutingMode.proxyOverWarp
+      ? _exitName
+      : null;
+
+  String get ruleTarget => exitGroupName ?? proxyName;
+
+  bool get hasRegisteredIdentity =>
+      privateKey.isNotEmpty &&
+      publicKey.isNotEmpty &&
+      accountId.isNotEmpty &&
+      accountToken.isNotEmpty;
+
+  /// Cloudflare returns device data at the top level; some API gateways wrap it.
+  /// Validate the complete identity before replacing the currently usable one.
+  WarpConfig withRegistration(Map<String, dynamic> response) {
+    final result = response['result'] is Map
+        ? response['result'] as Map
+        : response;
+    final id = result['id'];
+    final token = result['token'];
+    if (response['success'] == false ||
+        id is! String ||
+        id.isEmpty ||
+        token is! String ||
+        token.isEmpty ||
+        result['config'] is! Map) {
+      throw const FormatException('Incomplete WARP registration');
+    }
+    final config = result['config'] as Map;
+    final peers = config['peers'];
+    if (peers is! List || peers.isEmpty || peers.first is! Map) {
+      throw const FormatException('Missing WARP peer');
+    }
+    final peer = peers.first as Map;
+    final key = peer['public_key'];
+    final clientId = config['client_id'];
+    List<int> decodeKey(Object? value, int size) {
+      try {
+        final bytes = base64Decode(value is String ? value : '');
+        if (bytes.length == size) return bytes;
+      } catch (_) {}
+      throw const FormatException('Invalid WARP identity');
+    }
+
+    final peerKey = base64Encode(decodeKey(key, 32));
+    final clientBytes = decodeKey(clientId, 3);
+    final addresses = (config['interface'] as Map?)?['addresses'] as Map?;
+    String address(Object? value, InternetAddressType type) {
+      if (value == null || value == '') return '';
+      final text = value.toString().split('/').first;
+      final parsed = InternetAddress.tryParse(text);
+      if (parsed == null ||
+          parsed.type != type ||
+          parsed.isLoopback ||
+          parsed.isLinkLocal ||
+          parsed.address == '0.0.0.0' ||
+          parsed.address == '::') {
+        throw const FormatException('Invalid WARP interface address');
+      }
+      return '${parsed.address}/${type == InternetAddressType.IPv4 ? 32 : 128}';
+    }
+
+    final v4 = address(addresses?['v4'], InternetAddressType.IPv4);
+    final v6 = address(addresses?['v6'], InternetAddressType.IPv6);
+    if (v4.isEmpty && v6.isEmpty) {
+      throw const FormatException('Missing WARP interface address');
+    }
+    final endpoint = peer['endpoint'] as Map? ?? const {};
+    (String, int) hostPort(Object? value) {
+      if (value is! String || value.trim().isEmpty) return ('', 0);
+      final uri = Uri.tryParse('udp://${value.trim()}');
+      if (uri == null ||
+          uri.host.isEmpty ||
+          uri.userInfo.isNotEmpty ||
+          uri.path.isNotEmpty) {
+        return ('', 0);
+      }
+      return (uri.host, uri.hasPort ? uri.port : 0);
+    }
+
+    final endpointV4 = hostPort(endpoint['v4']);
+    final endpointHost = hostPort(endpoint['host']);
+    final apiServer =
+        InternetAddress.tryParse(endpointV4.$1)?.type ==
+            InternetAddressType.IPv4
+        ? endpointV4.$1
+        : endpointHost.$1;
+    bool validPort(int value) => value > 0 && value <= 65535;
+    final ports = [
+      endpointV4.$2,
+      endpointHost.$2,
+      ...?((endpoint['ports'] as List?)?.whereType<int>()),
+    ];
+    final apiPort = ports.where(validPort).firstOrNull ?? defaultPort;
+    final useApiEndpoint =
+        server.isEmpty || server == defaultEndpoint || server == 'auto';
+    return copyWith(
+      accountId: id,
+      accountToken: token,
+      accountType:
+          (result['account'] as Map?)?['account_type']?.toString() ?? 'free',
+      peerPublicKey: peerKey,
+      reserved: clientBytes,
+      ip: v4,
+      ipv6: v6,
+      server: useApiEndpoint
+          ? (apiServer.isEmpty ? 'engage.cloudflareclient.com' : apiServer)
+          : server,
+      port: useApiEndpoint && (port <= 0 || port == defaultPort)
+          ? apiPort
+          : port,
+    );
+  }
 
   /// The effective endpoint server hostname / IP address
   String get effectiveServer {
@@ -157,7 +302,9 @@ class WarpConfig {
   WarpConfig copyWith({
     bool? enable,
     String? proxyName,
+    bool? createDedicatedGroup,
     String? dedicatedGroupName,
+    Map<String, List<String>>? injectionGroupsByProfile,
     String? privateKey,
     String? publicKey,
     String? peerPublicKey,
@@ -170,6 +317,7 @@ class WarpConfig {
     int? mtu,
     bool? udp,
     bool? remoteDnsResolve,
+    bool? handshakeCompatibility,
     String? defaultDialerProxy,
     WarpRoutingMode? routingMode,
     WarpMode? mode,
@@ -186,7 +334,10 @@ class WarpConfig {
     return WarpConfig(
       enable: enable ?? this.enable,
       proxyName: proxyName ?? this.proxyName,
+      createDedicatedGroup: createDedicatedGroup ?? this.createDedicatedGroup,
       dedicatedGroupName: dedicatedGroupName ?? this.dedicatedGroupName,
+      injectionGroupsByProfile:
+          injectionGroupsByProfile ?? this.injectionGroupsByProfile,
       privateKey: privateKey ?? this.privateKey,
       publicKey: publicKey ?? this.publicKey,
       peerPublicKey: peerPublicKey ?? this.peerPublicKey,
@@ -199,6 +350,8 @@ class WarpConfig {
       mtu: mtu ?? this.mtu,
       udp: udp ?? this.udp,
       remoteDnsResolve: remoteDnsResolve ?? this.remoteDnsResolve,
+      handshakeCompatibility:
+          handshakeCompatibility ?? this.handshakeCompatibility,
       defaultDialerProxy: defaultDialerProxy ?? this.defaultDialerProxy,
       routingMode: routingMode ?? this.routingMode,
       mode: mode ?? this.mode,
@@ -218,7 +371,10 @@ class WarpConfig {
     return {
       'enable': enable,
       'proxyName': proxyName,
+      'createDedicatedGroup': createDedicatedGroup,
       'dedicatedGroupName': dedicatedGroupName,
+      if (injectionGroupsByProfile.isNotEmpty)
+        'injectionGroupsByProfile': injectionGroupsByProfile,
       'privateKey': privateKey,
       'publicKey': publicKey,
       'peerPublicKey': peerPublicKey,
@@ -231,6 +387,7 @@ class WarpConfig {
       'mtu': mtu,
       'udp': udp,
       'remoteDnsResolve': remoteDnsResolve,
+      'handshakeCompatibility': handshakeCompatibility,
       'defaultDialerProxy': defaultDialerProxy,
       'routingMode': routingMode.name,
       'mode': mode.name,
@@ -257,8 +414,12 @@ class WarpConfig {
     return WarpConfig(
       enable: json['enable'] == true,
       proxyName: json['proxyName']?.toString() ?? defaultProxyName,
+      createDedicatedGroup: json['createDedicatedGroup'] != false,
       dedicatedGroupName:
           json['dedicatedGroupName']?.toString() ?? defaultDedicatedGroupName,
+      injectionGroupsByProfile: parseInjectionGroups(
+        json['injectionGroupsByProfile'],
+      ),
       privateKey: json['privateKey']?.toString() ?? '',
       publicKey: json['publicKey']?.toString() ?? '',
       peerPublicKey: json['peerPublicKey']?.toString() ?? defaultPeerPublicKey,
@@ -275,6 +436,7 @@ class WarpConfig {
           : int.tryParse(json['mtu']?.toString() ?? '') ?? 1280,
       udp: json['udp'] != false,
       remoteDnsResolve: json['remoteDnsResolve'] != false,
+      handshakeCompatibility: json['handshakeCompatibility'] != false,
       defaultDialerProxy: json['defaultDialerProxy']?.toString() ?? '',
       routingMode: WarpRoutingMode.fromString(json['routingMode']?.toString()),
       mode: WarpMode.fromString(json['mode']?.toString()),
@@ -293,48 +455,13 @@ class WarpConfig {
   }
 
   /// Builds the Mihomo (Clash.Meta) WireGuard proxy map with dialer-proxy
-  /// Removes everything this config injected into a raw clash config.
-  ///
-  /// Names are the only handle we have: the injected nodes are plain maps in a
-  /// list that also holds the user's own proxies, so removal has to be by name.
-  void _removeWarpArtifacts(Map<String, dynamic> rawConfig) {
-    final names = <String>{
-      proxyName,
-      '✈️ WARP跳板',
-      dedicatedGroupName.trim().isNotEmpty
-          ? dedicatedGroupName.trim()
-          : defaultDedicatedGroupName,
-    };
-
-    final rawProxies = rawConfig['proxies'];
-    if (rawProxies is List) {
-      rawProxies.removeWhere((p) => p is Map && names.contains(p['name']));
-      // Anything still pointing at a removed node would break the same way.
-      for (final p in rawProxies) {
-        if (p is Map && names.contains(p['dialer-proxy'])) {
-          p.remove('dialer-proxy');
-        }
-      }
-    }
-
-    final rawGroups = rawConfig['proxy-groups'];
-    if (rawGroups is List) {
-      rawGroups.removeWhere((g) => g is Map && names.contains(g['name']));
-      for (final g in rawGroups) {
-        if (g is Map && g['proxies'] is List) {
-          (g['proxies'] as List).removeWhere(names.contains);
-        }
-      }
-    }
-  }
-
   Map<String, dynamic> toMihomoProxyMap([String effectiveDialer = '']) {
     final map = <String, dynamic>{
       'name': proxyName,
       'type': 'wireguard',
       'server': effectiveServer,
       'port': effectivePort,
-      'ip': ip.trim().isNotEmpty ? ip.trim() : defaultV4,
+      if (ip.trim().isNotEmpty) 'ip': ip.trim(),
       if (ipv6.trim().isNotEmpty) 'ipv6': ipv6.trim(),
       'private-key': privateKey.trim(),
       'public-key': peerPublicKey.trim().isNotEmpty
@@ -342,6 +469,8 @@ class WarpConfig {
           : defaultPeerPublicKey,
       'reserved': reserved.length == 3 ? reserved : [0, 0, 0],
       'mtu': mtu > 0 ? mtu : 1280,
+      'persistent-keepalive': 25,
+      if (handshakeCompatibility) 'warp-compat': true,
       'udp': udp,
       'remote-dns-resolve': remoteDnsResolve,
       'dns': ['1.1.1.1', '1.0.0.1'],
@@ -355,14 +484,120 @@ class WarpConfig {
     return map;
   }
 
+  // Match Core X ParseRulePayload without rewriting payloads, SUB-RULE
+  // references, or trailing parameters. Keep the editable rules unchanged.
+  String _runtimeRule(String rule) {
+    if (createDedicatedGroup || !rule.contains(_exitName)) return rule;
+    final parts = rule.split(',');
+    final index = switch (parts.first.trim().toUpperCase()) {
+      'SUB-RULE' => -1,
+      'MATCH' => 1,
+      'NOT' ||
+      'OR' ||
+      'AND' ||
+      'DOMAIN-REGEX' ||
+      'PROCESS-NAME-REGEX' ||
+      'PROCESS-PATH-REGEX' => parts.length - 1,
+      _ => 2,
+    };
+    if (index < 1 ||
+        index >= parts.length ||
+        parts[index].trim() != _exitName) {
+      return rule;
+    }
+    parts[index] = proxyName;
+    return parts.join(',');
+  }
+
+  void _routeRegistration(
+    Map<String, dynamic> config,
+    String hop,
+    int protectedCount,
+  ) {
+    final rules = List<dynamic>.from((config['rules'] as List?) ?? const []);
+    final rule = 'DOMAIN,api.cloudflareclient.com,$hop';
+    if (!rules.contains(rule)) {
+      rules.insert(protectedCount.clamp(0, rules.length), rule);
+    }
+    config['rules'] = rules;
+  }
+
+  void _addToSelectors(
+    List<dynamic> groups,
+    Set<String> excluded,
+    Set<String> names,
+    Map providers,
+    Set<String>? injectionGroups,
+  ) {
+    names.addAll(groups.whereType<Map>().map((g) => g['name'].toString()));
+    names.addAll(providers.keys.whereType<String>());
+    final prepend =
+        mode == WarpMode.all && routingMode != WarpRoutingMode.proxyOverWarp;
+    for (final group in groups.whereType<Map>().toList()) {
+      if (group['type'] != 'select' ||
+          group[fixedProviderNodeKey] == true ||
+          excluded.contains(group['name']) ||
+          group['x-fluxora-chain-default'] == true ||
+          group['x-fluxora-warp-default'] == proxyName) {
+        continue;
+      }
+      if (injectionGroups != null &&
+          group['name'] != 'GLOBAL' &&
+          (!isInjectionSelector(group) ||
+              !injectionGroups.contains(group['name']))) {
+        continue;
+      }
+      final members = List<dynamic>.from(
+        (group['proxies'] as List?) ?? const [],
+      );
+      if (!prepend &&
+          members.isEmpty &&
+          (group['use'] is List || group['include-all-providers'] == true)) {
+        members.add(
+          preserveProviderDefault(group, groups, names, warpProxy: proxyName),
+        );
+      }
+      if (!members.contains(proxyName)) {
+        members.insert(prepend ? 0 : members.length, proxyName);
+      }
+      group['proxies'] = members;
+    }
+    separateProviderGroupNames(groups, providers, names);
+  }
+
   /// Injects WARP WireGuard proxy, dedicated group, and anti-redirect rules into Clash rawConfig
-  void applyToClashConfig(Map<String, dynamic> rawConfig) {
+  ///
+  /// [protectedRuleCount] preserves the higher-priority rules already at the front.
+  void applyToClashConfig(
+    Map<String, dynamic> rawConfig, {
+    String? profileId,
+    Map<String, String> injectionLabels = const {},
+    int protectedRuleCount = 0,
+  }) => runtimeConfigPatch.apply(
+    rawConfig,
+    owner: 'warp',
+    inject: enable && privateKey.trim().isNotEmpty
+        ? (config) => _applyToClashConfig(
+            config,
+            injectionGroups: resolveInjectionGroups(
+              injectionGroupsByProfile[profileId],
+              injectionLabels,
+            )?.intersection(runtimeConfigPatch.sourceGroupNames(rawConfig)),
+            protectedRuleCount: protectedRuleCount,
+          )
+        : null,
+  );
+
+  void _applyToClashConfig(
+    Map<String, dynamic> rawConfig, {
+    required Set<String>? injectionGroups,
+    int protectedRuleCount = 0,
+  }) {
     if (!enable || privateKey.trim().isEmpty) {
       // Off means off. A config that still carries the WG outbound - or worse,
       // a dialer-proxy pointing at the hop group - makes mihomo refuse the
       // outbound with "proxyName[...] not found" while the UI claims WARP is
       // disabled. Remove every artefact instead of leaving them behind.
-      _removeWarpArtifacts(rawConfig);
       return;
     }
 
@@ -393,10 +628,6 @@ class WarpConfig {
       }
     }
 
-    // Performance settings for UDP over TCP/Proxy
-    rawConfig['tcp-concurrent'] = true;
-    rawConfig['unified-delay'] = true;
-
     // 2. Ensure proxy-groups
     final rawGroups = rawConfig['proxy-groups'];
     final List<dynamic> groupList = (rawGroups is List)
@@ -404,133 +635,202 @@ class WarpConfig {
         : <dynamic>[];
     rawConfig['proxy-groups'] = groupList;
 
+    final exitGroup = exitGroupName;
+    final generatedNames = {proxyName, ?exitGroup};
+    if (proxyName == exitGroup ||
+        proxiesList.any(
+          (p) => p is Map && generatedNames.contains(p['name']),
+        ) ||
+        groupList.any(
+          (g) =>
+              g is Map &&
+              (generatedNames.contains(g['name']) ||
+                  g['name'] == warpHopGroupName),
+        )) {
+      throw FormatException(appLocalizations.domainWarpNameConflict);
+    }
+
+    // Preserve original membership and ordering before adding a manual exit.
+    final frozenGroups = [
+      for (final group in groupList.whereType<Map>())
+        if (group['name'] is String) group['name'] as String,
+    ];
+
     // Check routingMode:
     // Case A: proxyOverWarp ("通过 WARP 路由代理")
     // Client -> WARP (direct) -> Airport Proxy -> Destination
     if (routingMode == WarpRoutingMode.proxyOverWarp) {
-      // Inject WireGuard proxy with direct connection (no dialer-proxy)
-      proxiesList.removeWhere((p) => p is Map && p['name'] == proxyName);
-      proxiesList.add(toMihomoProxyMap(''));
-
+      // Keep provider refreshes and existing explicit chains. The expression
+      // runs after source overrides, matching the inline-node rule below.
+      for (final provider
+          in ((rawConfig['proxy-providers'] as Map?) ?? const {}).values
+              .whereType<Map>()) {
+        final overrides = Map<String, dynamic>.from(
+          (provider['override'] as Map?) ?? const {},
+        );
+        overrides['override-expr'] = [
+          ...?overrides['override-expr'] as List?,
+          '(select(.["dialer-proxy"] == null or .["dialer-proxy"] == "") | .["dialer-proxy"]) = ${jsonEncode(proxyName)}',
+        ];
+        provider['override'] = overrides;
+      }
       // Set dialer-proxy = proxyName for all airport proxies
       for (final item in proxiesList) {
         if (item is Map && item['name'] != null) {
           final name = item['name'].toString();
-          if (name != proxyName && item['type'] != null) {
+          if (name != proxyName &&
+              !ChainProxyConfig.isShadowNodeName(name) &&
+              item['type'] != null &&
+              (item['dialer-proxy'] == null || item['dialer-proxy'] == '')) {
             item['dialer-proxy'] = proxyName;
           }
         }
       }
-
-      // Add WARP node to general groups if not present
-      for (final group in groupList) {
-        if (group is Map) {
-          final pList = group['proxies'];
-          if (pList is List && !pList.contains(proxyName)) {
-            pList.add(proxyName);
-          }
-        }
-      }
+      // Snapshot after assigning the entry, before adding the selectable exit.
+      freezeProxyGroupIncludes(
+        rawConfig,
+        frozenGroups,
+        rejectEmpty: injectionGroups != null,
+      );
+      proxiesList.removeWhere((p) => p is Map && p['name'] == proxyName);
+      proxiesList.add(toMihomoProxyMap(''));
+      _addToSelectors(
+        groupList,
+        {warpHopGroupName},
+        existingNames,
+        (rawConfig['proxy-providers'] as Map?) ?? const {},
+        injectionGroups,
+      );
+      _routeRegistration(rawConfig, 'DIRECT', protectedRuleCount);
       return;
     }
 
     // Case B: warpOverProxy ("通过代理路由 WARP", default)
     // Client -> Airport Proxy (hop) -> WARP (WireGuard) -> Destination
     const String dedicatedWarpHopGroup = WarpConfig.warpHopGroupName;
-    String configuredHop = defaultDialerProxy.trim();
+    final configuredHop = routingMode == WarpRoutingMode.direct
+        ? 'DIRECT'
+        : defaultDialerProxy.trim();
+    freezeProxyGroupIncludes(rawConfig, [
+      configuredHop,
+      ...frozenGroups,
+    ], rejectEmpty: injectionGroups != null);
+    final hopDependencies = proxyDependencyClosure(
+      [configuredHop],
+      groupList,
+      proxiesList,
+      (rawConfig['proxy-providers'] as Map?) ?? const {},
+    );
+    final canDialHop =
+        !hopDependencies.contains(proxyName) &&
+        !hopDependencies.contains(exitGroup) &&
+        !hopDependencies.contains('GLOBAL');
 
-    final bool isHopSpecificProxy = configuredHop.isNotEmpty &&
+    final bool isHopSpecificProxy =
+        configuredHop.isNotEmpty &&
         configuredHop.toUpperCase() != 'DIRECT' &&
         airportProxyNames.contains(configuredHop);
 
     final bool isHopDirect = configuredHop.toUpperCase() == 'DIRECT';
+    // Static nodes are already present in hopProxies.
+    final providerNames = [
+      for (final entry
+          in ((rawConfig['proxy-providers'] as Map?) ?? const {}).entries)
+        if (!isStaticSnapshot(entry.value)) entry.key,
+    ];
+    final isHopGroup =
+        canDialHop &&
+        groupList.any(
+          (group) => group is Map && group['name'] == configuredHop,
+        );
 
-    final String effectiveHop = (isHopSpecificProxy || isHopDirect)
+    if (routingMode == WarpRoutingMode.warpOverProxy &&
+        configuredHop.isNotEmpty &&
+        configuredHop.toUpperCase() != 'DIRECT' &&
+        !isHopSpecificProxy &&
+        !isHopGroup) {
+      throw FormatException(
+        appLocalizations.domainWarpEntryInvalid(configuredHop),
+      );
+    }
+    if (routingMode == WarpRoutingMode.warpOverProxy &&
+        configuredHop.isEmpty &&
+        airportProxyNames.isEmpty &&
+        providerNames.isEmpty) {
+      throw FormatException(appLocalizations.domainWarpEntryEmpty);
+    }
+
+    final String effectiveHop =
+        ((isHopSpecificProxy && canDialHop) || isHopDirect || isHopGroup)
         ? configuredHop
         : dedicatedWarpHopGroup;
 
-    // Filter out dummy/info nodes
-    bool isInformationalName(String name) {
-      final lower = name.toLowerCase();
-      return lower.contains('剩余') ||
-          lower.contains('流量') ||
-          lower.contains('到期') ||
-          lower.contains('重置') ||
-          lower.contains('官网') ||
-          lower.contains('网站') ||
-          lower.contains('通知') ||
-          lower.contains('更新') ||
-          lower.contains('维护') ||
-          lower.contains('群') ||
-          lower.contains('频道') ||
-          lower.contains('traffic') ||
-          lower.contains('expire') ||
-          lower.contains('reset') ||
-          lower.contains('notice');
-    }
-
     final validHopNodes = airportProxyNames
-        .where((n) => !isInformationalName(n) && n != proxyName)
+        .where((n) => !isInformationalProxyName(n) && n != proxyName)
         .toList();
 
     // Create ✈️ WARP跳板 group if needed
     if (effectiveHop == dedicatedWarpHopGroup) {
-      final existingIndex = groupList.indexWhere(
-        (g) => g is Map && g['name'] == dedicatedWarpHopGroup,
-      );
+      if (existingNames.contains(dedicatedWarpHopGroup) ||
+          generatedNames.contains(dedicatedWarpHopGroup)) {
+        throw FormatException(appLocalizations.domainWarpNameConflict);
+      }
 
       final List<String> hopProxies = validHopNodes.isNotEmpty
           ? List<String>.from(validHopNodes)
           : (airportProxyNames.isNotEmpty
-              ? List<String>.from(airportProxyNames)
-              : ['DIRECT']);
+                ? List<String>.from(airportProxyNames)
+                : <String>[]);
+      if (hopProxies.isEmpty && providerNames.isEmpty) {
+        throw FormatException(appLocalizations.domainNoEntryDirectFallback);
+      }
 
       final dedicatedHopMap = <String, dynamic>{
         'name': dedicatedWarpHopGroup,
         'type': 'select',
         'proxies': hopProxies,
+        if (providerNames.isNotEmpty) 'use': providerNames,
+        'empty-fallback': 'REJECT',
       };
 
-      if (existingIndex >= 0) {
-        groupList[existingIndex] = dedicatedHopMap;
-      } else {
-        groupList.insert(0, dedicatedHopMap);
-      }
+      groupList.insert(0, dedicatedHopMap);
     }
+
+    // Include dependencies of the generated hop pool, including chained nodes.
+    freezeProxyGroupIncludes(rawConfig, [effectiveHop]);
+    final excludedSelectors = proxyDependencyClosure(
+      [effectiveHop],
+      groupList,
+      proxiesList,
+      (rawConfig['proxy-providers'] as Map?) ?? const {},
+    )..addAll({?exitGroup, dedicatedWarpHopGroup});
 
     // 3. Inject WireGuard proxy
     proxiesList.removeWhere((p) => p is Map && p['name'] == proxyName);
     proxiesList.add(toMihomoProxyMap(effectiveHop));
 
-
-    // 4. Create dedicated WARP outbound policy group: 🛡️ WARP 出口
-    final warpOutboundGroupName = dedicatedGroupName.trim().isNotEmpty
-        ? dedicatedGroupName.trim()
-        : defaultDedicatedGroupName;
-
-    final existingWarpGroupIndex = groupList.indexWhere(
-      (g) => g is Map && g['name'] == warpOutboundGroupName,
-    );
-
-    final List<String> warpGroupProxies = [
-      proxyName,
-      'DIRECT',
-      if (effectiveHop != warpOutboundGroupName) effectiveHop,
-    ];
-
-    final warpGroupMap = <String, dynamic>{
-      'name': warpOutboundGroupName,
-      'type': 'select',
-      'proxies': warpGroupProxies,
-    };
-
-    if (existingWarpGroupIndex >= 0) {
-      groupList[existingWarpGroupIndex] = warpGroupMap;
-    } else {
-      groupList.insert(0, warpGroupMap);
+    if (exitGroup != null) {
+      groupList.insert(0, <String, dynamic>{
+        'name': exitGroup,
+        'type': 'select',
+        'proxies': [
+          proxyName,
+          'DIRECT',
+          if (effectiveHop != 'DIRECT') effectiveHop,
+        ],
+      });
     }
 
-    // 5. Handle routing rules and group injection based on mode
+    // Manual selection is available independently of the WARP routing rules.
+    _addToSelectors(
+      groupList,
+      excludedSelectors,
+      existingNames,
+      (rawConfig['proxy-providers'] as Map?) ?? const {},
+      injectionGroups,
+    );
+
+    // 5. Handle routing rules based on mode
     final rawRules = rawConfig['rules'];
     final List<dynamic> rulesList = (rawRules is List)
         ? List<dynamic>.from(rawRules)
@@ -538,6 +838,7 @@ class WarpConfig {
     rawConfig['rules'] = rulesList;
 
     if (mode == WarpMode.googleAndAi) {
+      final warpOutboundGroupName = ruleTarget;
       // High-priority Anti-Google Redirection & AI unlock rules
       final List<String> priorityRules = [
         // Google Anti-Redirect & Anti-Captcha
@@ -561,32 +862,28 @@ class WarpConfig {
         'DOMAIN-SUFFIX,gemini.google.com,$warpOutboundGroupName',
         // Cloudflare challenge & trace
         'DOMAIN-SUFFIX,cloudflare.com,$warpOutboundGroupName',
-        'DOMAIN-SUFFIX,cloudflareclient.com,$warpOutboundGroupName',
+        // Account repair must not depend on the WARP identity being repaired.
+        'DOMAIN,api.cloudflareclient.com,$effectiveHop',
         'DOMAIN-SUFFIX,workers.dev,$warpOutboundGroupName',
       ];
 
       final existingRuleSet = rulesList.map((e) => e.toString().trim()).toSet();
-      final rulesToInsert =
-          priorityRules.where((r) => !existingRuleSet.contains(r)).toList();
-      rulesList.insertAll(0, rulesToInsert);
-    } else if (mode == WarpMode.all) {
-      // In all mode: add WARP proxy to other selector groups so it's globally selectable / top
-      for (final group in groupList) {
-        if (group is Map &&
-            group['name'] != warpOutboundGroupName &&
-            group['name'] != dedicatedWarpHopGroup) {
-          final pList = group['proxies'];
-          if (pList is List && !pList.contains(proxyName)) {
-            pList.insert(0, proxyName);
-          }
-        }
-      }
+      final rulesToInsert = priorityRules
+          .where((r) => !existingRuleSet.contains(r))
+          .toList();
+      rulesList.insertAll(protectedRuleCount, rulesToInsert);
     } else if (mode == WarpMode.custom && customRules.isNotEmpty) {
       final existingRuleSet = rulesList.map((e) => e.toString().trim()).toSet();
       final rulesToInsert = customRules
-          .where((r) => r.trim().isNotEmpty && !existingRuleSet.contains(r.trim()))
+          .map(_runtimeRule)
+          .where(
+            (r) => r.trim().isNotEmpty && !existingRuleSet.contains(r.trim()),
+          )
           .toList();
-      rulesList.insertAll(0, rulesToInsert);
+      rulesList.insertAll(protectedRuleCount, rulesToInsert);
+    }
+    if (mode != WarpMode.googleAndAi) {
+      _routeRegistration(rawConfig, effectiveHop, protectedRuleCount);
     }
   }
 }
@@ -600,7 +897,20 @@ class WarpStatusReport {
   final String warpType; // off, on, plus
   final int? latencyMs;
   final bool isGoogleAntiRedirect;
-  final String googleStatus;
+  final String rawGoogleStatus;
+  final String Function()? googleStatusBuilder;
+  String get googleStatus =>
+      googleStatusBuilder?.call() ??
+      switch (rawGoogleStatus) {
+        '未测试' => appLocalizations.domainNotTested,
+        '连接正常' => appLocalizations.domainGoogleConnected,
+        'Google 返回重定向' => appLocalizations.domainGoogleRedirect,
+        'Google 返回区域重定向' => appLocalizations.domainGoogleRegionalRedirect,
+        _ =>
+          rawGoogleStatus.startsWith('Google connectivity check')
+              ? appLocalizations.domainGoogleCheckFailed(rawGoogleStatus)
+              : rawGoogleStatus,
+      };
   final DateTime testedAt;
   final String? rawTrace;
 
@@ -613,39 +923,43 @@ class WarpStatusReport {
     required this.warpType,
     this.latencyMs,
     required this.isGoogleAntiRedirect,
-    required this.googleStatus,
+    required String googleStatus,
+    this.googleStatusBuilder,
     required this.testedAt,
     this.rawTrace,
-  });
+  }) : rawGoogleStatus = googleStatus;
 
-  /// Readable Chinese city name for Cloudflare 3-letter IATA airport codes
+  /// Localized city label for Cloudflare 3-letter IATA airport codes.
   String get coloCityName {
     final c = colo.toUpperCase().trim();
     return switch (c) {
-      'HKG' => '中国香港 (Hong Kong)',
-      'TPE' => '中国台湾 (Taipei)',
-      'NRT' => '日本东京成田 (Tokyo Narita)',
-      'HND' => '日本东京羽田 (Tokyo Haneda)',
-      'KIX' => '日本大阪 (Osaka)',
-      'ICN' => '韩国首尔仁川 (Seoul)',
-      'SIN' => '新加坡 (Singapore)',
-      'BKK' => '泰国曼谷 (Bangkok)',
-      'KUL' => '马来西亚吉隆坡 (Kuala Lumpur)',
-      'SJC' => '美国圣何塞 (San Jose)',
-      'LAX' => '美国洛杉矶 (Los Angeles)',
-      'SFO' => '美国旧金山 (San Francisco)',
-      'SEA' => '美国西雅图 (Seattle)',
-      'ORD' => '美国芝加哥 (Chicago)',
-      'DFW' => '美国达拉斯 (Dallas)',
-      'JFK' || 'EWR' => '美国纽约 (New York)',
-      'IAD' => '美国华盛顿 (Washington)',
-      'FRA' => '德国法兰克福 (Frankfurt)',
-      'LHR' => '英国伦敦 (London)',
-      'AMS' => '荷兰阿姆斯特丹 (Amsterdam)',
-      'CDG' => '法国巴黎 (Paris)',
-      'SYD' => '澳大利亚悉尼 (Sydney)',
-      'MEL' => '澳大利亚墨尔本 (Melbourne)',
-      _ => c.isNotEmpty ? '边缘节点 $c' : '未知边缘节点',
+      'HKG' => appLocalizations.domainColoHkg,
+      'TPE' => appLocalizations.domainColoTpe,
+      'NRT' => appLocalizations.domainColoNrt,
+      'HND' => appLocalizations.domainColoHnd,
+      'KIX' => appLocalizations.domainColoKix,
+      'ICN' => appLocalizations.domainColoIcn,
+      'SIN' => appLocalizations.domainColoSin,
+      'BKK' => appLocalizations.domainColoBkk,
+      'KUL' => appLocalizations.domainColoKul,
+      'SJC' => appLocalizations.domainColoSjc,
+      'LAX' => appLocalizations.domainColoLax,
+      'SFO' => appLocalizations.domainColoSfo,
+      'SEA' => appLocalizations.domainColoSea,
+      'ORD' => appLocalizations.domainColoOrd,
+      'DFW' => appLocalizations.domainColoDfw,
+      'JFK' || 'EWR' => appLocalizations.domainColoJfk,
+      'IAD' => appLocalizations.domainColoIad,
+      'FRA' => appLocalizations.domainColoFra,
+      'LHR' => appLocalizations.domainColoLhr,
+      'AMS' => appLocalizations.domainColoAms,
+      'CDG' => appLocalizations.domainColoCdg,
+      'SYD' => appLocalizations.domainColoSyd,
+      'MEL' => appLocalizations.domainColoMel,
+      _ =>
+        c.isNotEmpty
+            ? appLocalizations.warpEdgeNode(c)
+            : appLocalizations.warpUnknownColo,
     };
   }
 
@@ -654,6 +968,7 @@ class WarpStatusReport {
     required int? latencyMs,
     required bool googleOk,
     required String googleDetail,
+    String Function()? googleDetailBuilder,
   }) {
     final lines = LineSplitter.split(traceText);
     final map = <String, String>{};
@@ -682,12 +997,16 @@ class WarpStatusReport {
       latencyMs: latencyMs,
       isGoogleAntiRedirect: googleOk,
       googleStatus: googleDetail,
+      googleStatusBuilder: googleDetailBuilder,
       testedAt: DateTime.now(),
       rawTrace: traceText,
     );
   }
 
-  factory WarpStatusReport.failure(String message) {
+  factory WarpStatusReport.failure(
+    String message, {
+    String Function()? messageBuilder,
+  }) {
     return WarpStatusReport(
       isSuccess: false,
       isWarpActive: false,
@@ -697,6 +1016,7 @@ class WarpStatusReport {
       warpType: 'off',
       isGoogleAntiRedirect: false,
       googleStatus: message,
+      googleStatusBuilder: messageBuilder,
       testedAt: DateTime.now(),
     );
   }

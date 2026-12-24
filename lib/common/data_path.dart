@@ -28,7 +28,7 @@ Future<String> checkedDataPath(String home, List<String> segments) async {
   var path = root;
   for (final segment in segments) {
     path = p.join(path, checkedDataPathSegment(segment));
-    if (await FileSystemEntity.type(path, followLinks: false) ==
+    if (FileSystemEntity.typeSync(path, followLinks: false) ==
         FileSystemEntityType.link) {
       throw FileSystemException('Linked application data path', path);
     }

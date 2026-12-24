@@ -1,10 +1,10 @@
+import 'package:fluxora/services/residential_ip_check_service.dart';
 import 'package:fluxora/models/protocol_capability.dart';
 import 'package:fluxora/models/chain_fallback_pool.dart';
 import 'dart:io';
 import 'dart:math';
 import 'package:dio/dio.dart';
 import 'package:fluxora/models/chain_retry.dart';
-import 'package:fluxora/models/chain_recovery.dart';
 import 'package:fluxora/models/chain_support_package.dart';
 import 'package:fluxora/models/chain_telemetry.dart';
 import 'package:fluxora/services/services.dart';
@@ -44,29 +44,30 @@ class ChainProxyManager extends ChangeNotifier {
   chainProbeOverride;
 
   /// Test-only seam overriding the runtime config reload performed by
-  /// [_reloadRuntimeConfig] (the failover executor's apply / rollback path).
-  /// Production never sets it; it lets tests drive the reload's success or
-  /// failure without a live Mihomo core.
+  /// [_reloadRuntimeConfig] for config transaction tests. Production never sets
+  /// it; tests drive reload success or failure without a live Mihomo core.
   @visibleForTesting
   static Future<void> Function()? coreConfigReloadOverride;
 
-  /// P1.5-A: the auto-failover skip diagnosis currently in effect
-  /// (`null` = auto failover is not being skipped).
-  ///
-  /// The 1-minute health-check loop evaluates the gate on **every** tick, so the
-  /// diagnosis is re-logged only when it **changes** — see
-  /// [_reportAutoFailoverSkip]. Read-only: tests assert the state here, while
-  /// `debugPrint` counting proves how often it was actually emitted.
-
   static ChainProxyManager? _instance;
   ChainProxyConfig _config = const ChainProxyConfig();
+  Future<void> _configQueue = Future.value();
+  String Function()? _configError;
+  String? get configError => _configError?.call();
   bool _initialized = false;
+  Future<void>? _initialization;
+  bool _isApplying = false;
+  bool get isApplying => _isApplying;
   final Map<String, int?> _delays = {};
   final Map<String, ProxyHealthReport> _healthReports = {};
   bool _isBatchHealthChecking = false;
   int _batchCheckCompleted = 0;
   int _batchCheckTotal = 0;
   int _stateVersion = 0;
+  int _healthRevision = 0;
+  int get healthRevision => _healthRevision;
+  Future<void>? _delayBatch;
+  final _delayRequests = <(ChainProxyConfig, String, String), Future<void>>{};
 
   ChainProxyManager._internal();
 
@@ -130,6 +131,7 @@ class ChainProxyManager extends ChangeNotifier {
   }
 
   void setDelayForProxy(String proxyId, int? delay) {
+    if (_delays[proxyId] == delay && _delays.containsKey(proxyId)) return;
     _delays[proxyId] = delay;
     notifyListeners();
   }
@@ -252,14 +254,12 @@ class ChainProxyManager extends ChangeNotifier {
     // back into now-invalid state. This only adds a guard — the existing
     // teardown order/semantics are unchanged.
     _disposed = true;
-    // F-B2: invalidate the in-flight probe session *before* cancelling, so a
-    // probe that ignores the CancelToken and completes after teardown can
-    // neither publish `_lastProbeReport` nor hand its report to the failover
-    // decision. The token is deliberately NOT nulled: the write-back guard
+    // Invalidate the in-flight probe before cancelling, so work that ignores
+    // the CancelToken cannot publish stale report or reliability state. The
+    // token is deliberately NOT nulled: the write-back guard
     // (`_probeCancelToken?.isCancelled == true`) relies on it staying cancelled.
     _probeGeneration++;
     _probeCancelToken?.cancel();
-    _failoverCancelToken?.cancel();
     _reliabilityPersistTimer?.cancel();
     _reliabilityPersistTimer = null;
     // RC.11-C1: a pending freshness transition must not fire after teardown.
@@ -272,10 +272,9 @@ class ChainProxyManager extends ChangeNotifier {
     super.dispose();
   }
 
-  Future<void> init() async {
-    if (_initialized) return;
-    _initialized = true;
+  Future<void> init() => _initialization ??= _initialize();
 
+  Future<void> _initialize() async {
     // Phase 5.x integration: register listeners unconditionally once per instance.
     chainTelemetryService.addListener(_telemetryListener);
     // RC.11-A (F-AR4): a transport change must invalidate the ranking cache.
@@ -285,6 +284,8 @@ class ChainProxyManager extends ChangeNotifier {
     // ranking until some unrelated notification arrived. `notifyListeners()`
     // bumps `stateVersion`, which is part of the ranking `stateFingerprint`.
     networkFingerprintProvider.onChanged = (_) {
+      cancelCurrentProbe(publishState: false);
+      _lastProbeReport = null;
       notifyListeners();
       // RC.11-C1: a transport change re-scopes every observation, so a pending
       // freshness transition (computed against the OLD fingerprint) is now
@@ -311,32 +312,30 @@ class ChainProxyManager extends ChangeNotifier {
       notifyListeners();
     }
 
-    // RC.10-A.4.2 — normalise a legacy three-hop configuration once the
-    // persisted config has been decoded. RC.10-A removed the hop-count
-    // selector, so a stored `threeHop` would otherwise keep the topology card
-    // rendering a relay node the UI can no longer manage.
-    //
-    // Reuses `setHopMode`, which migrates the exit from `hop3Node` back into
-    // `hop2Node` and clears `hop3Node`. A former relay stored in `hop2Node` is
-    // therefore overwritten: two-hop has no relay slot to carry it across, and
-    // that is the existing, documented migration rule.
-    //
-    // Only an actual `threeHop` config is touched — an already-two-hop config
-    // takes neither the reload nor the write path (`setHopMode` also has its
-    // own idempotence guard).
-    //
-    // `setHopMode` reaches `_reloadRuntimeConfig`, which rethrows a real core
-    // reload failure. `init()` is awaited on the service path, so an unguarded
-    // failure there would abort startup; the migration is therefore contained:
-    // the config is already persisted at this point, and the next start simply
-    // retries from the migrated state.
+    // The current UI stores relays in frontHops. Preserve every legacy hop
+    // when migrating; switching only the mode would silently drop the relay.
     if (_config.hopMode == ChainHopMode.threeHop) {
-      try {
-        await setHopMode(ChainHopMode.twoHop);
-      } catch (e) {
-        commonPrint.log(
-          'ChainProxyManager: three-hop normalisation failed: $e',
-        );
+      final fronts = _config.effectiveFrontHops;
+      final relay = _config.hop2Node.trim();
+      final exit = _config.hop3Node.trim();
+      if (fronts.isEmpty || relay.isEmpty || exit.isEmpty) {
+        _configError = () => appLocalizations.domainLegacyChainIncomplete;
+      } else {
+        try {
+          await updateConfig(
+            (c) => _withFrontHops(c, [...c.effectiveFrontHops, relay]).copyWith(
+              hopMode: ChainHopMode.twoHop,
+              hop2Node: exit,
+              hop3Node: '',
+            ),
+          );
+        } catch (error) {
+          _configError ??= () =>
+              appLocalizations.domainLegacyChainMigrationFailed;
+          commonPrint.log(
+            'ChainProxyManager: legacy hop migration failed: $error',
+          );
+        }
       }
     }
 
@@ -412,10 +411,8 @@ class ChainProxyManager extends ChangeNotifier {
     // RC.11-C1: the restored pool may already hold gated latency observations,
     // so arm the first freshness transition from startup.
     _scheduleFreshnessTick();
-
-    // P0: a persisted `autoFailover: true` must actually resume the loop after a
-    // restart. Before this, nothing in production ever started the loop, so the
-    // automatic failover path was unreachable even though the flag was stored.
+    _initialized = true;
+    notifyListeners();
   }
 
   Future<void> reloadBackupConfiguration() async {
@@ -435,13 +432,13 @@ class ChainProxyManager extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _saveConfig() async {
+  Future<void> _saveConfig(ChainProxyConfig config) async {
     final filePath = await _getConfigFilePath();
     // P2.4-A: crash-safe atomic write (tmp → validate → .bak → rename).
     // P2.5-E: the failure propagates — a config that never landed must not be
     // reported as a successful save (no false success).
     await AtomicConfigStorage(filePath).save(<String, dynamic>{
-      ..._config.toJson(),
+      ...config.toJson(),
       PersistenceSchema.versionKey: PersistenceSchema.currentVersion,
     });
   }
@@ -469,12 +466,11 @@ class ChainProxyManager extends ChangeNotifier {
         return; // app not booted -> nothing to reload (not a failure)
       }
 
-      await appController.setupClashConfig();
-      await appController.updateGroups();
+      await appController.setupClashConfig(strict: true);
       // The core config was just (re)loaded — rebuild the capability view.
       // `refreshCapabilityProfiles` is itself best-effort (it catches and logs
       // internally), so it never turns into a reload failure.
-      await refreshCapabilityProfiles();
+      unawaited(refreshCapabilityProfiles());
     } catch (e, stackTrace) {
       commonPrint.log(
         'ChainProxyManager: core config reload failed: $e\n$stackTrace',
@@ -486,18 +482,97 @@ class ChainProxyManager extends ChangeNotifier {
   Future<void> updateConfig(
     ChainProxyConfig Function(ChainProxyConfig current) updater, {
     bool reloadCore = true,
-  }) async {
-    _config = updater(_config);
-    notifyListeners();
-    await _saveConfig();
-    if (reloadCore) {
-      // P2.4-C: a reload failure must reach the caller instead of being
-      // swallowed — otherwise a config that never actually applied would be
-      // treated as applied (a "false success"). `_reloadRuntimeConfig` is a
-      // no-op when the app has not booted, and rethrows real failures.
-      await _reloadRuntimeConfig();
+  }) => _serializeConfig(() async {
+    await _applyConfig(updater, reloadCore: reloadCore);
+  });
+
+  Future<T> _serializeConfig<T>(Future<T> Function() operation) {
+    final result = _configQueue.then((_) async {
+      _isApplying = true;
       notifyListeners();
+      try {
+        return await operation();
+      } finally {
+        _isApplying = false;
+        notifyListeners();
+      }
+    });
+    _configQueue = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  Future<bool> _applyConfig(
+    ChainProxyConfig Function(ChainProxyConfig) updater, {
+    bool reloadCore = true,
+    bool selectChain = false,
+  }) async {
+    final previous = _config;
+    final updated = updater(previous);
+    _configError = null;
+    try {
+      await _saveConfig(updated);
+    } catch (_) {
+      _configError = () =>
+          appLocalizations.domainConfigSaveFailed(appLocalizations.chainProxy);
+      rethrow;
     }
+    _config =
+        updated; // Runtime generation reads this candidate; publish only after apply.
+    // The candidate config is not committed until the runtime reload succeeds.
+    // Cancelling the previous probe must not publish that candidate early.
+    cancelCurrentProbe(publishState: false);
+    _lastProbeReport = null;
+    _configError = null;
+    final applyRuntime =
+        reloadCore &&
+        (previous.enable || updated.enable) &&
+        (coreRunningOverride ?? clashCore.hasLiveProcess);
+    try {
+      if (applyRuntime) {
+        await _reloadRuntimeConfig();
+        if (selectChain && !await _autoSelectChainGroup()) {
+          await _restoreConfig(previous, reloadCore: true);
+          _configError = () => appLocalizations.domainChainNotSelected;
+          notifyListeners();
+          return false;
+        }
+      }
+    } catch (error, stack) {
+      try {
+        await _restoreConfig(previous, reloadCore: applyRuntime);
+        _configError = () =>
+            appLocalizations.domainConfigRestored(appLocalizations.chainProxy);
+      } catch (_) {
+        _configError = () => appLocalizations.domainConfigRestoreIncomplete(
+          appLocalizations.chainProxy,
+        );
+        notifyListeners();
+        throw StateError(configError!);
+      }
+      notifyListeners();
+      Error.throwWithStackTrace(error, stack);
+    }
+    if (!identical(previous, updated)) {
+      // Changing the route invalidates measurements of the previous path.
+      _delays.clear();
+      _healthReports.clear();
+      _healthRevision++;
+    }
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> _restoreConfig(
+    ChainProxyConfig previous, {
+    required bool reloadCore,
+  }) async {
+    _config = previous;
+    await _saveConfig(previous);
+    if (reloadCore) await _reloadRuntimeConfig();
+  }
+
+  Future<void> restoreBackupConfig(ChainProxyConfig config) async {
+    await updateConfig((_) => config, reloadCore: false);
   }
 
   /// Enables or disables the chain proxy.
@@ -509,13 +584,9 @@ class ChainProxyManager extends ChangeNotifier {
   ///
   /// A reload failure still throws (from [updateConfig]); the caller decides
   /// whether to roll back.
-  Future<bool> setEnable(bool enable) async {
-    await updateConfig((c) => c.copyWith(enable: enable));
-    if (enable) {
-      return _autoSelectChainGroup();
-    }
-    return true;
-  }
+  Future<bool> setEnable(bool enable) => _serializeConfig(
+    () => _applyConfig((c) => c.copyWith(enable: enable), selectChain: enable),
+  );
 
   /// Drives the live selector onto the chain's target proxy.
   ///
@@ -537,7 +608,7 @@ class ChainProxyManager extends ChangeNotifier {
           ? dedicatedGroupName
           : (activeLanding ?? '');
 
-      if (targetProxy.isEmpty) return true;
+      if (targetProxy.isEmpty) return false;
 
       final batchMap = <String, String>{};
 
@@ -546,9 +617,19 @@ class ChainProxyManager extends ChangeNotifier {
       } else if (mode == Mode.rule) {
         final groups = appController.ref.read(groupsProvider);
         final selectedMap = appController.ref.read(selectedMapProvider);
+        final profileId = appController.ref.read(currentProfileIdProvider);
+        final explicitGroups = resolveInjectionGroups(
+          _config.injectionGroupsByProfile[profileId],
+          profileId == globalState.lastGeneratedConfigProfileId
+              ? globalState.injectionLabels
+              : const {},
+        );
 
         bool isValidSelector(String? name) {
           if (name == null || name.isEmpty) return false;
+          if (explicitGroups != null && !explicitGroups.contains(name)) {
+            return false;
+          }
           for (final g in groups) {
             if (g.name == name && g.type == GroupType.Selector) {
               return g.all.any((p) => p.name == targetProxy);
@@ -582,6 +663,9 @@ class ChainProxyManager extends ChangeNotifier {
           targetSelector = globalDownstream;
         } else if (isValidSelector(currentView)) {
           targetSelector = currentView;
+        } else if (explicitGroups != null) {
+          // An explicitly selected group need not be the visible or main one.
+          targetSelector = explicitGroups.where(isValidSelector).firstOrNull;
         }
 
         if (targetSelector != null) {
@@ -590,7 +674,7 @@ class ChainProxyManager extends ChangeNotifier {
       }
 
       // Nothing to drive (no selector in this mode / no matching selector).
-      if (batchMap.isEmpty) return true;
+      if (batchMap.isEmpty) return false;
 
       await appController.changeProxiesBatch(batchMap);
 
@@ -644,6 +728,19 @@ class ChainProxyManager extends ChangeNotifier {
 
   Future<void> setAutoInjectGroups(bool autoInject) async {
     await updateConfig((c) => c.copyWith(autoInjectGroups: autoInject));
+  }
+
+  Future<void> setInjectionGroups(String profileId, List<String>? groups) {
+    final selected = groups?.toSet().toList(growable: false);
+    return updateConfig(
+      (c) => c.copyWith(
+        injectionGroupsByProfile: updateInjectionGroups(
+          c.injectionGroupsByProfile,
+          profileId,
+          selected,
+        ),
+      ),
+    );
   }
 
   Future<void> setCreateDedicatedGroup(bool createGroup) async {
@@ -724,52 +821,91 @@ class ChainProxyManager extends ChangeNotifier {
     });
   }
 
-  Future<void> testProxyDelay(LandingProxy proxy, String testUrl) async {
+  Future<void> testProxyDelay(LandingProxy proxy, String testUrl) {
+    final key = (_config, proxy.id, testUrl);
+    return _delayRequests[key] ??= _testProxyDelay(proxy, testUrl, _config)
+        .whenComplete(() {
+          _delayRequests.remove(key);
+        });
+  }
+
+  Future<void> _testProxyDelay(
+    LandingProxy proxy,
+    String testUrl,
+    ChainProxyConfig config,
+  ) async {
     setDelayForProxy(proxy.id, 0); // 0 means testing in Fluxora
     try {
-      final res = await clashCore.getDelay(testUrl, proxy.name);
-      setDelayForProxy(proxy.id, res.value);
+      final res = await clashCore
+          .getDelay(testUrl, proxy.name)
+          .timeout(const Duration(seconds: 15));
+      if (identical(config, _config)) setDelayForProxy(proxy.id, res.value);
     } catch (_) {
-      setDelayForProxy(proxy.id, -1);
+      if (identical(config, _config)) setDelayForProxy(proxy.id, -1);
     }
   }
 
-  Future<void> testAllDelays(String testUrl) async {
+  Future<void> testAllDelays(String testUrl) {
+    return _delayBatch ??= _testAllDelays(
+      testUrl,
+    ).whenComplete(() => _delayBatch = null);
+  }
+
+  Future<void> _testAllDelays(String testUrl) async {
+    final config = _config;
     final targets = _config.landingProxies.where((p) => p.enable).toList();
-    for (final p in targets) {
-      setDelayForProxy(p.id, 0);
+    for (final proxy in targets) {
+      _delays[proxy.id] = 0;
+    }
+    notifyListeners();
+    var next = 0;
+    Future<void> worker() async {
+      while (next < targets.length &&
+          !_disposed &&
+          identical(config, _config)) {
+        final proxy = targets[next++];
+        await testProxyDelay(proxy, testUrl);
+      }
     }
 
+    final limit = globalState.config.proxiesStyle.concurrencyLimit.clamp(1, 8);
     await Future.wait(
-      targets.map((proxy) async {
-        try {
-          final res = await clashCore.getDelay(testUrl, proxy.name);
-          setDelayForProxy(proxy.id, res.value);
-        } catch (_) {
-          setDelayForProxy(proxy.id, -1);
-        }
-      }),
+      List.generate(min(limit, targets.length), (_) => worker()),
     );
   }
 
-  Future<ProxyHealthReport> checkProxyHealth(LandingProxy proxy) async {
+  final _healthChecks =
+      <(ChainProxyConfig, String), Future<ProxyHealthReport>>{};
+
+  Future<ProxyHealthReport> checkProxyHealth(LandingProxy proxy) {
+    final key = (_config, proxy.id);
+    return _healthChecks[key] ??= _checkProxyHealth(proxy, _config)
+        .whenComplete(() {
+          _healthChecks.remove(key);
+        });
+  }
+
+  Future<ProxyHealthReport> _checkProxyHealth(
+    LandingProxy proxy,
+    ChainProxyConfig config,
+  ) async {
     _healthReports[proxy.id] = ProxyHealthReport(
       proxyId: proxy.id,
       proxyName: proxy.name,
       status: HealthStatus.testing,
       testedAt: DateTime.now(),
     );
+    _healthRevision++;
     notifyListeners();
 
     try {
-      final isCoreRunning = await clashCore.isInit;
+      final isCoreRunning = coreRunningOverride ?? clashCore.hasLiveProcess;
       if (isCoreRunning) {
         final targetFutures = TargetService.values.map((target) async {
           try {
-            final delayRes = await clashCore.getDelay(
-              target.testUrl,
-              proxy.name,
-            );
+            final delayRes = await clashCore
+                .getDelay(target.testUrl, proxy.name)
+                .timeout(const Duration(seconds: 15));
             final val = delayRes.value;
             if (val != null && val > 0) {
               return TargetHealthResult(
@@ -781,14 +917,15 @@ class ChainProxyManager extends ChangeNotifier {
               return TargetHealthResult(
                 service: target,
                 isSuccess: false,
-                error: '请求超时或无响应',
+                errorBuilder: () => appLocalizations.domainRequestNoResponse,
               );
             }
           } catch (e) {
             return TargetHealthResult(
               service: target,
               isSuccess: false,
-              error: '连通失败: $e',
+              errorBuilder: () =>
+                  appLocalizations.domainConnectionFailed(e.toString()),
             );
           }
         });
@@ -806,44 +943,25 @@ class ChainProxyManager extends ChangeNotifier {
             : null;
 
         HealthStatus status;
-        String diagnosticTips;
+        String Function() diagnosticTips;
 
         if (successCount >= 5) {
           status = HealthStatus.healthy;
-          diagnosticTips =
-              '全项服务连接顺畅，支持 OpenAI/ChatGPT、TikTok 与跨境电商访问，原生住宅 IP 状态优异。';
-          setDelayForProxy(proxy.id, minDelay);
+          diagnosticTips = () => appLocalizations.domainTargetsReachable;
+          if (identical(config, _config)) setDelayForProxy(proxy.id, minDelay);
         } else if (successCount > 0) {
           status = HealthStatus.warning;
           final failedNames = results
               .where((r) => !r.isSuccess)
               .map((r) => r.service.label)
-              .join('、');
-          diagnosticTips = '部分目标平台访问受限（$failedNames），基础连通正常，请根据需要选择性使用。';
-          setDelayForProxy(proxy.id, minDelay);
+              .join(', ');
+          diagnosticTips = () =>
+              appLocalizations.domainTargetsLimited(failedNames);
+          if (identical(config, _config)) setDelayForProxy(proxy.id, minDelay);
         } else {
-          final direct = await DirectSocketVerifier.verify(
-            server: proxy.server,
-            port: proxy.port,
-            protocol: proxy.protocol,
-            username: proxy.username,
-            password: proxy.password,
-          );
-
           status = HealthStatus.error;
-          if (direct.isAuthError) {
-            diagnosticTips = '住宅 IP 账号或密码错误（鉴权失败），请核对供应商密码或白名单设置。';
-          } else {
-            final hopName =
-                (proxy.dialerProxy != null && proxy.dialerProxy!.isNotEmpty)
-                ? proxy.dialerProxy!
-                : (_config.defaultDialerProxy.isNotEmpty
-                      ? _config.defaultDialerProxy
-                      : '全局主选择');
-            diagnosticTips =
-                '所有目标服务均超时不可达。请确认前置跳板 [$hopName] 是否畅通，或住宅 IP 是否已过期下线。';
-          }
-          setDelayForProxy(proxy.id, -1);
+          diagnosticTips = () => appLocalizations.domainTargetsUnreachable;
+          if (identical(config, _config)) setDelayForProxy(proxy.id, -1);
         }
 
         final report = ProxyHealthReport(
@@ -851,55 +969,44 @@ class ChainProxyManager extends ChangeNotifier {
           proxyName: proxy.name,
           status: status,
           targets: results,
-          diagnosticTips: diagnosticTips,
+          diagnosticTipsBuilder: diagnosticTips,
           testedAt: DateTime.now(),
           minDelay: minDelay,
           avgDelay: avgDelay,
         );
-        _healthReports[proxy.id] = report;
-        notifyListeners();
+        if (identical(config, _config)) {
+          _healthReports[proxy.id] = report;
+          _healthRevision++;
+          notifyListeners();
+        }
         return report;
       } else {
-        final direct = await DirectSocketVerifier.verify(
-          server: proxy.server,
-          port: proxy.port,
-          protocol: proxy.protocol,
-          username: proxy.username,
-          password: proxy.password,
-        );
-
-        final status = direct.isSuccess
-            ? HealthStatus.healthy
+        final direct = await const ResidentialIpCheckService().check(proxy);
+        final status = direct.verdict == ResidentialIpVerdict.unsupported
+            ? HealthStatus.untested
+            : direct.isUsable || direct.tunnelEstablished
+            ? HealthStatus.warning
             : HealthStatus.error;
-        final diagnosticTips = direct.isSuccess
-            ? '直接握手成功（响应时间 ${direct.delay}ms）。建议启动 Fluxora 核心通过跳板节点进行多目标业务体检。'
-            : (direct.isAuthError
-                  ? '住宅 IP 账号或密码错误（鉴权失败），请核对凭据。'
-                  : '${direct.message}。提示：在国内网络直接测试海外住宅IP可能受阻，建议启动 Fluxora 核心通过跳板节点体检。');
-
-        final results = [
-          TargetHealthResult(
-            service: TargetService.cloudflare,
-            delay: direct.delay,
-            isSuccess: direct.isSuccess,
-            error: direct.isSuccess ? null : direct.message,
-          ),
-        ];
-
-        setDelayForProxy(proxy.id, direct.isSuccess ? direct.delay : -1);
+        String diagnosticTips() =>
+            appLocalizations.domainDirectProbeCaveat(direct.message);
+        if (identical(config, _config)) {
+          setDelayForProxy(proxy.id, direct.isUsable ? direct.latencyMs : -1);
+        }
 
         final report = ProxyHealthReport(
           proxyId: proxy.id,
           proxyName: proxy.name,
           status: status,
-          targets: results,
-          diagnosticTips: diagnosticTips,
+          diagnosticTipsBuilder: diagnosticTips,
           testedAt: DateTime.now(),
-          minDelay: direct.delay,
-          avgDelay: direct.delay,
+          minDelay: direct.isUsable ? direct.latencyMs : null,
+          avgDelay: direct.isUsable ? direct.latencyMs : null,
         );
-        _healthReports[proxy.id] = report;
-        notifyListeners();
+        if (identical(config, _config)) {
+          _healthReports[proxy.id] = report;
+          _healthRevision++;
+          notifyListeners();
+        }
         return report;
       }
     } catch (e) {
@@ -907,20 +1014,26 @@ class ChainProxyManager extends ChangeNotifier {
         proxyId: proxy.id,
         proxyName: proxy.name,
         status: HealthStatus.error,
-        diagnosticTips: '体检执行异常: $e',
+        diagnosticTipsBuilder: () =>
+            appLocalizations.domainProbeException(e.toString()),
         testedAt: DateTime.now(),
       );
-      _healthReports[proxy.id] = report;
-      setDelayForProxy(proxy.id, -1);
-      notifyListeners();
+      if (identical(config, _config)) {
+        _healthReports[proxy.id] = report;
+        _healthRevision++;
+        setDelayForProxy(proxy.id, -1);
+        notifyListeners();
+      }
       return report;
     }
   }
 
   Future<void> checkAllProxiesHealth() async {
+    final config = _config;
     final targets = _config.landingProxies.where((p) => p.enable).toList();
     if (targets.isEmpty) return;
 
+    if (_isBatchHealthChecking) return;
     _isBatchHealthChecking = true;
     _batchCheckTotal = targets.length;
     _batchCheckCompleted = 0;
@@ -928,6 +1041,7 @@ class ChainProxyManager extends ChangeNotifier {
 
     try {
       for (int i = 0; i < targets.length; i += 3) {
+        if (_disposed || !identical(config, _config)) break;
         final chunk = targets.sublist(i, min(i + 3, targets.length));
         await Future.wait(chunk.map((p) => checkProxyHealth(p)));
         _batchCheckCompleted = min(i + chunk.length, targets.length);
@@ -962,29 +1076,24 @@ class ChainProxyManager extends ChangeNotifier {
     return invalidIds.length;
   }
 
-  Future<DirectCheckResult> directCheckProxy({
-    required String server,
-    required int port,
-    ChainProxyProtocol protocol = ChainProxyProtocol.socks5,
-    String username = '',
-    String password = '',
-  }) {
-    return DirectSocketVerifier.verify(
-      server: server,
-      port: port,
-      protocol: protocol,
-      username: username,
-      password: password,
-    );
-  }
-
   /// Injects chain proxies and groups into the Clash config map at runtime.
   /// This is called in `patchRawConfig` before writing config.yaml.
   void applyToClashConfig(
     Map<String, dynamic> rawConfig, {
+    String? profileId,
+    Map<String, String> injectionLabels = const {},
     Map<String, Map<String, dynamic>> extraProxyConfigs = const {},
+    Map<String, String> selectedMap = const {},
+    ChainPolicyAliases? policyAliases,
   }) {
-    _config.applyToClashConfig(rawConfig, extraProxyConfigs: extraProxyConfigs);
+    _config.applyToClashConfig(
+      rawConfig,
+      profileId: profileId,
+      injectionLabels: injectionLabels,
+      extraProxyConfigs: extraProxyConfigs,
+      selectedMap: selectedMap,
+      policyAliases: policyAliases,
+    );
   }
 
   // ─── Phase 5.x Runtime State ─────────────────────────────────────────────
@@ -992,14 +1101,13 @@ class ChainProxyManager extends ChangeNotifier {
   ChainProbeReport? _lastProbeReport;
   bool _isProbingChain = false;
   CancelToken? _probeCancelToken;
-  CancelToken? _failoverCancelToken;
 
   /// RC.10-C.1 — id of the probe session that currently owns the shared probe
   /// state ([_isProbingChain] / [_probeCancelToken] / [_lastProbeReport]).
   ///
   /// [probeCurrentChain] takes the next id synchronously, so a superseded probe
   /// can never publish a stale report, reset the busy flag under its successor,
-  /// or drive automatic failover on behalf of the newer probe.
+  /// or publish stale state on behalf of the newer probe.
   int _probeGeneration = 0;
 
   /// In-memory fallback pool.
@@ -1164,11 +1272,9 @@ class ChainProxyManager extends ChangeNotifier {
   /// result if the view has been rebuilt since — otherwise a stale probe (born
   /// from the previous config, carrying the previous `udp` declaration) would
   /// overwrite the new baseline by node name and feed a wrong declaration into
-  /// the failover compatibility gate.
+  /// node selection and hop validation.
   int _capabilityViewGeneration = 0;
 
-  // Phase 5.x state fields (mutable, set by recovery/failover logic)
-  ChainRecoveryPlan? pendingRecoveryPlan;
   ChainSupportPackage? lastGeneratedPackage;
 
   /// Absolute path of the real ZIP written by [createSupportPackage]. `null`
@@ -1253,46 +1359,53 @@ class ChainProxyManager extends ChangeNotifier {
   /// The chain is stored as a list so adding or removing a hop cannot leave the
   /// old single-hop fields disagreeing with it; `hop1Node` is kept in sync
   /// because the probe and the topology labels still read it.
-  Future<void> setFrontHops(List<String> hops) async {
+  ChainProxyConfig _withFrontHops(ChainProxyConfig config, List<String> hops) {
     final cleaned = hops
         .map((e) => e.trim())
         .where((e) => e.isNotEmpty)
         .toList();
-    await updateConfig(
-      (c) => c.copyWith(
-        frontHops: cleaned,
-        hop1Node: cleaned.isNotEmpty ? cleaned.first : '',
-        defaultDialerProxy: cleaned.isNotEmpty ? cleaned.first : '',
-      ),
+    if (cleaned.toSet().length != cleaned.length) {
+      throw FormatException(appLocalizations.domainDuplicateNode);
+    }
+    return config.copyWith(
+      frontHops: cleaned,
+      hop1Node: cleaned.isNotEmpty ? cleaned.first : '',
+      defaultDialerProxy: cleaned.isNotEmpty ? cleaned.first : '',
     );
   }
 
-  Future<void> addFrontHop(String name) async {
-    final current = List<String>.from(_config.effectiveFrontHops);
-    current.add(name);
-    await setFrontHops(current);
-  }
+  Future<void> setFrontHops(List<String> hops) =>
+      updateConfig((c) => _withFrontHops(c, hops));
 
-  Future<void> removeFrontHopAt(int index) async {
-    final current = List<String>.from(_config.effectiveFrontHops);
-    if (index < 0 || index >= current.length) return;
-    current.removeAt(index);
-    await setFrontHops(current);
-  }
-
-  Future<void> setFrontHopAt(int index, String name) async {
-    final current = List<String>.from(_config.effectiveFrontHops);
-    if (index < 0) return;
-    if (current.isEmpty && index == 0) {
-      // 空列表表示"跟随主选择"，也就是还没有这一跳。用户在这里选了一个具体
-      // 节点，得先把这一跳建出来，否则写入会被下面的越界判断吞掉。
-      current.add(name);
-    } else {
-      if (index >= current.length) return;
-      current[index] = name;
+  Future<void> addFrontHop(String name) => updateConfig((c) {
+    if (name.trim().isEmpty) {
+      throw FormatException(appLocalizations.domainChooseRelay);
     }
-    await setFrontHops(current);
-  }
+    return _withFrontHops(c, [...c.effectiveFrontHops, name]);
+  });
+
+  Future<void> removeFrontHopAt(int index) => updateConfig((c) {
+    final hops = List<String>.from(c.effectiveFrontHops);
+    RangeError.checkValidIndex(index, hops);
+    hops.removeAt(index);
+    return _withFrontHops(c, hops);
+  });
+
+  Future<void> setFrontHopAt(int index, String name) => updateConfig((c) {
+    final hops = List<String>.from(c.effectiveFrontHops);
+    // Following the main selector represents the whole single entry. It must
+    // not silently remove a relay or change a multi-hop path.
+    if (name.trim().isEmpty && (index != 0 || hops.length > 1)) {
+      throw FormatException(appLocalizations.domainExplicitHops);
+    }
+    if (hops.isEmpty && index == 0) {
+      hops.add(name);
+    } else {
+      RangeError.checkValidIndex(index, hops);
+      hops[index] = name;
+    }
+    return _withFrontHops(c, hops);
+  });
 
   Future<void> setHop2Node(String name) async {
     await updateConfig((c) => c.copyWith(hop2Node: name));
@@ -1337,10 +1450,8 @@ class ChainProxyManager extends ChangeNotifier {
     _scheduleFreshnessTick();
   }
 
-  // ─── Phase 5.x Failover Lifecycle ────────────────────────────────────────
-
   // ─── Phase 5.x Probe Lifecycle ─────────────────────────────────────────────
-  void cancelCurrentProbe() {
+  void cancelCurrentProbe({bool publishState = true}) {
     _probeCancelToken?.cancel();
     _probeCancelToken = null;
     // RC.10-C.2: invalidate the cancelled session's generation right away.
@@ -1353,7 +1464,7 @@ class ChainProxyManager extends ChangeNotifier {
     // makes the publish guard fail first, regardless of what the probe does.
     _probeGeneration++;
     _isProbingChain = false;
-    notifyListeners();
+    if (publishState) notifyListeners();
   }
 
   /// 把单跳结果并入当前报告并推给 UI。
@@ -1423,8 +1534,8 @@ class ChainProxyManager extends ChangeNotifier {
               },
             );
       // RC.10-C.1 — only the owning probe may publish. A superseded probe's
-      // report is stale evidence: it must not overwrite the newer report, write
-      // back to the candidate pool, or be handed to the failover decision.
+      // report is stale evidence: it must not overwrite the newer report or
+      // write into reliability history for the current chain.
       if (generation == _probeGeneration) {
         _lastProbeReport = report;
         _writeBackProbeResultsToCandidates(report);
@@ -1457,21 +1568,6 @@ class ChainProxyManager extends ChangeNotifier {
   /// chain config, and a real Markdown file is written to disk.
   Future<File?> exportChainDiagnosticReport() {
     return chainDiagnosticExportService.exportReport(this);
-  }
-
-  // ─── Phase 5.x Recovery Plan ──────────────────────────────────────────────
-
-  Future<void> rejectRecoveryPlan() async {
-    pendingRecoveryPlan = null;
-    notifyListeners();
-  }
-
-  Future<void> approveRecoveryPlan() async {
-    if (pendingRecoveryPlan?.action == ChainRecoveryAction.pauseChainProxy) {
-      await setHopMode(ChainHopMode.twoHop);
-    }
-    pendingRecoveryPlan = null;
-    notifyListeners();
   }
 
   // ─── Phase 5.x Support Package ────────────────────────────────────────────
@@ -1546,19 +1642,16 @@ class ChainProxyManager extends ChangeNotifier {
       return groups.expand((g) => g.all.map((p) => p.name)).toList();
     } catch (_) {
       // The group view is not readable (e.g. a torn-down ProviderScope).
-      // `null` degrades to "do not filter" rather than aborting the caller —
-      // a synchronous throw here would otherwise unwind `triggerAutoFailover`
-      // before it has even started, leaving a misleading "not failing over"
-      // state.
+      // `null` degrades to "do not filter" rather than aborting the caller; a
+      // torn-down group view must not prevent hop validation from returning.
       return null;
     }
   }
 
   /// Read-only view of the node names currently available for chain hops.
   ///
-  /// Exposes the same source the failover path already trusts
-  /// ([_availableProxyNames]): the names of every proxy in the live group view,
-  /// which is also what the node picker offers. B3's hop-configuration UI needs
+  /// Exposes the names read by [_availableProxyNames]: every proxy in the live
+  /// group view, which is also what the node picker offers. B3's hop UI needs
   /// it to run [ChainTopologyValidator.validate] against the real node set
   /// before a hop is written.
   ///
@@ -1624,7 +1717,7 @@ class ChainProxyManager extends ChangeNotifier {
     if (_disposed) return;
     // P1.2-K3 (S1): a new capability view version begins here. Probes started
     // against the previous view must not write back into this one.
-    _capabilityViewGeneration++;
+    final generation = ++_capabilityViewGeneration;
     try {
       final targets = <dynamic>[];
 
@@ -1640,6 +1733,7 @@ class ChainProxyManager extends ChangeNotifier {
         targets.addAll(proxies);
       }
 
+      if (_disposed || generation != _capabilityViewGeneration) return;
       final currentNames = <String>{};
       for (final proxy in targets) {
         if (proxy is! Map) continue;
@@ -1651,12 +1745,8 @@ class ChainProxyManager extends ChangeNotifier {
         _capabilityProfiles[nodeName] = capability;
       }
 
-      // P1.2-G7 (H2): the capability view means "the current config is the
-      // truth". Entries for nodes that no longer exist must not linger: they are
-      // never consumed today (a ghost is not read by any consumer), but they are
-      // unbounded retention, and they make `availableProxyProfiles` — which is
-      // handed to failover — carry names the config no longer has. Pruning here
-      // is therefore behaviour-neutral by construction.
+      // The capability view mirrors the current config. Removing disappeared
+      // nodes keeps picker metadata current and prevents unbounded retention.
       _capabilityProfiles.removeWhere(
         (name, _) => !currentNames.contains(name),
       );
@@ -1760,8 +1850,7 @@ class ChainProxyManager extends ChangeNotifier {
     notifyListeners();
     await _persistFallbackPool();
     _scheduleReliabilityPersist();
-    // RC.11-C1: this is the other pool write path (`:1117` is the failover
-    // callback), so a freshness transition may have changed with it.
+    // RC.11-C1: a pool update may change when saved latency evidence expires.
     _scheduleFreshnessTick();
   }
 
@@ -1769,9 +1858,8 @@ class ChainProxyManager extends ChangeNotifier {
   ///
   /// A delay test that succeeded is evidence the node answers, which is the same
   /// thing the chain probe records when a hop reports healthy - not a guess. It
-  /// is only applied to nodes already in the fallback pool: adding the node
-  /// would change what failover may pick, and measuring a node is not a reason
-  /// to promote it to a candidate.
+  /// is only applied to nodes already in the saved diagnostics metadata.
+  /// Measuring a node does not add it or change the active route.
   ///
   /// Returns true when a candidate was found and updated.
   Future<bool> recordNodeObservation(
@@ -1826,10 +1914,9 @@ class ChainProxyManager extends ChangeNotifier {
   /// **P1.3-C1 — 写入边界（重要，勿误解为「候选状态的统一回写」）**：
   ///  * 本函数累积 `statsByContext`（reliability 样本，按当前 network
   ///    fingerprint 分桶），并在探测到有效延迟时发布 `nodeLatency`；
-  ///  * **不写** `candidate.health` / `candidate.latencyMs` /
-  ///    `candidate.lastChecked` —— 这三个字段原本由 failover 路径写入
-  ///    （`ChainFailoverService._updateCandidateStats`），该路径已在 `7916804c`
-  ///    删除，因此当前**没有任何生产路径**更新它们；
+  ///  * `candidate.health` / `candidate.latencyMs` /
+  ///    `candidate.lastChecked` are legacy fields and are not updated by the
+  ///    current production probe path;
   ///  * **覆盖范围**：`report.hops` 只包含**当前生效链路**的跳（最多 3 跳），
   ///    因此一次回写最多命中 ≤3 个候选；pool 内其余候选**不会**因健康检查而更新。
   ///
@@ -1873,9 +1960,8 @@ class ChainProxyManager extends ChangeNotifier {
         // context instead of merging every network into one bucket.
         final context = networkFingerprintProvider.getCurrentFingerprint();
 
-        // Same classification and decay semantics the failover writer used
-        // before it was deleted in `7916804c`, so one node has one history
-        // regardless of which path observed it.
+        // Record this observation consistently, independent of which current
+        // probe path observed the node.
         final bool? isSuccess = switch (matchedHop.healthStatus) {
           ChainHealthStatus.healthy || ChainHealthStatus.degraded => true,
           ChainHealthStatus.failed || ChainHealthStatus.unavailable => false,
@@ -1898,9 +1984,8 @@ class ChainProxyManager extends ChangeNotifier {
         );
         newMap[context] = newStats;
 
-        // The manual chain probe used to record reliability only, and the
-        // failover writer was the sole producer of `nodeLatency` — so a probed
-        // node still rendered as 「暂无延迟」 in the picker and the card. Its own
+        // Publish the probe's measured hop latency so the picker and card show
+        // an observation for this node. Its own
         // hop latency is exactly the number those views want, so publish it
         // here, tagged with the network context it was measured on.
         final int? hopLatency = matchedHop.latencyMs;

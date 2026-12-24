@@ -21,7 +21,7 @@ import 'package:fluxora/state.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() async {
-    SharedPreferences.setMockInitialValues({'force_loopback_controller': false});
+    SharedPreferences.setMockInitialValues({});
     await preferences.sharedPreferencesCompleter.future;
     await AppLocalizations.load(const Locale('en'));
   });
@@ -47,10 +47,11 @@ void main() {
   );
 
   setUp(() async {
+    globalState.chainPolicyAliases = {};
     fake = _FakeClashCore();
     clashCore.clashInterface = fake;
 
-    // Exercise the mobile mode-switch path without the desktop TUN readback.
+    // Exercise shared mode updates without invoking desktop TUN readback.
     System.platformOverride = 'android';
 
     globalState.appState = AppState(
@@ -128,6 +129,47 @@ void main() {
   }
 
   // ── Node selection ───────────────────────────────────────────────────────
+
+  for (final rejected in [false, true]) {
+    testWidgets(
+      'chained policy mirrors manual choice and rolls back on rejection: $rejected',
+      (tester) async {
+        final controller = await pump(tester, selected: {groupName: oldNode});
+        const alias = '🔗中转·Policy';
+        globalState.chainPolicyAliases = {
+          alias: (
+            source: groupName,
+            members: {oldNode: 'old-alias', newNode: 'new-alias'},
+          ),
+        };
+        fake.selections.addAll({groupName: oldNode, alias: 'old-alias'});
+        capturedRef.read(groupsProvider.notifier).value = [
+          group(groupName, oldNode),
+          group(alias, 'old-alias'),
+        ];
+        controller.readBack = () => [
+          for (final entry in fake.selections.entries)
+            group(entry.key, entry.value),
+        ];
+        if (rejected) fake.reject.add(alias);
+        final result = controller.changeProxy(
+          groupName: groupName,
+          proxyName: newNode,
+        );
+        if (rejected) {
+          await expectLater(result, throwsStateError);
+          expect(fake.selections[groupName], oldNode);
+          expect(fake.selections[alias], 'old-alias');
+          expect(selectedMap()[groupName], oldNode);
+        } else {
+          await result;
+          expect(fake.selections[groupName], newNode);
+          expect(fake.selections[alias], 'new-alias');
+          expect(selectedMap()[alias], 'new-alias');
+        }
+      },
+    );
+  }
 
   testWidgets('a native error string preserves the confirmed node', (
     tester,
@@ -302,6 +344,52 @@ void main() {
 
   // ── changeMode ───────────────────────────────────────────────────────────
 
+  testWidgets(
+    'quick mode apply failure restores the previous mode and reports failure',
+    (tester) async {
+      final controller = await pump(tester);
+      final previous = capturedRef.read(patchClashConfigProvider).mode;
+      fake.updateError = 'rejected config';
+      await expectLater(
+        controller.changeMode(Mode.global, reportFailure: true),
+        throwsA('rejected config'),
+      );
+      expect(capturedRef.read(patchClashConfigProvider).mode, previous);
+      expect(fake.closeCalls, 0);
+      await tester.pump(const Duration(seconds: 3));
+    },
+  );
+
+  testWidgets('quick mode requires matching Core readback', (tester) async {
+    final controller = await pump(tester);
+    final previous = capturedRef.read(patchClashConfigProvider).mode;
+    fake.modeReadback = Mode.rule;
+    await expectLater(
+      controller.changeMode(Mode.global, reportFailure: true),
+      throwsStateError,
+    );
+    expect(capturedRef.read(patchClashConfigProvider).mode, previous);
+    fake.modeReadback = Mode.global;
+    await controller.changeMode(Mode.global, reportFailure: true);
+    expect(capturedRef.read(patchClashConfigProvider).mode, Mode.global);
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  for (final close in [false, true]) {
+    testWidgets('mode switch respects close existing connections: $close', (
+      tester,
+    ) async {
+      final controller = await pump(tester);
+      capturedRef
+          .read(appSettingProvider.notifier)
+          .updateState((state) => state.copyWith(closeConnections: close));
+      await controller.changeMode(Mode.global);
+      await tester.pump(const Duration(seconds: 3));
+      expect(fake.closeCalls, close ? 1 : 0);
+      expect(capturedRef.read(patchClashConfigProvider).mode, Mode.global);
+    });
+  }
+
   testWidgets('changeMode — a rejected group sync is rolled back', (
     tester,
   ) async {
@@ -331,10 +419,24 @@ void main() {
 
     expect(selectedMap()['GLOBAL'], dedicated);
   });
+
+  testWidgets(
+    'mode-associated node sync treats native error strings as rejection',
+    (tester) async {
+      final controller = await pump(tester, selected: {'Other': dedicated});
+      fake.nativeError = true;
+      await controller.changeMode(Mode.global);
+      await tester.pump(const Duration(seconds: 3));
+      expect(selectedMap()['GLOBAL'], isNot(dedicated));
+    },
+  );
 }
 
 /// Core double: only the methods these paths reach are real.
 class _FakeClashCore implements ClashHandlerInterface {
+  int closeCalls = 0;
+  String updateError = '';
+  Mode modeReadback = Mode.rule;
   bool acceptAll = true;
   bool nativeError = false;
   final Set<String> reject = <String>{};
@@ -343,6 +445,9 @@ class _FakeClashCore implements ClashHandlerInterface {
   final Map<String, String> selections = {};
   bool confirmSelection = true;
   Future<void> Function(ChangeProxyParams)? beforeChange;
+
+  @override
+  bool get hasLiveProcess => true;
 
   @override
   Future<String> changeProxy(ChangeProxyParams changeProxyParams) async {
@@ -365,13 +470,16 @@ class _FakeClashCore implements ClashHandlerInterface {
   };
 
   @override
-  Future<bool> closeConnections() async => true;
+  Future<bool> closeConnections() async {
+    closeCalls++;
+    return true;
+  }
 
   @override
   FutureOr<bool> flushDnsCache() => true;
 
   @override
-  Future<String> getMode() async => 'rule';
+  Future<String> getMode() async => modeReadback.name;
 
   /// `_updateClashConfig` schedules an idle GC 2 s after a successful push.
   @override
@@ -379,7 +487,10 @@ class _FakeClashCore implements ClashHandlerInterface {
 
   /// `_updateClashConfig` throws when the core answers with a message.
   @override
-  Future<String> updateConfig(UpdateParams updateParams, {String? controllerAddress}) async => '';
+  Future<String> updateConfig(
+    UpdateParams updateParams, {
+    String? externalController,
+  }) async => updateError;
 
   @override
   dynamic noSuchMethod(Invocation invocation) {

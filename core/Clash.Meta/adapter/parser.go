@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"crypto/x509"
 	"fmt"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
@@ -20,6 +21,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		DialerForAPI: opt.DialerForAPI,
 		TunnelForAPI: opt.TunnelForAPI,
 		ProviderName: opt.ProviderName,
+		RootCAs:      opt.RootCAs,
 	}
 
 	var (
@@ -208,21 +210,35 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		if err != nil {
 			break
 		}
-		proxy, err = outbound.NewTailscale(*tailscaleOption)
+		proxy, err = outbound.NewManagedTailscale(*tailscaleOption)
 	case "zerotier":
 		zeroTierOption := &outbound.ZeroTierOption{BasicOption: basicOption}
 		err = decoder.Decode(mapping, zeroTierOption)
 		if err != nil {
 			break
 		}
-		proxy, err = outbound.NewZeroTier(*zeroTierOption)
+		if zeroTierOption.MeshID != "" {
+			// Managed nodes have no user-provided identity, transport overrides
+			// or extra wrappers. Keep the accepted surface explicit.
+			for key := range mapping {
+				switch key {
+				case "type", "name", "mesh-id", "mesh-credential-ref", "network", "udp", "dialer-proxy":
+				default:
+					return nil, fmt.Errorf("unsupported managed ZeroTier option")
+				}
+			}
+			if _, ok := mapping["network"].(string); !ok {
+				return nil, fmt.Errorf("managed ZeroTier requires a hexadecimal network ID string")
+			}
+		}
+		proxy, err = outbound.NewManagedZeroTier(*zeroTierOption)
 	case "easytier":
 		easyTierOption := &outbound.EasyTierOption{BasicOption: basicOption}
 		err = decoder.Decode(mapping, easyTierOption)
 		if err != nil {
 			break
 		}
-		proxy, err = outbound.NewEasyTier(*easyTierOption)
+		proxy, err = outbound.NewManagedEasyTier(*easyTierOption)
 	default:
 		return nil, fmt.Errorf("unsupport proxy type: %s", proxyType)
 	}
@@ -233,15 +249,17 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 
 	if muxMapping, muxExist := mapping["smux"].(map[string]any); muxExist {
 		muxOption := &outbound.SingMuxOption{}
-		err = decoder.Decode(muxMapping, muxOption)
-		if err != nil {
+		if err := decoder.Decode(muxMapping, muxOption); err != nil {
+			_ = proxy.Close()
 			return nil, err
 		}
 		if muxOption.Enabled {
-			proxy, err = outbound.NewSingMux(*muxOption, proxy)
+			wrapped, err := outbound.NewSingMux(*muxOption, proxy)
 			if err != nil {
+				_ = proxy.Close()
 				return nil, err
 			}
+			proxy = wrapped
 		}
 	}
 
@@ -253,6 +271,7 @@ type proxyOption struct {
 	DialerForAPI C.Dialer
 	TunnelForAPI C.Tunnel
 	ProviderName string
+	RootCAs      *x509.CertPool
 }
 
 func applyProxyOptions(options ...ProxyOption) proxyOption {
@@ -280,5 +299,11 @@ func WithTunnelForAPI(tunnel C.Tunnel) ProxyOption {
 func WithProviderName(name string) ProxyOption {
 	return func(opt *proxyOption) {
 		opt.ProviderName = name
+	}
+}
+
+func WithRootCAs(pool *x509.CertPool) ProxyOption {
+	return func(opt *proxyOption) {
+		opt.RootCAs = pool
 	}
 }

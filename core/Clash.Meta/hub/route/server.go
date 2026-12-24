@@ -33,7 +33,8 @@ import (
 )
 
 var (
-	uiPath = ""
+	uiPath    = ""
+	uiPathMux sync.RWMutex
 
 	httpServer   *http.Server
 	httpListener net.Listener
@@ -64,6 +65,7 @@ type Memory struct {
 
 type Config struct {
 	Addr           string
+	ExternalUI     string
 	TLSAddr        string
 	UnixAddr       string
 	PipeAddr       string
@@ -107,7 +109,19 @@ func ReCreateServer(cfg *Config) error {
 }
 
 func SetUIPath(path string) {
-	uiPath = C.Path.Resolve(path)
+	setExternalUIPath(C.Path.Resolve(path))
+}
+
+func setExternalUIPath(path string) {
+	uiPathMux.Lock()
+	defer uiPathMux.Unlock()
+	uiPath = path
+}
+
+func externalUIPath() string {
+	uiPathMux.RLock()
+	defer uiPathMux.RUnlock()
+	return uiPath
 }
 
 func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
@@ -116,6 +130,9 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 	if isDebug {
 		r.Mount("/debug", func() http.Handler {
 			r := chi.NewRouter()
+			if secret != "" {
+				r.Use(authentication(secret))
+			}
 			r.Put("/gc", func(w http.ResponseWriter, r *http.Request) {
 				debug.FreeOSMemory()
 			})
@@ -151,7 +168,7 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 
 	})
 
-	if uiPath != "" {
+	if uiPath := externalUIPath(); uiPath != "" {
 		r.Group(func(r chi.Router) {
 			fs := http.StripPrefix("/ui", http.FileServer(http.Dir(uiPath)))
 			r.Get("/ui", http.RedirectHandler("/ui/", http.StatusTemporaryRedirect).ServeHTTP)
@@ -170,7 +187,9 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 func closeHTTP() {
 	if httpServer != nil {
 		_ = httpServer.Close()
-		_ = httpListener.Close()
+		if httpListener != nil {
+			_ = httpListener.Close()
+		}
 		httpServer, httpListener, httpConfig = nil, nil, nil
 	}
 }
@@ -194,6 +213,10 @@ func bindHTTP(cfg *Config) error {
 func start(cfg *Config) error {
 	httpMux.Lock()
 	defer httpMux.Unlock()
+	previousUIPath := externalUIPath()
+	if cfg.ExternalUI != "" {
+		SetUIPath(cfg.ExternalUI)
+	}
 	if cfg.Addr == "" {
 		closeHTTP()
 		return nil
@@ -205,12 +228,17 @@ func start(cfg *Config) error {
 		if oldPort == newPort && newPort != "0" {
 			closeHTTP()
 			if err := bindHTTP(cfg); err != nil {
+				setExternalUIPath(previousUIPath)
 				return errors.Join(err, bindHTTP(previous))
 			}
 			return nil
 		}
 	}
-	return bindHTTP(cfg)
+	if err := bindHTTP(cfg); err != nil {
+		setExternalUIPath(previousUIPath)
+		return err
+	}
+	return nil
 }
 
 func startTLS(cfg *Config) {

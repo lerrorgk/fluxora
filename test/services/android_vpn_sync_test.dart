@@ -5,12 +5,37 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/models/models.dart';
 import 'package:fluxora/plugins/service.dart';
+import 'package:fluxora/plugins/vpn.dart';
 import 'package:fluxora/state.dart';
 
 void main() {
+  testWidgets(
+    'pending service inspection has a deadline without restarting VPN',
+    (tester) async {
+      final calls = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('service'),
+        (call) async {
+          calls.add(call.method);
+          return 'PENDING';
+        },
+      );
+      String? result;
+      unawaited(
+        Service()
+            .waitForSettledRunState(timeout: const Duration(seconds: 2))
+            .then((value) => result = value),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 2));
+      expect(result, 'PENDING');
+      expect(calls, everyElement('runState'));
+    },
+  );
   TestWidgetsFlutterBinding.ensureInitialized();
 
   const channel = MethodChannel('service');
+  const vpnChannel = MethodChannel('vpn');
   bool? mockStatusResult;
   bool shouldThrow = false;
   int methodCallCount = 0;
@@ -55,7 +80,19 @@ void main() {
     globalState.testStartTimeOverride = null;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, null);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(vpnChannel, null);
     globalState.stopUpdateTasks();
+  });
+
+  test('reads current physical DNS for the Android cold-start sync', () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(vpnChannel, (call) async {
+          if (call.method == 'getCurrentDns') return '223.5.5.5,119.29.29.29';
+          return null;
+        });
+
+    expect(await Vpn().getCurrentDns(), '223.5.5.5,119.29.29.29');
   });
 
   test(
@@ -83,6 +120,29 @@ void main() {
     await firstStatus!.future;
     cancel.complete();
     expect(await pending, isFalse);
+  });
+
+  testWidgets('native STOP ends a pending start without the 90-second wait', (
+    tester,
+  ) async {
+    System.platformOverride = 'windows';
+    bool? result;
+    final waiting = Service()
+        .waitForVpnStart(timeout: const Duration(seconds: 2))
+        .then((value) => result = value);
+    await tester.pump();
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      'service',
+      const StandardMethodCodec().encodeMethodCall(
+        const MethodCall('runStateChanged', 'STOP'),
+      ),
+      (_) {},
+    );
+    await tester.pump();
+    final immediate = result;
+    await tester.pump(const Duration(seconds: 2));
+    await waiting;
+    expect(immediate, isFalse);
   });
 
   // A. VPN Status true
@@ -148,6 +208,28 @@ void main() {
   });
 
   // E. Non-Android
+  test(
+    'an older native status cannot overwrite a newer stopped observation',
+    () async {
+      final oldStatus = Completer<bool>();
+      var calls = 0;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            if (call.method == 'status') {
+              return calls++ == 0 ? oldStatus.future : false;
+            }
+            return null;
+          });
+      final old = globalState.syncVpnState();
+      await Future<void>.delayed(Duration.zero);
+      await globalState.syncVpnState();
+      oldStatus.complete(true);
+      await old;
+      expect(globalState.startTime, isNull);
+      expect(globalState.appState.runTime, isNull);
+    },
+  );
+
   test('E. returns early on non-Android platforms', () async {
     System.platformOverride = 'windows'; // Bypass Android check
 
@@ -160,5 +242,22 @@ void main() {
     expect(methodCallCount, 0);
     // State is unchanged
     expect(globalState.appState.runTime, 100);
+  });
+
+  testWidgets('restart readiness stops waiting at its shorter deadline', (
+    tester,
+  ) async {
+    System.platformOverride = 'windows';
+    mockStatusResult = false;
+    bool? result;
+    unawaited(
+      Service()
+          .waitForVpnStart(timeout: const Duration(seconds: 15))
+          .then((value) => result = value),
+    );
+    await tester.pump(const Duration(seconds: 14));
+    expect(result, isNull);
+    await tester.pump(const Duration(seconds: 1));
+    expect(result, isFalse);
   });
 }

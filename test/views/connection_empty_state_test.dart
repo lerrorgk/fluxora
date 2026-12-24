@@ -19,6 +19,7 @@ import 'package:fluxora/state.dart';
 import 'package:fluxora/views/connection/connections.dart';
 import 'package:fluxora/views/connection/requests.dart';
 import 'package:fluxora/widgets/widgets.dart';
+import '../support/test_localizations.dart';
 
 /// Phase 1C-2 B3 — pins the migrated empty state of the two connection pages.
 ///
@@ -36,6 +37,13 @@ void main() {
     appPathSandbox = Directory.systemTemp.createTempSync('fluxora_empty_b3_');
     PathProviderPlatform.instance = _FakePathProviderPlatform(appPathSandbox);
     await AppLocalizations.load(const Locale('zh', 'CN'));
+    await (FontLoader('HarmonyOS_Sans')..addFont(
+          rootBundle.load('assets/fonts/HarmonyOS_Sans_SC_Regular.ttf'),
+        ))
+        .load();
+    await (FontLoader(
+      'MaterialIcons',
+    )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
   });
 
   tearDownAll(() async {
@@ -90,6 +98,21 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           child: MaterialApp(
+            locale: testLocale,
+            supportedLocales: testSupportedLocales,
+            localizationsDelegates: testLocalizationsDelegates,
+            theme: fluxoraMaterialTheme(
+              ThemeData(
+                platform: TargetPlatform.windows,
+                fontFamily: 'HarmonyOS_Sans',
+                colorScheme: fluxoraSchemeFromSeed(
+                  seed: FluxoraColors.brandSeed,
+                  brightness: Brightness.dark,
+                  variant: DynamicSchemeVariant.tonalSpot,
+                ),
+              ),
+              FluxoraSurfaceStyle.hybrid,
+            ),
             home: Builder(
               builder: (ctx) => MediaQuery(
                 data: MediaQuery.of(
@@ -122,6 +145,59 @@ void main() {
       }
     }
   }
+
+  testWidgets('ConnectionsView空态在内容区居中且区分连接范围', (tester) async {
+    System.platformOverride = 'windows';
+    const windowChannel = MethodChannel('window_manager');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      windowChannel,
+      (call) async => call.method == 'isVisible' ? true : null,
+    );
+    addTearDown(() {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        windowChannel,
+        null,
+      );
+      System.platformOverride = null;
+    });
+
+    const size = Size(1280, 800);
+    await pumpAt(
+      tester,
+      size,
+      1.0,
+      seedGlobals(const ConnectionsView(respectCurrentPage: false)),
+    );
+    await tester.pumpAndSettle();
+
+    final state = find.byType(FluxoraEmptyState);
+    final region = find.byKey(const ValueKey('connections-empty-state'));
+    final artwork = find.byKey(const ValueKey('connection-empty-artwork'));
+    expect(state, findsOneWidget);
+    expect(artwork, findsOneWidget);
+    expect(tester.getSize(artwork), const Size(76, 76));
+    expect(tester.getCenter(state).dx, closeTo(tester.getCenter(region).dx, 1));
+    expect(tester.getCenter(state).dy, closeTo(tester.getCenter(region).dy, 1));
+    expect(
+      find.descendant(
+        of: artwork,
+        matching: find.byIcon(Icons.swap_calls_rounded),
+      ),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.text(appLocalizations.connectionDisabled));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: artwork,
+        matching: find.byIcon(Icons.history_rounded),
+      ),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _FakePathProviderPlatform extends Fake

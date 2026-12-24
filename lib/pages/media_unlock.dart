@@ -11,10 +11,7 @@ import 'package:flutter_svg/svg.dart';
 class MediaUnlockPage extends ConsumerStatefulWidget {
   final SheetType type;
 
-  const MediaUnlockPage({
-    super.key,
-    this.type = SheetType.page,
-  });
+  const MediaUnlockPage({super.key, this.type = SheetType.page});
 
   @override
   ConsumerState<MediaUnlockPage> createState() => _MediaUnlockPageState();
@@ -41,67 +38,21 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
         ? MediaCategory.values
         : MediaCategory.values.where((c) => c != MediaCategory.china).toList();
     final categories = [null, ...availableCategories];
-    return SizedBox(
-      height: 34,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        itemCount: categories.length,
-        separatorBuilder: (_, _) => const SizedBox(width: 8),
-        itemBuilder: (context, index) {
-          final cat = categories[index];
-          final isSelected = _selectedCategory == cat;
-          return FilterChip(
-            selected: isSelected,
+    return CategoryFilterBar(
+      children: [
+        for (final category in categories)
+          CategoryFilterChip(
+            selected: _selectedCategory == category,
             showCheckmark: false,
-            label: Text(_getCategoryLabel(cat)),
-            labelStyle: context.textTheme.labelMedium?.copyWith(
-              color: isSelected
-                  ? context.colorScheme.onPrimary
-                  : context.colorScheme.onSurfaceVariant,
-              fontWeight: isSelected ? FontWeight.w600 : FontWeight.normal,
-            ),
-            backgroundColor: context.colorScheme.surfaceContainerHigh,
-            selectedColor: context.colorScheme.primary,
-            side: BorderSide.none,
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(FluxoraRadius.sm),
-            ),
+            label: _getCategoryLabel(category),
             onSelected: (_) {
               setState(() {
-                _selectedCategory = cat;
+                _selectedCategory = category;
               });
             },
-          );
-        },
-      ),
+          ),
+      ],
     );
-  }
-
-  String _getStatusText(MediaUnlockStatus status, [MediaPlatform? platform]) {
-    switch (status) {
-      case MediaUnlockStatus.unlocked:
-        if (platform?.category == MediaCategory.streaming) {
-          return appLocalizations.mediaUnlocked;
-        }
-        return appLocalizations.unlocked;
-      case MediaUnlockStatus.limited:
-        if (platform?.category == MediaCategory.streaming) {
-          return appLocalizations.limitedUnlock;
-        }
-        return appLocalizations.flagged;
-      case MediaUnlockStatus.flagged:
-        return appLocalizations.flagged;
-      case MediaUnlockStatus.blocked:
-        return appLocalizations.notUnlocked;
-      case MediaUnlockStatus.failed:
-        return appLocalizations.checkFailed;
-      case MediaUnlockStatus.testing:
-        return appLocalizations.testing;
-      case MediaUnlockStatus.unknown:
-        return '-';
-    }
   }
 
   String _getPlatformSvgPath(MediaPlatform platform) {
@@ -117,7 +68,8 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
     final colorfulIcons = ref.watch(
       appSettingProvider.select((state) => state.mediaUnlockColorfulIcons),
     );
-    final isBrandColor = status == null ||
+    final isBrandColor =
+        status == null ||
         status == MediaUnlockStatus.unknown ||
         status == MediaUnlockStatus.testing ||
         status == MediaUnlockStatus.unlocked ||
@@ -166,7 +118,9 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
 
   void _showPinnedSettingsDialog() {
     final appSetting = ref.read(appSettingProvider);
-    final currentPinned = List<MediaPlatform>.from(appSetting.pinnedMediaPlatforms);
+    final currentPinned = List<MediaPlatform>.from(
+      appSetting.pinnedMediaPlatforms,
+    );
     final isChinese = Localizations.localeOf(context).languageCode == 'zh';
     final availableCategories = isChinese
         ? MediaCategory.values
@@ -238,15 +192,16 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
                                 ),
                                 child: Text(
                                   _getCategoryLabel(category),
-                                  style:
-                                      context.textTheme.labelMedium?.copyWith(
-                                    color: context.colorScheme.primary,
-                                    fontWeight: FontWeight.bold,
-                                  ),
+                                  style: context.textTheme.labelMedium
+                                      ?.copyWith(
+                                        color: context.colorScheme.primary,
+                                        fontWeight: FontWeight.bold,
+                                      ),
                                 ),
                               ),
-                              for (final platform in MediaPlatform.values
-                                  .where((p) => p.category == category))
+                              for (final platform in MediaPlatform.values.where(
+                                (p) => p.category == category,
+                              ))
                                 CheckboxListTile(
                                   dense: true,
                                   contentPadding: EdgeInsets.zero,
@@ -257,7 +212,8 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
                                     alignment: Alignment.center,
                                     decoration: BoxDecoration(
                                       color: context
-                                          .colorScheme.surfaceContainerHigh,
+                                          .colorScheme
+                                          .surfaceContainerHigh,
                                       shape: BoxShape.circle,
                                     ),
                                     child: _buildPlatformIcon(
@@ -324,7 +280,9 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
           child: Consumer(
             builder: (context, ref, _) {
               final setting = ref.watch(appSettingProvider);
-              void updateSetting(AppSettingProps Function(AppSettingProps) updater) {
+              void updateSetting(
+                AppSettingProps Function(AppSettingProps) updater,
+              ) {
                 final latest = ref.read(appSettingProvider);
                 ref.read(appSettingProvider.notifier).value = updater(latest);
                 globalState.appController.savePreferencesDebounce();
@@ -345,12 +303,15 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
                     ),
                   ),
                   ListItem.switchItem(
-                    title: Text(appLocalizations.mediaUnlockRefreshOnNodeChange),
+                    title: Text(
+                      appLocalizations.mediaUnlockRefreshOnNodeChange,
+                    ),
                     delegate: SwitchDelegate(
                       value: setting.mediaUnlockRefreshOnNodeChange,
                       onChanged: (value) {
                         updateSetting(
-                          (s) => s.copyWith(mediaUnlockRefreshOnNodeChange: value),
+                          (s) =>
+                              s.copyWith(mediaUnlockRefreshOnNodeChange: value),
                         );
                       },
                     ),
@@ -404,11 +365,7 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
             width: 1,
             color: context.colorScheme.outlineVariant.withValues(alpha: 0.3),
           ),
-          _buildSummaryItem(
-            appLocalizations.other,
-            '$other',
-            Colors.orange,
-          ),
+          _buildSummaryItem(appLocalizations.other, '$other', Colors.orange),
           Container(
             height: 24,
             width: 1,
@@ -456,28 +413,31 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
     bool isItemTesting = false,
     required bool showExtraDetails,
   }) {
-    final isTesting = isItemTesting ||
+    final isTesting =
+        isItemTesting ||
         (isGlobalLoading &&
             (result == null || result.status == MediaUnlockStatus.testing));
-    final status = result?.status ??
+    final status =
+        result?.status ??
         (isTesting ? MediaUnlockStatus.testing : MediaUnlockStatus.unknown);
     final color = isTesting
         ? context.colorScheme.primary
         : status.statusColor(context.colorScheme);
     final statusText = isTesting
         ? appLocalizations.testing
-        : _getStatusText(status, platform);
+        : mediaUnlockStatusLabel(status, platform);
     final rawRegion = result?.region;
     final region = rawRegion != null && rawRegion.isNotEmpty
         ? utils.normalizeRegion(rawRegion)
         : null;
     final regionDisplay = region != null && region.isNotEmpty
         ? (region.length == 2
-            ? '${utils.countryCodeToEmoji(region)} $region'
-            : region)
+              ? '${utils.countryCodeToEmoji(region)} $region'
+              : region)
         : null;
     final latencyText = result?.latency != null ? '${result!.latency}ms' : null;
-    final isBrandColor = status == MediaUnlockStatus.unknown ||
+    final isBrandColor =
+        status == MediaUnlockStatus.unknown ||
         status == MediaUnlockStatus.testing ||
         status == MediaUnlockStatus.unlocked ||
         status == MediaUnlockStatus.limited ||
@@ -486,15 +446,15 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
     final ip = result?.ip;
     final isWarp = result?.isWarp == true;
     final isChinaCategory = platform.category == MediaCategory.china;
-    final showColo = !isChinaCategory &&
+    final showColo =
+        !isChinaCategory &&
             (showExtraDetails || platform.pinColoBadge) &&
             colo != null &&
             colo.isNotEmpty
         ? colo
         : null;
     final showWarp = !isChinaCategory && showExtraDetails && isWarp;
-    final showIp =
-        showExtraDetails && ip != null && ip.isNotEmpty ? ip : null;
+    final showIp = showExtraDetails && ip != null && ip.isNotEmpty ? ip : null;
 
     return Container(
       key: ValueKey(platform),
@@ -517,11 +477,7 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
                   : color.withValues(alpha: 0.12),
               shape: BoxShape.circle,
             ),
-            child: _buildPlatformIcon(
-              platform,
-              status: status,
-              size: 20,
-            ),
+            child: _buildPlatformIcon(platform, status: status, size: 20),
           ),
           const SizedBox(width: 12),
           Expanded(
@@ -562,7 +518,9 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
                           ),
                           decoration: BoxDecoration(
                             color: context.colorScheme.surfaceContainerHighest,
-                            borderRadius: BorderRadius.circular(FluxoraRadius.badge),
+                            borderRadius: BorderRadius.circular(
+                              FluxoraRadius.badge,
+                            ),
                           ),
                           child: Text(
                             showColo,
@@ -581,7 +539,9 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
                           ),
                           decoration: BoxDecoration(
                             color: Colors.orange.withValues(alpha: 0.15),
-                            borderRadius: BorderRadius.circular(FluxoraRadius.badge),
+                            borderRadius: BorderRadius.circular(
+                              FluxoraRadius.badge,
+                            ),
                           ),
                           child: Text(
                             'WARP',
@@ -628,11 +588,7 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
                   SizedBox(
                     width: 10,
                     height: 10,
-                    child: SpinKitRing(
-                      color: color,
-                      lineWidth: 1.2,
-                      size: 10,
-                    ),
+                    child: SpinKitRing(color: color, lineWidth: 1.2, size: 10),
                   ),
                   const SizedBox(width: 4),
                 ] else ...[
@@ -694,11 +650,7 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
           padding: const EdgeInsets.fromLTRB(20, 14, 16, 6),
           child: Row(
             children: [
-              Icon(
-                icon,
-                size: 16,
-                color: color,
-              ),
+              Icon(icon, size: 16, color: color),
               const SizedBox(width: 8),
               Text(
                 '$title (${platforms.length})',
@@ -744,19 +696,19 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
         final basePlatforms = isChinese
             ? MediaPlatform.values
             : MediaPlatform.values
-                .where((p) => p.category != MediaCategory.china)
-                .toList();
+                  .where((p) => p.category != MediaCategory.china)
+                  .toList();
 
         final effectiveCategory =
             (!isChinese && _selectedCategory == MediaCategory.china)
-                ? null
-                : _selectedCategory;
+            ? null
+            : _selectedCategory;
 
         final displayedPlatforms = effectiveCategory == null
             ? basePlatforms
             : basePlatforms
-                .where((p) => p.category == effectiveCategory)
-                .toList();
+                  .where((p) => p.category == effectiveCategory)
+                  .toList();
 
         for (final p in displayedPlatforms) {
           final status = state.results[p]?.status;
@@ -771,11 +723,11 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
 
         return AdaptiveSheetScaffold(
           type: widget.type,
-          title: appLocalizations.mediaUnlock,
+          title: context.l10n.mediaUnlock,
           actions: [
             IconButton(
               icon: const Icon(Icons.tune_rounded),
-              tooltip: appLocalizations.mediaUnlockDisplaySettings,
+              tooltip: context.l10n.mediaUnlockDisplaySettings,
               onPressed: _showPinnedSettingsDialog,
             ),
             IconButton(
@@ -784,7 +736,7 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
                   : () {
                       mediaUnlockState.checkAll(force: true);
                     },
-              tooltip: appLocalizations.retry,
+              tooltip: context.l10n.retry,
               icon: state.isLoading
                   ? SizedBox(
                       width: 16,
@@ -812,7 +764,7 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
               SliverToBoxAdapter(child: _buildCategoryTabs(isChinese)),
               const SliverToBoxAdapter(child: SizedBox(height: 8)),
               ..._buildStatusSectionSlivers(
-                title: appLocalizations.notUnlocked,
+                title: context.l10n.notUnlocked,
                 icon: Icons.cancel_outlined,
                 color: context.colorScheme.error,
                 platforms: blockedList,
@@ -820,7 +772,7 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
                 showExtraDetails: showExtraDetails,
               ),
               ..._buildStatusSectionSlivers(
-                title: appLocalizations.other,
+                title: context.l10n.other,
                 icon: Icons.help_outline_rounded,
                 color: mediaUnlockOrange,
                 platforms: otherList,
@@ -829,8 +781,8 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage> {
               ),
               ..._buildStatusSectionSlivers(
                 title: _selectedCategory == MediaCategory.streaming
-                    ? appLocalizations.mediaUnlocked
-                    : appLocalizations.unlocked,
+                    ? context.l10n.mediaUnlocked
+                    : context.l10n.unlocked,
                 icon: Icons.check_circle_outline_rounded,
                 color: mediaUnlockGreen,
                 platforms: unlockedList,

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -10,9 +11,12 @@ import 'package:fluxora/enum/enum.dart';
 import 'package:fluxora/manager/chain_proxy_manager.dart';
 import 'package:fluxora/manager/warp_manager.dart';
 import 'package:fluxora/models/models.dart';
+import 'package:fluxora/models/warp_config.dart';
+import 'package:fluxora/widgets/widgets.dart';
 import 'package:fluxora/providers/providers.dart';
 import 'package:fluxora/state.dart';
 import 'package:fluxora/views/proxies/warp_view.dart';
+import 'package:fluxora/views/proxies/notification_switch_card.dart';
 import 'package:fluxora/common/theme.dart';
 import '../../support/render_capture.dart';
 
@@ -111,6 +115,10 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      });
 
       // Seed the fixture through the *reused* container instead of overriding a
       // per-test scope. `Groups.onUpdate` writes straight to
@@ -139,7 +147,12 @@ void main() {
             localizationsDelegates: const [AppLocalizationDelegate()],
             supportedLocales: const [Locale('en')],
             locale: const Locale('en'),
-            home: const WarpView(),
+            home: Builder(
+              builder: (context) {
+                globalState.measure = Measure.of(context, 1);
+                return const WarpView();
+              },
+            ),
           ),
         ),
       );
@@ -179,9 +192,9 @@ void main() {
       await tester.pump(const Duration(milliseconds: 400));
 
       expect(
-        find.text(appLocalizations.warpStr63),
+        find.byType(SwitchCard),
         findsOneWidget,
-        reason: 'the hop picker sheet must be open',
+        reason: 'WARP opens the shared hop picker directly',
       );
     }
 
@@ -275,7 +288,6 @@ void main() {
       expect(find.text('HopInternal'), findsNothing);
 
       // ── the 「策略组」 section still offers proxy groups independently ──────
-      expect(find.text(appLocalizations.warpStr84), findsOneWidget);
       expect(find.text('Airport-Manual'), findsOneWidget);
       expect(find.text('Airport-Auto'), findsOneWidget);
       // …but the internal groups are not offered as策略组 either.
@@ -308,7 +320,13 @@ void main() {
             size: const Size(390, 844),
           );
           expect(find.text('node-499'), findsNothing);
-          final view = find.byType(CustomScrollView);
+          final view = find.descendant(
+            of: find.byType(SwitchCard),
+            matching: find.byWidgetPredicate(
+              (widget) =>
+                  widget is ListView && widget.scrollDirection == Axis.vertical,
+            ),
+          );
           expect(view, findsOneWidget);
           if (const bool.fromEnvironment('FEEDBACK_CAPTURE')) {
             await captureFlutterFrame(
@@ -381,5 +399,104 @@ void main() {
       expect(find.text(chainGroupName), findsNothing);
       expect(find.text('Tokyo-01'), findsOneWidget);
     });
+
+    for (final size in [
+      const Size(320, 640),
+      const Size(390, 844),
+      const Size(1200, 820),
+    ]) {
+      for (final brightness in Brightness.values) {
+        testWidgets(
+          'direct WARP mode can be selected and persists $size $brightness',
+          (tester) async {
+            await tester.runAsync(
+              () => warpManager.updateConfig(
+                (c) => c.copyWith(routingMode: WarpRoutingMode.warpOverProxy),
+                reloadCore: false,
+              ),
+            );
+            await openHopPicker(tester, [], size: size, brightness: brightness);
+            Navigator.of(tester.element(find.byType(SwitchCard))).pop();
+            await tester.pumpAndSettle();
+            tester
+                .state<ScrollableState>(find.byType(Scrollable).first)
+                .position
+                .jumpTo(0);
+            await tester.pumpAndSettle();
+            await tester.ensureVisible(find.text(appLocalizations.warpStr13));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text(appLocalizations.warpStr13));
+            await tester.pumpAndSettle();
+            expect(find.text('Direct WARP'), findsOneWidget);
+            if (const bool.fromEnvironment('FEEDBACK_CAPTURE')) {
+              await captureFlutterFrame(
+                tester,
+                find.byKey(const ValueKey('warp-capture')),
+                'build/feedback_fixes/screenshots/warp-direct-${size.width.toInt()}-${brightness.name}.png',
+              );
+            }
+            await tester.tap(find.text('Direct WARP'));
+            await tester.pump();
+            final confirm = find.descendant(
+              of: find.byType(GlassAlertDialog),
+              matching: find.text(appLocalizations.warpStr78),
+            );
+            await tester.runAsync(() async {
+              final saved = Completer<void>();
+              void onSaved() {
+                if (warpManager.config.routingMode == WarpRoutingMode.direct &&
+                    !saved.isCompleted) {
+                  saved.complete();
+                }
+              }
+
+              warpManager.addListener(onSaved);
+              try {
+                await tester.tap(confirm);
+                await saved.future.timeout(const Duration(seconds: 3));
+                await Future<void>.delayed(Duration.zero);
+              } finally {
+                warpManager.removeListener(onSaved);
+              }
+            });
+            await tester.pumpAndSettle();
+            expect(warpManager.config.routingMode, WarpRoutingMode.direct);
+            final compatibility = find.byKey(
+              const ValueKey('warp-handshake-compatibility'),
+            );
+            await tester.ensureVisible(compatibility);
+            await tester.pumpAndSettle();
+            final previous = warpManager.config.handshakeCompatibility;
+            await tester.runAsync(() async {
+              final saved = Completer<void>();
+              void onSaved() {
+                if (warpManager.config.handshakeCompatibility != previous &&
+                    !saved.isCompleted) {
+                  saved.complete();
+                }
+              }
+
+              warpManager.addListener(onSaved);
+              try {
+                await tester.tap(compatibility);
+                await saved.future.timeout(const Duration(seconds: 3));
+              } finally {
+                warpManager.removeListener(onSaved);
+              }
+            });
+            await tester.pumpAndSettle();
+            expect(warpManager.config.handshakeCompatibility, !previous);
+            if (const bool.fromEnvironment('FEEDBACK_CAPTURE')) {
+              await captureFlutterFrame(
+                tester,
+                find.byKey(const ValueKey('warp-capture')),
+                'build/feedback_fixes/screenshots/warp-compat-${size.width.toInt()}-${brightness.name}.png',
+              );
+            }
+            expect(tester.takeException(), isNull);
+          },
+        );
+      }
+    }
   });
 }

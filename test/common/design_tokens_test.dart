@@ -20,8 +20,6 @@ import 'package:fluxora/common/common.dart';
 ///   implementation choice, so a future switch to absolute line heights must
 ///   not fail this guard. Numeric variants are still compared against their
 ///   level, and `numericTitle` against its own documented 1.33.
-/// * `FluxoraSpacing.settingsRowInsets()` — currently unreferenced by any call
-///   site, so its shape is not yet a contract.
 void main() {
   group('FluxoraSpacing — 4-based ladder', () {
     test('rung values', () {
@@ -253,11 +251,11 @@ void main() {
     test('semantic aliases point at the documented rung', () {
       expect(FluxoraRadius.card, FluxoraRadius.xl);
       expect(FluxoraRadius.button, FluxoraRadius.full);
-      expect(FluxoraRadius.chip, FluxoraRadius.lg);
-      expect(FluxoraRadius.dialog, FluxoraRadius.xl);
-      expect(FluxoraRadius.inputCompact, FluxoraRadius.sm);
+      expect(FluxoraRadius.chip, FluxoraRadius.full);
+      expect(FluxoraRadius.dialog, FluxoraRadius.sheet);
+      expect(FluxoraRadius.inputCompact, FluxoraRadius.md);
       expect(FluxoraRadius.icon, FluxoraRadius.sm);
-      expect(FluxoraRadius.badge, FluxoraRadius.xs);
+      expect(FluxoraRadius.badge, FluxoraRadius.sm);
       expect(FluxoraRadius.avatar, FluxoraRadius.full);
     });
 

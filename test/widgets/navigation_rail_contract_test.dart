@@ -14,6 +14,7 @@ import 'package:fluxora/state.dart';
 import 'package:fluxora/widgets/widgets.dart';
 
 import '../support/recording_app_controller.dart';
+import '../support/test_localizations.dart';
 
 /// K4 — the desktop rail's contract, driven by the **production** item list.
 ///
@@ -124,6 +125,9 @@ void main() {
           ),
         ],
         child: MaterialApp(
+          locale: testLocale,
+          supportedLocales: testSupportedLocales,
+          localizationsDelegates: testLocalizationsDelegates,
           theme: ThemeData(
             colorScheme: ColorScheme.fromSeed(
               seedColor: const Color(0xFF29D6C7),
@@ -232,14 +236,14 @@ void main() {
 
       // The pill is the first `Material` inside the rail; its colour must be the
       // shared tint over the user's active accent.
-      final pill = tester
-          .widgetList<Material>(
-            find.descendant(
-              of: find.byType(AuroraNavigationRail),
+      final pill = tester.widget<Material>(
+        find
+            .ancestor(
+              of: find.text(desktopItems().first.label.localizedName),
               matching: find.byType(Material),
-            ),
-          )
-          .firstWhere((m) => m.color != null);
+            )
+            .first,
+      );
 
       expect(
         pill.color,
@@ -252,8 +256,8 @@ void main() {
       );
       expect(
         (pill.shape! as RoundedRectangleBorder).borderRadius,
-        FluxoraRadius.mdAll,
-        reason: 'the rail pill uses the card radius token',
+        FluxoraRadius.navigationItemAll,
+        reason: 'the rail selection keeps its capsule shape in every material',
       );
     });
 
@@ -382,6 +386,7 @@ void main() {
       // Tab moves into the rail; the first stop is the first unselected item
       // after the current one, which is enough to prove the ring exists.
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
       await tester.pump();
 
       final focusedPill = tester
@@ -443,6 +448,8 @@ void main() {
         );
 
         await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
         await tester.pump();
 
         final ringed = ringedShapes().toList();
@@ -488,6 +495,15 @@ void main() {
       final items = desktopItems();
 
       final visited = <String>[];
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      expect(
+        Focus.of(
+          tester.element(find.byKey(const ValueKey('toggle-desktop-sidebar'))),
+        ).hasFocus,
+        isTrue,
+        reason: 'the sidebar control remains reachable before destinations',
+      );
       for (var i = 0; i < items.length; i++) {
         await tester.sendKeyEvent(LogicalKeyboardKey.tab);
         await tester.pump();
@@ -515,6 +531,7 @@ void main() {
       await pumpRail(tester);
 
       // Focus the second destination so the ring is not on the selected pill.
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
       await tester.pump();
@@ -733,6 +750,9 @@ void main() {
             ),
           ],
           child: MaterialApp(
+            locale: testLocale,
+            supportedLocales: testSupportedLocales,
+            localizationsDelegates: testLocalizationsDelegates,
             home: Builder(
               builder: (ctx) {
                 globalState.theme = CommonTheme.of(ctx, 1.0);

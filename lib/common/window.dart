@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -5,6 +6,7 @@ import 'package:fluxora/common/common.dart';
 import 'package:fluxora/state.dart';
 import 'package:flutter/material.dart';
 import 'package:screen_retriever/screen_retriever.dart';
+import 'package:synchronized/synchronized.dart';
 import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -37,8 +39,12 @@ class Window {
             final pos = display.visiblePosition;
             final size = display.visibleSize ?? display.size;
             if (pos == null) return false;
-            return Rect.fromLTWH(pos.dx, pos.dy, size.width, size.height)
-                .contains(Offset(left, top));
+            return Rect.fromLTWH(
+              pos.dx,
+              pos.dy,
+              size.width,
+              size.height,
+            ).contains(Offset(left, top));
           });
         } catch (_) {}
         if (isPositionValid) {
@@ -53,19 +59,31 @@ class Window {
     });
   }
 
-  void updateMacOSBrightness(Brightness brightness) {
-  }
+  void updateMacOSBrightness(Brightness brightness) {}
 
-  Future<void> show() async {
-    globalState.handleForeground();
-    render?.resume();
-    await windowManager.show();
-    await windowManager.focus();
-    if (!system.isMacOS) {
-      await windowManager.setSkipTaskbar(false);
-    }
-    await globalState.resumeForegroundUpdates();
-    await globalState.appController.syncWakelockIfNeeded();
+  final _visibility = Lock();
+
+  int _showRevision = 0;
+
+  Future<void> show() {
+    _showRevision++;
+    return _visibility.synchronized(() async {
+      globalState.handleForeground();
+      render?.resume();
+      await windowManager.show();
+      await windowManager.focus();
+      if (!system.isMacOS) {
+        await windowManager.setSkipTaskbar(false);
+      }
+      unawaited(
+        Future<void>(() async {
+          await globalState.resumeForegroundUpdates();
+          await globalState.appController.syncWakelockIfNeeded();
+        }).catchError((Object error) {
+          commonPrint.log('Window foreground refresh failed: $error');
+        }),
+      );
+    });
   }
 
   Future<bool> get isVisible async {
@@ -87,12 +105,18 @@ class Window {
     exit(0);
   }
 
-  Future<void> hide() async {
-    await windowManager.hide();
-    if (!system.isMacOS) {
-      await windowManager.setSkipTaskbar(true);
-    }
-    await globalState.handleBackground();
+  Future<void> hide({Future<void> Function()? beforeHide}) async {
+    final revision = _showRevision;
+    if (beforeHide != null) await beforeHide();
+    await _visibility.synchronized(() async {
+      // A newer tray click takes precedence over a pending preference write.
+      if (revision != _showRevision) return;
+      await windowManager.hide();
+      if (!system.isMacOS) {
+        await windowManager.setSkipTaskbar(true);
+      }
+      await globalState.handleBackground();
+    });
   }
 
   Future<void> setAlwaysOnTop(bool isPinned) async {

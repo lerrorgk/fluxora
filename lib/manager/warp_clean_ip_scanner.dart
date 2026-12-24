@@ -1,94 +1,121 @@
 import 'dart:async';
-import 'dart:io';
+import 'package:fluxora/manager/warp_manager.dart';
+import 'package:fluxora/models/warp_config.dart';
 
-/// One candidate endpoint and what the probe measured.
 class CleanIpResult {
   final String ip;
+  final int port;
   final int? latencyMs;
   final String? error;
-
-  const CleanIpResult({required this.ip, this.latencyMs, this.error});
-
+  const CleanIpResult({
+    required this.ip,
+    this.port = 2408,
+    this.latencyMs,
+    this.error,
+  });
   bool get ok => latencyMs != null;
 }
 
-/// Probes Cloudflare WARP endpoint candidates and ranks them by latency.
-///
-/// WARP itself speaks WireGuard over UDP, which needs a handshake this app does
-/// not implement in Dart. The endpoints are also ordinary Cloudflare edge IPs,
-/// so a TCP connect to 443 measures the same thing that actually matters here —
-/// how close the candidate is — without inventing a second crypto stack.
-///
-/// Caveat: when the tunnel is up, these probes travel through it. The ranking is
-/// still useful (it compares candidates against each other under the same
-/// conditions), but run it with the tunnel off for the cleanest numbers.
+/// Candidates are measured through a temporary WireGuard tunnel, including TLS
+/// and the WARP trace response. TCP reachability is not a UDP tunnel test.
 class WarpCleanIpScanner {
-  static const int _probePort = 443;
-  static const Duration _timeout = Duration(milliseconds: 1500);
-  static const int _concurrency = 12;
+  WarpCleanIpScanner({Future<WarpStatusReport> Function(String, int)? probe})
+    : _probe = probe ?? warpManager.probeEndpoint;
+  final Future<WarpStatusReport> Function(String, int) _probe;
 
-  /// Cloudflare's published WARP endpoint ranges. Sampling every address would
-  /// mean thousands of connects; these are the ranges the community actually
-  /// uses, and one per /24 is enough to find a fast PoP.
-  static List<String> defaultCandidates() {
-    const prefixes = [
-      '162.159.192',
-      '162.159.193',
-      '162.159.195',
-      '188.114.96',
-      '188.114.97',
-      '188.114.98',
-      '188.114.99',
-    ];
-    const hosts = [1, 2, 3, 10, 20, 30, 50, 80, 100, 120, 150, 180, 200, 220, 240, 254];
-    return [
-      for (final prefix in prefixes)
-        for (final host in hosts) '$prefix.$host',
-    ];
-  }
+  static List<String> defaultCandidates() => [
+    '188.114.98.14',
+    for (final host in [1, 14, 64, 128, 254])
+      for (final prefix in [
+        '162.159.192',
+        '162.159.193',
+        '162.159.195',
+        '188.114.96',
+        '188.114.97',
+        '188.114.98',
+        '188.114.99',
+      ])
+        '$prefix.$host',
+  ];
 
-  /// Runs the probes, reporting progress as results arrive.
-  ///
-  /// [onProgress] receives the finished count and the total, so the caller can
-  /// show movement instead of a spinner that looks stuck for several seconds.
   Future<List<CleanIpResult>> scan(
     List<String> candidates, {
     void Function(int done, int total)? onProgress,
+    bool Function()? isCancelled,
+    int preferredPort = 2408,
+    Duration timeLimit = const Duration(seconds: 90),
   }) async {
+    final ports = {
+      preferredPort,
+      987,
+      2408,
+      500,
+      1701,
+      4500,
+      854,
+      859,
+      864,
+      878,
+      880,
+      890,
+      903,
+      928,
+      945,
+      988,
+      1074,
+      1387,
+      3476,
+      7103,
+      8886,
+    }.where((p) => p > 0 && p <= 65535).toList();
+    final ips = candidates.toSet().toList();
+    // Rotate ports between IPs so one blocked port cannot consume the scan.
+    final endpoints = [
+      for (var round = 0; round < ports.length; round++)
+        for (var i = 0; i < ips.length; i++)
+          (ips[i], ports[(round + i) % ports.length]),
+    ].take(24).toList();
+    final elapsed = Stopwatch()..start();
     final results = <CleanIpResult>[];
-    var done = 0;
-    final total = candidates.length;
-
-    for (var i = 0; i < candidates.length; i += _concurrency) {
-      final batch = candidates.skip(i).take(_concurrency);
-      final batchResults = await Future.wait(batch.map(_probe));
-      results.addAll(batchResults);
-      done += batchResults.length;
-      onProgress?.call(done, total);
+    onProgress?.call(0, endpoints.length);
+    for (final endpoint in endpoints) {
+      final remaining = timeLimit - elapsed.elapsed;
+      if (isCancelled?.call() == true || remaining <= Duration.zero) break;
+      try {
+        final report = await _probe(endpoint.$1, endpoint.$2).timeout(
+          remaining < const Duration(seconds: 8)
+              ? remaining
+              : const Duration(seconds: 8),
+        );
+        final connected = report.isSuccess && report.isWarpActive;
+        results.add(
+          CleanIpResult(
+            ip: endpoint.$1,
+            port: endpoint.$2,
+            latencyMs: connected ? report.latencyMs : null,
+            error: connected ? null : 'WARP 隧道未能连通',
+          ),
+        );
+      } on TimeoutException {
+        // Do not queue another tunnel while a stalled IPC request may be active.
+        break;
+      } catch (_) {
+        results.add(
+          CleanIpResult(
+            ip: endpoint.$1,
+            port: endpoint.$2,
+            error: 'WARP 隧道未能连通',
+          ),
+        );
+      }
+      onProgress?.call(results.length, endpoints.length);
+      if (results.where((r) => r.ok).length >= 8) break;
     }
-
-    // Fastest first; unreachable entries keep their original order at the end.
-    results.sort((a, b) {
-      if (a.ok && b.ok) return a.latencyMs!.compareTo(b.latencyMs!);
-      if (a.ok) return -1;
-      if (b.ok) return 1;
-      return 0;
-    });
+    elapsed.stop();
+    results.sort(
+      (a, b) => (a.latencyMs ?? 1 << 30).compareTo(b.latencyMs ?? 1 << 30),
+    );
     return results;
-  }
-
-  Future<CleanIpResult> _probe(String ip) async {
-    final stopwatch = Stopwatch()..start();
-    Socket? socket;
-    try {
-      socket = await Socket.connect(ip, _probePort, timeout: _timeout);
-      stopwatch.stop();
-      return CleanIpResult(ip: ip, latencyMs: stopwatch.elapsedMilliseconds);
-    } catch (e) {
-      return CleanIpResult(ip: ip, error: e.toString());
-    } finally {
-      socket?.destroy();
-    }
   }
 }
 

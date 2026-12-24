@@ -49,6 +49,9 @@ class _WindowContainerState extends ConsumerState<WindowManager>
       if (isAbnormal) return;
 
       final bounds = await windowManager.getBounds();
+      if (!mounted || revision != _windowGeometryRevision) {
+        return;
+      }
       if (!bounds.width.isFinite ||
           !bounds.height.isFinite ||
           bounds.width <= 0 ||
@@ -405,7 +408,9 @@ class _WindowHeaderState extends ConsumerState<WindowHeader> {
 }
 
 class AppIcon extends ConsumerWidget {
-  const AppIcon({super.key});
+  const AppIcon({super.key, this.size = 40});
+
+  final double size;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -415,15 +420,11 @@ class AppIcon extends ConsumerWidget {
           await ref.read(customAppIconProvider.notifier).pick(context: context);
         } catch (_) {
           if (context.mounted) {
-            final chinese =
-                Localizations.localeOf(context).languageCode == 'zh';
-            context.showNotifier(
-              chinese ? '无法导入图标' : 'Could not import the icon',
-            );
+            context.showNotifier(context.l10n.uiCouldNotImportTheIcon);
           }
         }
       },
-      child: const AppBrandIcon(size: 40),
+      child: AppBrandIcon(size: size),
     );
   }
 }

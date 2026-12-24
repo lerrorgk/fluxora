@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:fluxora/common/common.dart';
+import 'package:fluxora/common/diagnostic_redaction.dart';
 import 'package:fluxora/enum/enum.dart' hide Mode;
 import 'package:fluxora/models/common.dart';
 import 'package:fluxora/plugins/clipboard_ext.dart';
@@ -72,6 +73,7 @@ class EditorPage extends ConsumerStatefulWidget {
   final String content;
   final List<Language> languages;
   final bool supportRemoteDownload;
+  final bool supportFileImport;
   final bool titleEditable;
   final bool readOnly;
   final bool delayedFocus;
@@ -83,6 +85,7 @@ class EditorPage extends ConsumerStatefulWidget {
   /// 内容又和初始内容一致，保存按钮会一直是灰的——刚导入完却点不了保存。
   final bool isNew;
   final Function(BuildContext context, String title, String content)? onSave;
+  final Future<void> Function(BuildContext context, String content)? onReview;
   final Future<bool> Function(
     BuildContext context,
     String title,
@@ -101,9 +104,11 @@ class EditorPage extends ConsumerStatefulWidget {
     this.simple = false,
     this.isNew = false,
     this.onSave,
+    this.onReview,
     this.onPop,
     this.onUrlImport,
     this.supportRemoteDownload = false,
+    this.supportFileImport = false,
     this.languages = const [Language.yaml],
   });
 
@@ -113,10 +118,11 @@ class EditorPage extends ConsumerStatefulWidget {
 
 class _EditorPageState extends ConsumerState<EditorPage> {
   CodeForgeController? _controller;
-  _EditorFindController? _findController;
+  FindController? _findController;
   UndoRedoController? _undoController;
   late TextEditingController _titleController;
   late TextEditingController _fallbackTextController;
+  final _fallbackUndoController = UndoHistoryController();
   bool _hasRustBackend = true;
   final _focusNode = FocusNode();
   late final FocusNode _titleFocusNode;
@@ -134,12 +140,12 @@ class _EditorPageState extends ConsumerState<EditorPage> {
 
   Future<void> _chooseFontSize() async {
     var draft = _zoom;
-    final chinese = Localizations.localeOf(context).languageCode == 'zh';
+
     final result = await showDialog<double>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => GlassAlertDialog(
-          title: Text(chinese ? '字体大小' : 'Font size'),
+          title: Text(context.l10n.uiFontSize),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -158,7 +164,7 @@ class _EditorPageState extends ConsumerState<EditorPage> {
           actions: [
             TextButton(
               onPressed: () => update(() => draft = 1),
-              child: Text(chinese ? '重置' : 'Reset'),
+              child: Text(context.l10n.warpStr103),
             ),
             TextButton(
               onPressed: () => Navigator.of(context).pop(),
@@ -242,7 +248,7 @@ class _EditorPageState extends ConsumerState<EditorPage> {
       controller.tabSize = 2;
       controller.text = widget.content;
       _controller = controller;
-      _findController = _EditorFindController(controller);
+      _findController = FindController(controller);
       _undoController = UndoRedoController();
       _hasRustBackend = true;
     } catch (e) {
@@ -295,6 +301,7 @@ class _EditorPageState extends ConsumerState<EditorPage> {
     _titleFocusNode.dispose();
     _focusNode.dispose();
     _saveButtonFocusNode.dispose();
+    _fallbackUndoController.dispose();
     super.dispose();
   }
 
@@ -325,10 +332,10 @@ class _EditorPageState extends ConsumerState<EditorPage> {
     }
   }
 
-  void _handleSave(BuildContext context) {
+  Future<void> _handleSave(BuildContext context) async {
     if (widget.onSave == null) return;
     if (widget.readOnly || widget.simple) return;
-    if (_isLoading) return;
+    if (_isLoading || _isBusy) return;
     final currentText = _hasRustBackend && _controller != null
         ? _controller!.text
         : _fallbackTextController.text;
@@ -338,7 +345,12 @@ class _EditorPageState extends ConsumerState<EditorPage> {
         _titleController.text == widget.title) {
       return;
     }
-    widget.onSave!(context, _titleController.text, currentText);
+    _setBusy(true);
+    try {
+      await widget.onSave!(context, _titleController.text, currentText);
+    } finally {
+      _setBusy(false);
+    }
   }
 
   void _setBusy(bool value) {
@@ -365,55 +377,76 @@ class _EditorPageState extends ConsumerState<EditorPage> {
   }
 
   Future<void> _handleImport() async {
-    final option = await globalState.showCommonDialog<ImportOption>(
-      child: _ImportOptionsDialog(),
-    );
-    if (option == null) {
-      return;
-    }
-    if (option == ImportOption.file) {
-      final file = await picker.pickerFile();
-      if (file == null) {
+    if (_isLoading || _isBusy) return;
+    _setBusy(true);
+    try {
+      final option = widget.supportRemoteDownload
+          ? await globalState.showCommonDialog<ImportOption>(
+              child: _ImportOptionsDialog(),
+            )
+          : ImportOption.file;
+      if (option == null) {
         return;
       }
-      final bytes = file.bytes;
-      if (bytes == null) {
+      if (option == ImportOption.file) {
+        final file = await picker.pickerFile();
+        if (!mounted || file == null) {
+          return;
+        }
+        final bytes = file.bytes;
+        if (bytes == null) {
+          throw const FormatException();
+        }
+        final res = utf8.decode(bytes);
+        if (_hasRustBackend && _controller != null) {
+          _controller!.text = res;
+        } else {
+          _fallbackTextController.text = res;
+        }
         return;
       }
-      final res = utf8.decode(bytes);
+      final url = await globalState.showCommonDialog(
+        child: InputDialog(
+          title: appLocalizations.import,
+          value: '',
+          labelText: appLocalizations.url,
+          validator: (value) {
+            if (value == null || value.isEmpty) {
+              return appLocalizations.emptyTip(appLocalizations.value);
+            }
+            if (!value.isUrl) {
+              return appLocalizations.urlTip(appLocalizations.value);
+            }
+            return null;
+          },
+        ),
+      );
+      if (url == null) {
+        return;
+      }
+      final res = await request.getTextResponseForUrl(url);
+      if (!mounted) return;
       if (_hasRustBackend && _controller != null) {
-        _controller!.text = res;
+        _controller!.text = res.data;
       } else {
-        _fallbackTextController.text = res;
+        _fallbackTextController.text = res.data;
       }
-      return;
+      widget.onUrlImport?.call(url);
+    } catch (error) {
+      if (!mounted) return;
+      // File/parser exceptions can include resolver credentials or source text.
+      await globalState.showMessage(
+        title: context.l10n.importFailed,
+        message: TextSpan(
+          text: error is FormatException
+              ? context.l10n.formatError
+              : redactDiagnosticText(error.formatError),
+        ),
+        cancelable: false,
+      );
+    } finally {
+      _setBusy(false);
     }
-    final url = await globalState.showCommonDialog(
-      child: InputDialog(
-        title: appLocalizations.import,
-        value: '',
-        labelText: appLocalizations.url,
-        validator: (value) {
-          if (value == null || value.isEmpty) {
-            return appLocalizations.emptyTip(appLocalizations.value);
-          }
-          if (!value.isUrl) {
-            return appLocalizations.urlTip(appLocalizations.value);
-          }
-          return null;
-        },
-      ),
-    );
-    if (url == null) {
-      return;
-    }
-    final res = await request.getTextResponseForUrl(url);
-    if (_hasRustBackend && _controller != null) {
-      _controller!.text = res.data;
-    } else {
-      _fallbackTextController.text = res.data;
-    }
-    widget.onUrlImport?.call(url);
   }
 
   Mode? _languageMode() {
@@ -436,37 +469,55 @@ class _EditorPageState extends ConsumerState<EditorPage> {
     final readOnly = widget.readOnly || widget.simple;
     final canReplace =
         !readOnly && !_disableSyntaxHighlight && _languageMode() != null;
-    final menuItems = <PopupMenuItemData>[
+    List<PopupMenuItemData> menuItems() => [
       PopupMenuItemData(
         icon: Icons.text_fields_rounded,
-        label:
-            '${Localizations.localeOf(context).languageCode == 'zh' ? '字体大小' : 'Font size'} · ${(_zoom * 100).round()}%',
+        label: '${context.l10n.uiFontSize} · ${(_zoom * 100).round()}%',
         onPressed: _chooseFontSize,
       ),
-      PopupMenuItemData(
-        icon: Icons.search,
-        label: appLocalizations.search,
-        onPressed: _handleSearch,
-      ),
-      if (canReplace)
+      if (_findController != null)
+        PopupMenuItemData(
+          icon: Icons.search,
+          label: context.l10n.search,
+          onPressed: _handleSearch,
+        ),
+      if (canReplace && _findController != null)
         PopupMenuItemData(
           icon: Icons.find_replace,
-          label: appLocalizations.replace,
+          label: context.l10n.replace,
           onPressed: _handleReplace,
         ),
-      if (_hasRustBackend && _undoController != null) ...[
+      if (!readOnly) ...[
         PopupMenuItemData(
           icon: Icons.undo,
-          label: appLocalizations.undo,
-          onPressed: _undoController!.canUndo
-              ? () => _undoController!.undo()
+          label: context.l10n.undo,
+          onPressed:
+              (_undoController?.canUndo ??
+                  _fallbackUndoController.value.canUndo)
+              ? () {
+                  final controller = _undoController;
+                  if (controller != null) {
+                    controller.undo();
+                  } else {
+                    _fallbackUndoController.undo();
+                  }
+                }
               : null,
         ),
         PopupMenuItemData(
           icon: Icons.redo,
-          label: appLocalizations.redo,
-          onPressed: _undoController!.canRedo
-              ? () => _undoController!.redo()
+          label: context.l10n.redo,
+          onPressed:
+              (_undoController?.canRedo ??
+                  _fallbackUndoController.value.canRedo)
+              ? () {
+                  final controller = _undoController;
+                  if (controller != null) {
+                    controller.redo();
+                  } else {
+                    _fallbackUndoController.redo();
+                  }
+                }
               : null,
         ),
       ],
@@ -481,14 +532,14 @@ class _EditorPageState extends ConsumerState<EditorPage> {
       if (_hasRustBackend && _controller != null) ...[
         PopupMenuItemData(
           icon: Icons.select_all,
-          label: appLocalizations.selectAll,
+          label: context.l10n.selectAll,
           onPressed: _controller!.selection.isCollapsed
               ? () => _controller!.selectAll()
               : null,
         ),
         PopupMenuItemData(
           icon: Icons.deselect,
-          label: appLocalizations.cancelSelectAll,
+          label: context.l10n.cancelSelectAll,
           onPressed: _controller!.selection.isCollapsed
               ? null
               : () {
@@ -502,11 +553,12 @@ class _EditorPageState extends ConsumerState<EditorPage> {
                 },
         ),
       ],
-      PopupMenuItemData(
-        icon: _lineWrap ? Icons.check : Icons.wrap_text,
-        label: appLocalizations.lineWrap,
-        onPressed: _isLineWrapDisabled ? null : _toggleLineWrap,
-      ),
+      if (_hasRustBackend)
+        PopupMenuItemData(
+          icon: _lineWrap ? Icons.check : Icons.wrap_text,
+          label: context.l10n.lineWrap,
+          onPressed: _isLineWrapDisabled ? null : _toggleLineWrap,
+        ),
     ];
 
     return CommonPopScope(
@@ -563,116 +615,116 @@ class _EditorPageState extends ConsumerState<EditorPage> {
           absorbing: _isBusy || _isLoading,
           child: CommonScaffold(
             appBar: AppBar(
-              title: TextField(
-                focusNode: _titleFocusNode,
-                enabled: widget.titleEditable && !readOnly,
-                controller: _titleController,
-                textInputAction: TextInputAction.next,
-                onSubmitted: (_) {
-                  _saveButtonFocusNode.requestFocus();
-                },
-                decoration: InputDecoration(
-                  border: InputBorder.none,
-                  enabledBorder: InputBorder.none,
-                  focusedBorder: InputBorder.none,
-                  disabledBorder: InputBorder.none,
-                  errorBorder: InputBorder.none,
-                  focusedErrorBorder: InputBorder.none,
-                  contentPadding: EdgeInsets.zero,
-                  hintText: appLocalizations.unnamed,
-                ),
-                style: context.textTheme.titleLarge,
-                autofocus: false,
-              ),
-              actions: genActions([
-                if (widget.onSave != null && !readOnly)
-                  // 撤销/重做放到工具栏：之前只在溢出菜单里，得先点 ⋮ 才看得到。
-                  if (_hasRustBackend && _undoController != null)
-                    ListenableBuilder(
-                      listenable: _undoController!,
-                      builder: (context, _) => Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          IconButton(
-                            tooltip: appLocalizations.undo,
-                            icon: const Icon(Icons.undo),
-                            onPressed: _undoController!.canUndo
-                                ? () => _undoController!.undo()
-                                : null,
-                          ),
-                          IconButton(
-                            tooltip: appLocalizations.redo,
-                            icon: const Icon(Icons.redo),
-                            onPressed: _undoController!.canRedo
-                                ? () => _undoController!.redo()
-                                : null,
-                          ),
-                        ],
+              title: !widget.titleEditable || readOnly
+                  ? Text(
+                      widget.title.isEmpty
+                          ? context.l10n.unnamed
+                          : widget.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    )
+                  : TextField(
+                      focusNode: _titleFocusNode,
+                      enabled: widget.titleEditable && !readOnly,
+                      controller: _titleController,
+                      textInputAction: TextInputAction.next,
+                      onSubmitted: (_) {
+                        _saveButtonFocusNode.requestFocus();
+                      },
+                      decoration: InputDecoration(
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        disabledBorder: InputBorder.none,
+                        errorBorder: InputBorder.none,
+                        focusedErrorBorder: InputBorder.none,
+                        contentPadding: EdgeInsets.zero,
+                        hintText: context.l10n.unnamed,
                       ),
+                      style: context.textTheme.titleLarge,
+                      autofocus: false,
                     ),
-                _wrapTitleController(() {
-                  final isNewScript = widget.isNew || widget.title.isEmpty;
-                  final currentContent = _hasRustBackend && _controller != null
-                      ? _controller!.text
-                      : _fallbackTextController.text;
-                  final canSave =
-                      !_isLoading &&
-                      (isNewScript ||
-                          currentContent != widget.content ||
-                          _titleController.text != widget.title);
-                  return IconButton(
-                    focusNode: _saveButtonFocusNode,
-                    style: globalState.isAndroidTV
-                        ? ButtonStyle(
-                            backgroundColor: WidgetStateProperty.resolveWith((
-                              states,
-                            ) {
-                              if (states.contains(WidgetState.focused)) {
-                                return context.colorScheme.primary.withValues(
-                                  alpha: 0.2,
-                                );
-                              }
-                              return null;
-                            }),
-                            side: WidgetStateBorderSide.resolveWith((states) {
-                              if (states.contains(WidgetState.focused)) {
-                                return BorderSide(
-                                  color: context.colorScheme.primary,
-                                  width: 2,
-                                );
-                              }
-                              return null;
-                            }),
-                          )
-                        : null,
-                    onPressed: canSave ? () => _handleSave(context) : null,
-                    tooltip: appLocalizations.save,
-                    icon: const Icon(Icons.save_sharp),
-                  );
-                }),
-                if (widget.supportRemoteDownload && !readOnly)
+              actions: genActions([
+                if (widget.onReview != null)
+                  IconButton(
+                    key: const ValueKey('editor-config-review'),
+                    onPressed: _isLoading
+                        ? null
+                        : () => widget.onReview!(
+                            context,
+                            _hasRustBackend && _controller != null
+                                ? _controller!.text
+                                : _fallbackTextController.text,
+                          ),
+                    tooltip: context.l10n.preview,
+                    icon: const Icon(Icons.fact_check_outlined),
+                  ),
+                if (widget.onSave != null && !readOnly)
+                  _wrapTitleController(() {
+                    final isNewScript = widget.isNew || widget.title.isEmpty;
+                    final currentContent =
+                        _hasRustBackend && _controller != null
+                        ? _controller!.text
+                        : _fallbackTextController.text;
+                    final canSave =
+                        !_isLoading &&
+                        (isNewScript ||
+                            currentContent != widget.content ||
+                            _titleController.text != widget.title);
+                    return IconButton(
+                      focusNode: _saveButtonFocusNode,
+                      style: globalState.isAndroidTV
+                          ? ButtonStyle(
+                              backgroundColor: WidgetStateProperty.resolveWith((
+                                states,
+                              ) {
+                                if (states.contains(WidgetState.focused)) {
+                                  return context.colorScheme.primary.withValues(
+                                    alpha: 0.2,
+                                  );
+                                }
+                                return null;
+                              }),
+                              side: WidgetStateBorderSide.resolveWith((states) {
+                                if (states.contains(WidgetState.focused)) {
+                                  return BorderSide(
+                                    color: context.colorScheme.primary,
+                                    width: 2,
+                                  );
+                                }
+                                return null;
+                              }),
+                            )
+                          : null,
+                      onPressed: canSave ? () => _handleSave(context) : null,
+                      tooltip: context.l10n.save,
+                      icon: const Icon(Icons.save_sharp),
+                    );
+                  }),
+                if ((widget.supportRemoteDownload ||
+                        widget.supportFileImport) &&
+                    !readOnly)
                   IconButton(
                     onPressed: _isLoading ? null : _handleImport,
-                    tooltip: appLocalizations.download,
+                    tooltip: widget.supportRemoteDownload
+                        ? context.l10n.download
+                        : context.l10n.importFile,
                     icon: const Icon(Icons.arrow_downward),
                   ),
-                ListenableBuilder(
-                  listenable: _hasRustBackend && _undoController != null
-                      ? _undoController!
-                      : _fallbackTextController,
-                  builder: (_, _) => CommonPopupBox(
-                    targetBuilder: (open) {
-                      return IconButton(
-                        onPressed: _isLoading
-                            ? null
-                            : () {
-                                open(offset: const Offset(-20, 20));
-                              },
-                        tooltip: appLocalizations.more,
-                        icon: const Icon(Icons.more_vert),
-                      );
-                    },
-                    popup: CommonPopupMenu(items: menuItems),
+                CommonPopupBox(
+                  targetBuilder: (open) {
+                    return IconButton(
+                      onPressed: _isLoading
+                          ? null
+                          : () {
+                              open(offset: const Offset(-20, 20));
+                            },
+                      tooltip: context.l10n.more,
+                      icon: const Icon(Icons.more_vert),
+                    );
+                  },
+                  popup: Builder(
+                    builder: (_) => CommonPopupMenu(items: menuItems()),
                   ),
                 ),
               ]),
@@ -704,7 +756,7 @@ class _EditorPageState extends ConsumerState<EditorPage> {
                           Language.javaScript => 'javascript',
                           _ => null,
                         },
-                        blockCommentLabel: appLocalizations.blockComment,
+                        blockCommentLabel: context.l10n.blockComment,
                         editorTheme: brightness == Brightness.dark
                             ? atomOneDarkTheme
                             : atomOneLightTheme,
@@ -739,6 +791,7 @@ class _EditorPageState extends ConsumerState<EditorPage> {
                       ),
                       child: TextField(
                         controller: _fallbackTextController,
+                        undoController: _fallbackUndoController,
                         focusNode: _focusNode,
                         readOnly: readOnly,
                         maxLines: null,
@@ -777,19 +830,6 @@ class _EditorPageState extends ConsumerState<EditorPage> {
         ),
       ),
     );
-  }
-}
-
-class _EditorFindController extends FindController {
-  _EditorFindController(super.codeController);
-
-  final ValueNotifier<bool> isOpenNotifier = ValueNotifier<bool>(false);
-
-  @override
-  set isActive(bool value) {
-    if (value == isActive) return;
-    super.isActive = value;
-    isOpenNotifier.value = value;
   }
 }
 
@@ -1014,6 +1054,7 @@ class FindPanel extends StatelessWidget implements PreferredSizeWidget {
           hintText: appLocalizations.search,
           prefixIcon: Icons.search,
           onSubmitted: () {
+            controller.flushPendingSearch();
             if (controller.matchCount == 0) {
               return;
             }
@@ -1052,6 +1093,7 @@ class FindPanel extends StatelessWidget implements PreferredSizeWidget {
       hintText: appLocalizations.replace,
       prefixIcon: Icons.find_replace,
       onSubmitted: () {
+        controller.flushPendingSearch();
         if (controller.matchCount == 0) return;
         controller.replace();
         controller.replaceInputFocusNode.requestFocus();
@@ -1140,7 +1182,7 @@ class FindPanel extends StatelessWidget implements PreferredSizeWidget {
         color: isSelected
             ? colorScheme.primaryContainer
             : colorScheme.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: FluxoraRadius.smAll,
         border: Border.all(
           color: isSelected
               ? colorScheme.primary.withAlpha(120)
@@ -1148,7 +1190,7 @@ class FindPanel extends StatelessWidget implements PreferredSizeWidget {
         ),
       ),
       child: InkWell(
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: FluxoraRadius.smAll,
         onTap: onPressed,
         child: Center(
           child: Text(
@@ -1211,7 +1253,7 @@ class _ImportOptionsDialogState extends State<_ImportOptionsDialog> {
   @override
   Widget build(BuildContext context) {
     return CommonDialog(
-      title: appLocalizations.import,
+      title: context.l10n.import,
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 16),
       child: Wrap(
         children: [
@@ -1219,13 +1261,13 @@ class _ImportOptionsDialogState extends State<_ImportOptionsDialog> {
             onTap: () {
               _handleOnTab(ImportOption.url);
             },
-            title: Text(appLocalizations.importUrl),
+            title: Text(context.l10n.importUrl),
           ),
           ListItem(
             onTap: () {
               _handleOnTab(ImportOption.file);
             },
-            title: Text(appLocalizations.importFile),
+            title: Text(context.l10n.importFile),
           ),
         ],
       ),

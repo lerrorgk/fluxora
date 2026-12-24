@@ -28,6 +28,7 @@ import (
 	amnezia "github.com/metacubex/amneziawg-go/device_v1"
 	"github.com/metacubex/mipstack"
 	wireguard "github.com/metacubex/sing-wireguard"
+	wgconn "github.com/metacubex/wireguard-go/conn"
 	"github.com/metacubex/wireguard-go/device"
 	"github.com/metacubex/wireguard-go/tun"
 
@@ -44,9 +45,9 @@ const (
 
 type wireguardGoDevice interface {
 	Close()
+	Up() error
 	IpcSet(uapiConf string) error
 	Down() error
-	Up() error
 }
 
 // WireGuardFor returns the device owner behind the standard outbound wrappers.
@@ -113,6 +114,7 @@ type WireGuardOption struct {
 	MTU                 int    `proxy:"mtu,omitempty"`
 	UDP                 bool   `proxy:"udp,omitempty"`
 	PersistentKeepalive int    `proxy:"persistent-keepalive,omitempty"`
+	WarpCompat          bool   `proxy:"warp-compat,omitempty"`
 
 	IPStack IPStackOption `proxy:"ip-stack,omitempty"`
 
@@ -604,7 +606,11 @@ func (w *WireGuard) init0(ctx context.Context) (err error) {
 			wgDevice = amnezia.NewDevice(tunDevice, w.bind, logger, w.option.Workers)
 		}
 	} else {
-		wgDevice = device.NewDevice(tunDevice, w.bind, logger, w.option.Workers)
+		var bind wgconn.Bind = w.bind
+		if w.option.WarpCompat {
+			bind = &warpCompatBind{Bind: bind, ctx: w.runCtx}
+		}
+		wgDevice = device.NewDevice(tunDevice, bind, logger, w.option.Workers)
 	}
 	defer func() {
 		if err != nil {
@@ -626,6 +632,12 @@ func (w *WireGuard) init0(ctx context.Context) (err error) {
 	if err != nil {
 		w.initErr = err
 		return w.initErr
+	}
+	// EventUp is asynchronous. Publish readiness only after peers and the bind
+	// are running, so the first DNS/UDP packet cannot race peer.Start and drop.
+	if err = wgDevice.Up(); err != nil {
+		w.initErr = err
+		return err
 	}
 
 	w.deviceMutex.Lock()
@@ -853,10 +865,7 @@ func (w *WireGuard) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 		return nil, err
 	}
 	if !metadata.Resolved() || w.resolver != nil {
-		r := resolver.DefaultResolver
-		if w.resolver != nil {
-			r = w.resolver
-		}
+		r := applicationResolver(w.resolver)
 		options := w.DialOptions()
 		options = append(options, dialer.WithResolver(r))
 		options = append(options, dialer.WithNetDialer(ipStackNetDialer{stack: w.tunDevice}))
@@ -894,10 +903,7 @@ func (w *WireGuard) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 
 func (w *WireGuard) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
 	if (!metadata.Resolved() || w.resolver != nil) && metadata.Host != "" {
-		r := resolver.DefaultResolver
-		if w.resolver != nil {
-			r = w.resolver
-		}
+		r := applicationResolver(w.resolver)
 		ip, err := resolveIPWithResolver(ctx, metadata.Host, w.prefer, r)
 		if err != nil {
 			return fmt.Errorf("can't resolve ip: %w", err)

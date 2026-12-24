@@ -15,6 +15,7 @@ import 'package:fluxora/services/chain_probe_service.dart';
 import 'package:fluxora/state.dart';
 import 'package:fluxora/views/proxies/chain_proxy_view.dart';
 import 'package:fluxora/widgets/widgets.dart';
+import '../../support/test_localizations.dart';
 
 /// P3 — the topology card must be driven by the **real** probe report.
 ///
@@ -387,6 +388,9 @@ void main() {
       ChainProxyManager.reliabilityStatsFilePathOverride =
           '${tempDir.path}${sep}chain_reliability_stats.json';
       ChainProxyManager.coreRunningOverride = true;
+      // Complete real file reads in setUpAll, outside the widget fake clock.
+      // A later runAsync save shares the same storage queue with those reads.
+      await chainProxyManager.init();
       container = ProviderContainer(
         overrides: [
           chainProbeReportProvider.overrideWith((ref) => reportHolder),
@@ -461,6 +465,9 @@ void main() {
           child: RepaintBoundary(
             key: const ValueKey('chain-capture'),
             child: MaterialApp(
+              locale: testLocale,
+              supportedLocales: testSupportedLocales,
+              localizationsDelegates: testLocalizationsDelegates,
               theme: fluxoraMaterialTheme(
                 ThemeData(
                   fontFamily: 'HarmonyOS_Sans',
@@ -472,7 +479,12 @@ void main() {
                 ),
                 FluxoraSurfaceStyle.hybrid,
               ),
-              home: const ChainProxyView(),
+              home: Builder(
+                builder: (context) {
+                  globalState.measure = Measure.of(context, 1);
+                  return const ChainProxyView();
+                },
+              ),
             ),
           ),
         ),

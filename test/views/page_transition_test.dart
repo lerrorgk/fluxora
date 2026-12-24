@@ -142,15 +142,32 @@ void main() {
   }
 
   group('mobile page switch', () {
+    testWidgets('selecting the swipe target interrupts a cancelled drag', (
+      tester,
+    ) async {
+      final c = await pumpHome(tester, mobile: true, expressive: true);
+      final gesture = await tester.startGesture(const Offset(240, 280));
+      await gesture.moveBy(const Offset(-30, 0));
+      await tester.pump();
+      await gesture.moveBy(const Offset(-35, 0));
+      await tester.pump();
+      await gesture.cancel();
+      goTo(c, PageLabel.profiles);
+      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(c.read(currentPageLabelProvider), PageLabel.profiles);
+      expect(find.text('page-B'), findsOneWidget);
+      expect(find.text('page-A'), findsNothing);
+    });
     testWidgets(
-      'default nonadjacent selection lands in one frame without mounting skipped pages',
+      'nonadjacent selection animates directly without mounting skipped pages',
       (tester) async {
         final c = await pumpHome(tester, mobile: true);
         goTo(c, PageLabel.tools);
         await tester.pump();
-        expect(find.text('page-A'), findsNothing);
+        expect(find.text('page-A'), findsOneWidget);
         expect(find.text('page-D'), findsOneWidget);
-        expect(tester.getTopLeft(find.text('page-D')).dx, 0);
+        expect(tester.getTopLeft(find.text('page-D')).dx, greaterThan(0));
         expect(counters.inits['B'], isNull);
         expect(counters.inits['C'], isNull);
         await tester.pumpAndSettle();
@@ -340,14 +357,18 @@ void main() {
       goTo(c, PageLabel.profiles);
       await tester.pump();
 
+      expect(find.text('page-A'), findsOneWidget);
       expect(find.text('page-B'), findsOneWidget);
-      expect(find.text('page-A'), findsNothing);
       expect(
         counters.disposes['A'] ?? 0,
         0,
         reason: 'the desktop host keeps the page state',
       );
       expect(counters.inits['A'], 1);
+
+      await tester.pumpAndSettle();
+      expect(find.text('page-A'), findsNothing);
+      expect(find.text('page-B'), findsOneWidget);
     });
 
     testWidgets('rapid switching lands on the last selection', (tester) async {

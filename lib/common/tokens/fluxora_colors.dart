@@ -23,7 +23,7 @@ abstract final class FluxoraColors {
   static const flowViolet = Color(0xFF7C75FF);
 
   /// Default UI accent; cyan remains a detail of the brand mark.
-  static const brandSeed = flowViolet;
+  static const brandSeed = Color(0xFF6366F1);
 
   // ─────────────────────────────────────────────────────────────────────────
   // Neutral (Slate family — matches the values already used across the app)
@@ -79,30 +79,30 @@ abstract final class FluxoraColors {
   /// Light semantic colors. Access as `FluxoraColors.light.primary`.
   static const light = FluxoraColorSet(
     brightness: Brightness.light,
-    primary: Color(0xFF5A52D5),
+    primary: Color(0xFF495BC7),
     onPrimary: Color(0xFFFFFFFF),
-    primaryContainer: Color(0xFFE3DFFF),
-    onPrimaryContainer: Color(0xFF170065),
-    secondary: Color(0xFF1B5FC4),
+    primaryContainer: Color(0xFFDEE3FF),
+    onPrimaryContainer: Color(0xFF26346C),
+    secondary: Color(0xFF456BA2),
     onSecondary: Color(0xFFFFFFFF),
-    secondaryContainer: Color(0xFFD9E2FF),
-    onSecondaryContainer: Color(0xFF001A41),
-    tertiary: Color(0xFF5A52D5),
+    secondaryContainer: Color(0xFFDCE8F8),
+    onSecondaryContainer: Color(0xFF243959),
+    tertiary: Color(0xFF7962AA),
     onTertiary: Color(0xFFFFFFFF),
-    tertiaryContainer: Color(0xFFE3DFFF),
-    onTertiaryContainer: Color(0xFF170065),
-    background: Color(0xFFF6F7FC),
-    onBackground: Color(0xFF1E293B),
-    surface: Color(0xFFFFFFFF),
-    onSurface: Color(0xFF1E293B),
-    surfaceContainer: Color(0xFFF0F1F8),
-    surfaceContainerHigh: Color(0xFFE7E9F3),
-    surfaceContainerHighest: Color(0xFFDDE0EF),
+    tertiaryContainer: Color(0xFFE9E1F6),
+    onTertiaryContainer: Color(0xFF3F2D5A),
+    background: Color(0xFFEAF0F9),
+    onBackground: Color(0xFF24314C),
+    surface: Color(0xFFF4F7FF),
+    onSurface: Color(0xFF24314C),
+    surfaceContainer: Color(0xFFE4EBF8),
+    surfaceContainerHigh: Color(0xFFDCE4F3),
+    surfaceContainerHighest: Color(0xFFD3DDEE),
     outline: Color(0xFFCBD5E1),
     outlineVariant: Color(0xFFE2E8ED),
-    success: Color(0xFF006D4B),
+    success: Color(0xFF006445),
     onSuccess: Color(0xFFFFFFFF),
-    warning: Color(0xFF8A5300),
+    warning: Color(0xFF824E00),
     onWarning: Color(0xFFFFFFFF),
     error: Color(0xFFB3261E),
     onError: Color(0xFFFFFFFF),
@@ -112,41 +112,40 @@ abstract final class FluxoraColors {
 
   /// Dark semantic colors. Access as `FluxoraColors.dark.primary`.
   ///
-  /// Dark surfaces deliberately use a navy ladder instead of pure black:
-  /// background `#090B14` → surface `#10131F` → container `#171B2C`
-  /// → containerHigh `#20263B`. Pure black stays a user opt-in
-  /// (`ThemeProps.pureBlack`) and is intentionally not represented here.
+  /// The midnight-indigo surfaces give cards depth without turning the canvas
+  /// pure black. Periwinkle and violet carry the interactive light accents.
+  /// Pure black stays an explicit user preference.
   static const dark = FluxoraColorSet(
     brightness: Brightness.dark,
-    primary: Color(0xFFC6BFFF),
-    onPrimary: Color(0xFF2B1F86),
-    primaryContainer: Color(0xFF4239AC),
-    onPrimaryContainer: Color(0xFFE3DFFF),
-    secondary: Color(0xFFA9C7FF),
-    onSecondary: Color(0xFF002E6B),
-    secondaryContainer: Color(0xFF00458F),
-    onSecondaryContainer: Color(0xFFD9E2FF),
-    tertiary: Color(0xFFC6BFFF),
-    onTertiary: Color(0xFF2B1F86),
-    tertiaryContainer: Color(0xFF4239AC),
-    onTertiaryContainer: Color(0xFFE3DFFF),
-    background: Color(0xFF090B14),
-    onBackground: Color(0xFFF1F5F9),
-    surface: Color(0xFF10131F),
-    onSurface: Color(0xFFF1F5F9),
-    surfaceContainer: Color(0xFF171B2C),
-    surfaceContainerHigh: Color(0xFF20263B),
-    surfaceContainerHighest: Color(0xFF2A3149),
-    outline: Color(0xFF334155),
-    outlineVariant: Color(0xFF243049),
-    success: Color(0xFF5CDBA0),
+    primary: Color(0xFFADB6FF),
+    onPrimary: Color(0xFF171A49),
+    primaryContainer: Color(0xFF353B76),
+    onPrimaryContainer: Color(0xFFE1E5FF),
+    secondary: Color(0xFFA1B5F5),
+    onSecondary: Color(0xFF16224B),
+    secondaryContainer: Color(0xFF29365D),
+    onSecondaryContainer: Color(0xFFDFE6FF),
+    tertiary: Color(0xFFC3A7FF),
+    onTertiary: Color(0xFF2B184B),
+    tertiaryContainer: Color(0xFF3C2B5B),
+    onTertiaryContainer: Color(0xFFEBDDFF),
+    background: Color(0xFF0A0C16),
+    onBackground: Color(0xFFF3F2FF),
+    surface: Color(0xFF111422),
+    onSurface: Color(0xFFF3F2FF),
+    surfaceContainer: Color(0xFF1A1E31),
+    surfaceContainerHigh: Color(0xFF232941),
+    surfaceContainerHighest: Color(0xFF2D3450),
+    outline: Color(0xFF454D69),
+    outlineVariant: Color(0xFF292F48),
+    success: Color(0xFF63D9A2),
     onSuccess: Color(0xFF003824),
     warning: Color(0xFFFFB951),
     onWarning: Color(0xFF462A00),
     error: Color(0xFFFFB4AB),
     onError: Color(0xFF690005),
-    info: Color(0xFFA9C7FF),
-    onInfo: Color(0xFF002E6B),
+    info: Color(0xFFA1B5F5),
+    onInfo: Color(0xFF16224B),
   );
 }
 

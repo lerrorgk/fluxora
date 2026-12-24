@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:fluxora/common/system.dart';
+import 'package:fluxora/common/common.dart';
 import 'package:fluxora/models/core.dart';
 import 'package:fluxora/state.dart';
 import 'package:flutter/services.dart';
@@ -13,6 +13,7 @@ typedef NativeEventCallback =
 
 class Service {
   static final Service _instance = Service._internal();
+  static const defaultVpnStartTimeout = Duration(seconds: 90);
   final MethodChannel methodChannel = const MethodChannel('service');
 
   final List<NativeEventCallback> _nativeEventCallbacks = [];
@@ -43,7 +44,7 @@ class Service {
 
   Future<bool> waitForVpnStart({
     AndroidVpnOptions? options,
-    Duration timeout = const Duration(seconds: 90),
+    Duration timeout = defaultVpnStartTimeout,
     Duration pollInterval = const Duration(milliseconds: 250),
     Future<void>? cancellation,
   }) async {
@@ -53,7 +54,10 @@ class Service {
     }
 
     Future<void> onEvent(String method, dynamic arguments) async {
-      if (method == 'vpnStartFailed') fail();
+      if (method == 'vpnStartFailed' ||
+          (method == 'runStateChanged' && arguments == 'STOP')) {
+        fail();
+      }
     }
 
     addNativeEventCallback(onEvent);
@@ -94,6 +98,34 @@ class Service {
   }
 
   Future<bool?> stopVpn() => methodChannel.invokeMethod<bool>('stopVpn');
+
+  Future<bool> isAutomaticStartAllowed() async {
+    try {
+      return await methodChannel.invokeMethod<bool>('automaticStartAllowed') ??
+          false;
+    } catch (error) {
+      commonPrint.log('Android automatic-start policy unavailable: $error');
+      return false;
+    }
+  }
+
+  /// Both UI and headless callers must release the VPN after a failed core stop.
+  Future<void> stopCoreAndVpn({
+    required Future<void> Function() stopListener,
+    bool includeVpnService = true,
+    Duration timeout = const Duration(seconds: 3),
+  }) async {
+    try {
+      await stopListener().timeout(timeout);
+    } catch (error) {
+      commonPrint.log('Android core listener stop did not finish: $error');
+      rethrow;
+    } finally {
+      if (includeVpnService && await stopVpn().timeout(timeout) != true) {
+        throw StateError('Android VPN stop was not acknowledged');
+      }
+    }
+  }
 
   Future<bool?> smartStop() => methodChannel.invokeMethod<bool>('smartStop');
 
@@ -137,6 +169,34 @@ class Service {
 
   Future<bool> getStatus() async {
     return await methodChannel.invokeMethod<bool>('status') ?? false;
+  }
+
+  /// Read the native transition as well as the established tunnel. A pending
+  /// headless start already owns config preparation and must not be restarted.
+  Future<String> getRunState() async =>
+      await methodChannel.invokeMethod<String>('runState') ?? 'STOP';
+
+  Future<String> waitForSettledRunState({
+    Duration timeout = defaultVpnStartTimeout,
+    Future<void>? cancellation,
+  }) async {
+    final deadline = Completer<String>();
+    final timer = Timer(timeout, () => deadline.complete('PENDING'));
+    cancellation?.then((_) {
+      if (!deadline.isCompleted) deadline.complete('STOP');
+    });
+    try {
+      while (true) {
+        final state = await Future.any([getRunState(), deadline.future]);
+        if (state != 'PENDING' || deadline.isCompleted) return state;
+        await Future.any<void>([
+          Future<void>.delayed(const Duration(milliseconds: 250)),
+          deadline.future,
+        ]);
+      }
+    } finally {
+      timer.cancel();
+    }
   }
 
   Future<bool?> setHighPriorityNotification(bool enabled) async {

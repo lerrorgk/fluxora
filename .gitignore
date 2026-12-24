@@ -3,6 +3,7 @@
 !/README.md
 !/README_en.md
 !/readme/*.md
+!/docs/UPSTREAM_SYNC.md
 !/SIGNING-POLICY.md
 !/cli/README.md
 !.github/release_template.md

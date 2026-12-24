@@ -1,4 +1,7 @@
 import 'dart:async';
+import 'package:fluxora/common/quick_control_window.dart';
+import 'package:fluxora/common/diagnostic_redaction.dart';
+import 'package:fluxora/common/native_localizations.dart';
 
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flutter/cupertino.dart';
@@ -7,7 +10,6 @@ import 'package:fluxora/common/common.dart';
 import 'package:fluxora/common/external_control.dart';
 import 'package:fluxora/services/control_rpc_service.dart';
 import 'package:fluxora/common/theme.dart';
-import 'package:fluxora/l10n/l10n.dart';
 import 'package:fluxora/manager/hotkey_manager.dart';
 import 'package:fluxora/manager/manager.dart';
 import 'package:fluxora/plugins/app.dart';
@@ -21,7 +23,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'controller.dart';
 import 'pages/pages.dart';
 import 'package:fluxora/plugins/vpn.dart';
-import 'package:fluxora/views/proxies/notification_switch_card.dart';
+import 'package:fluxora/views/quick_control.dart';
 import 'package:fluxora/widgets/fluxora/fluxora_launch_reveal.dart';
 import 'package:flutter/services.dart';
 
@@ -52,21 +54,46 @@ Future<void> runDetachedTask(
   }
 }
 
-/// 关闭"只有卡片"的界面。
-///
-/// 只调用 SystemNavigator.pop() 会 finish 掉 Activity，但任务栈里若还有代理
-/// 页之类的界面，系统会把它顶到前台 —— 用户看到的就是"关掉卡片却还在 App
-/// 里"。原生侧先 moveTaskToBack，再 finish，才会回到点通知之前的界面。
+/// Finish only the transient Android host, leaving the VPN session intact.
 Future<void> _closeCardOnlyMode() async {
-  // 先退出卡片模式：Activity 结束后进程可能还活着，下次正常打开 App 时
-  // 这个标志如果还是 true，会又只显示一张卡片。
-  globalState.cardOnlyMode.value = false;
+  // The native host clears card mode after it is hidden. Clearing it here
+  // would flash the main app through the transparent Activity before finish.
   try {
-    await const MethodChannel('vpn').invokeMethod('closeCardActivity');
+    final closed = await const MethodChannel(
+      'vpn',
+    ).invokeMethod<bool>('closeCardActivity');
+    if (closed == false) globalState.cardOnlyMode.value = false;
   } catch (_) {
     // 通道不可用（例如桌面端）时退回默认行为。
     SystemNavigator.pop();
   }
+}
+
+class _LocaleIntegrationSync extends StatefulWidget {
+  const _LocaleIntegrationSync({required this.child, required this.onChanged});
+  final Widget child;
+  final VoidCallback onChanged;
+
+  @override
+  State<_LocaleIntegrationSync> createState() => _LocaleIntegrationSyncState();
+}
+
+class _LocaleIntegrationSyncState extends State<_LocaleIntegrationSync> {
+  Locale? _locale;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final locale = Localizations.localeOf(context);
+    if (_locale == locale) return;
+    _locale = locale;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _locale == locale) widget.onChanged();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }
 
 class Application extends ConsumerStatefulWidget {
@@ -80,6 +107,7 @@ class ApplicationState extends ConsumerState<Application>
     with WidgetsBindingObserver {
   Timer? _autoUpdateGroupTaskTimer;
   Timer? _autoUpdateProfilesTaskTimer;
+  Future<void> _localeSync = Future<void>.value();
 
   final _pageTransitionsTheme = const PageTransitionsTheme(
     builders: <TargetPlatform, PageTransitionsBuilder>{
@@ -104,6 +132,15 @@ class ApplicationState extends ConsumerState<Application>
     globalState.backgroundMode.addListener(_syncAutoUpdateTasks);
     _syncAutoUpdateTasks();
     globalState.appController = AppController(context, ref);
+    ref.listenManual(appSettingProvider.select((s) => s.locale), (_, locale) {
+      // Serialize native requests: rapid language changes must finish in order.
+      _localeSync = _localeSync.then(
+        (_) => runDetachedTask(() async {
+          await app.setAppLocale(locale);
+          if (mounted) setState(() {});
+        }, label: 'native locale sync'),
+      );
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       // 内网地址直接读本机网卡，不依赖网络事件或内核初始化。
@@ -119,6 +156,7 @@ class ApplicationState extends ConsumerState<Application>
   }
 
   Future<void> _initApp() async {
+    if (!mounted) return;
     final currentContext = globalState.navigatorKey.currentContext;
     if (currentContext != null && currentContext != context) {
       // P2.6-D: re-target the single controller at the mounted navigator context
@@ -133,12 +171,38 @@ class ApplicationState extends ConsumerState<Application>
       globalState.appController.rebindContext(currentContext);
     }
     ExternalControl.setRpcHandler(controlRpcService.handleRequest);
+    // A failed initial attempt can later be retried from the connection card.
+    // Finish app integrations exactly once after either attempt succeeds.
+    ref.listenManual(initProvider, (previous, ready) {
+      if (ready && previous != true) {
+        unawaited(runDetachedTask(_onInitialized, label: 'app integrations'));
+      }
+    });
+    try {
+      await globalState.appController.init();
+    } catch (error) {
+      commonPrint.log(
+        'Application initialization failed: ${redactDiagnosticText(error.formatError)}',
+      );
+    }
+  }
+
+  Future<void> _onInitialized() async {
+    if (!mounted) return;
+    if (system.isAndroid && mounted) {
+      unawaited(
+        runDetachedTask(
+          Vpn().consumePendingNotificationAction,
+          label: 'notification action',
+        ),
+      );
+    }
     try {
       await ExternalControl.start();
     } catch (e) {
       commonPrint.log('ExternalControl start failed: $e');
     }
-    await globalState.appController.init();
+    if (!mounted) return;
     globalState.appController.initLink();
     if (system.isAndroid) {
       app.initShortcuts();
@@ -149,15 +213,38 @@ class ApplicationState extends ConsumerState<Application>
   }
 
   @override
+  Future<bool> didPopRoute() async {
+    if (!globalState.cardOnlyMode.value) return false;
+    final navigator = mobileQuickControlNavigatorKey.currentState;
+    if (navigator?.canPop() ?? false) {
+      navigator!.pop();
+    } else {
+      await _closeCardOnlyMode();
+    }
+    return true;
+  }
+
+  @override
+  void didChangeLocales(List<Locale>? locales) {
+    final selected = ref.read(appSettingProvider).locale;
+    if (selected == null || selected == systemLocaleValue) {
+      setState(() {});
+    }
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _syncAutoUpdateTasks();
     if (state == AppLifecycleState.resumed) {
+      globalState.appController.refreshSystemProxyStatus();
       // A notification button can bring the app back from the background; the
       // request is stored natively and only Dart can act on it.
-      Vpn().consumePendingNotificationAction();
-      if (system.isWindows) {
-        unawaited(globalState.appController.recheckRunningConnection());
-      }
+      unawaited(
+        runDetachedTask(
+          Vpn().consumePendingNotificationAction,
+          label: 'notification action',
+        ),
+      );
       unawaited(globalState.appController.consumePendingAutoDelayTest());
       if (system.isAndroid &&
           globalState.config.appSetting.enableHighRefreshRate) {
@@ -197,13 +284,12 @@ class ApplicationState extends ConsumerState<Application>
   }
 
   void _autoUpdateGroupTask() {
-    _autoUpdateGroupTaskTimer = Timer.periodic(
-      const Duration(seconds: 60),
-      (_) {
-        globalState.appController.updateGroupsDebounce();
-        unawaited(globalState.appController.recheckRunningConnection());
-      },
-    );
+    _autoUpdateGroupTaskTimer = Timer.periodic(const Duration(seconds: 60), (
+      _,
+    ) {
+      globalState.appController.refreshSystemProxyStatus();
+      globalState.appController.updateGroupsDebounce();
+    });
   }
 
   void _autoUpdateProfilesTask() {
@@ -333,9 +419,12 @@ class ApplicationState extends ConsumerState<Application>
                   props.glassIntensity,
                   props.glassClarity,
                   props.motionIntensity,
-                  props.visualStyle,
                   props.useHarmonyFont,
                   props.launchAnimation,
+                  props.backgroundImage,
+                  props.backgroundBlur,
+                  props.backgroundShade,
+                  props.backgroundCardOpacity,
                 ),
               ),
             );
@@ -360,85 +449,57 @@ class ApplicationState extends ConsumerState<Application>
               color: Colors.transparent,
               navigatorKey: globalState.navigatorKey,
               localizationsDelegates: const [
-                AppLocalizations.delegate,
+                FluxoraLocalizationDelegate(),
                 GlobalMaterialLocalizations.delegate,
                 GlobalCupertinoLocalizations.delegate,
                 GlobalWidgetsLocalizations.delegate,
               ],
-              builder: (_, child) {
-                // 必须监听而不是直接读 value：`builder` 只在路由/父级重建时
-                // 跑，光改 ValueNotifier 不会让它重跑 —— 卡片模式就永远进不去，
-                // 表现为"点了通知还是在 App 里弹了个普通对话框"。
-                return ValueListenableBuilder<bool>(
-                  valueListenable: globalState.cardOnlyMode,
-                  builder: (_, cardOnly, _) {
-                    // Card-only mode keeps this MaterialApp (and therefore the
-                    // theme) but replaces everything it draws. The window behind is
-                    // translucent, so what shows around the card is whatever app the
-                    // user was in.
-                    if (cardOnly) {
-                      final colors = Theme.of(context).colorScheme;
-                      return Material(
-                        color: Colors.transparent,
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: _closeCardOnlyMode,
-                          // 不再铺满屏压暗：全屏不透明的一层会把整个窗口染成
-                          // 一片色块，反而盖掉了"卡片外能看到下层界面"这件事。
-                          child: Center(
-                            child: Padding(
-                              // 和 App 内弹窗一样贴边：多加的内边距会让卡片比
-                              // App 内窄一圈，看起来"周围都是空白"。
-                              padding: const EdgeInsets.all(FluxoraSpacing.sm),
-                              child: GestureDetector(
-                                onTap: () {},
-                                child: Material(
-                                  elevation: 12,
-                                  borderRadius: BorderRadius.circular(
-                                    FluxoraRadius.xl,
-                                  ),
-                                  clipBehavior: Clip.antiAlias,
-                                  color: colors.surface,
-                                  child: SwitchCard(
-                                    onFinished: _closeCardOnlyMode,
-                                  ),
+              builder: (localizedContext, child) {
+                return MobileQuickControlHost(
+                  onClose: _closeCardOnlyMode,
+                  child: _LocaleIntegrationSync(
+                    onChanged: () {
+                      unawaited(
+                        runDetachedTask(
+                          () => syncNativeMenuLabels(appLocalizations),
+                          label: 'native menu locale',
+                        ),
+                      );
+                      // These providers cache presentation strings above the
+                      // MaterialApp. Refresh only after its delegate is loaded.
+                      ref.invalidate(navigationItemsStateProvider);
+                      if (system.isDesktop && ref.read(initProvider)) {
+                        globalState.appController.updateTray();
+                      }
+                    },
+                    child: ValueListenableBuilder<bool>(
+                      valueListenable: globalState.animationEnabled,
+                      builder: (_, enabled, _) {
+                        return TickerMode(
+                          enabled: enabled,
+                          // 这里已经在 MaterialApp 之下，`Theme.of` 拿到的是
+                          // 解析后的主题；单色通知图标的着色由 Android 管理。
+                          child: _NotificationIconSync(
+                            child: QuickControlWindowHost(
+                              child: _buildApp(
+                                AppSidebarContainer(
+                                  child: _buildPlatformApp(child!),
                                 ),
                               ),
                             ),
                           ),
-                        ),
-                      );
-                    }
-                    return Directionality(
-                      textDirection: TextDirection.ltr,
-                      child: ValueListenableBuilder<bool>(
-                        valueListenable: globalState.animationEnabled,
-                        builder: (_, enabled, _) {
-                          return TickerMode(
-                            enabled: enabled,
-                            child: AppEnvManager(
-                              // 这里已经在 MaterialApp 之下，`Theme.of` 拿到的是
-                              // 解析后的主题；单色通知图标的着色由 Android 管理。
-                              child: _NotificationIconSync(
-                                child: _buildApp(
-                                  AppSidebarContainer(
-                                    child: _buildPlatformApp(child!),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                    );
-                  },
+                        );
+                      },
+                    ),
+                  ),
                 );
               },
               scrollBehavior: BaseScrollBehavior(),
               title: appName,
-              locale:
-                  utils.getLocaleForString(locale) ?? utils.getSystemLocale(),
-              supportedLocales: AppLocalizations.delegate.supportedLocales,
+              locale: materialLocale(
+                utils.getLocaleForString(locale) ?? utils.getSystemLocale(),
+              ),
+              supportedLocales: FluxoraLocalizationDelegate.supportedLocales,
               themeMode: themeProps.themeMode,
               theme: fluxoraMaterialTheme(
                 ThemeData(
@@ -469,11 +530,7 @@ class ApplicationState extends ConsumerState<Application>
                     // sheet, which used to dim the page half as much.
                     barrierColor: FluxoraColors.scrim,
                   ),
-                  // Raw `Card` widgets (10 call sites) fell back to Material's
-                  // 12 px shape while `CommonCard` renders at
-                  // `FluxoraRadius.card` (16). Only the shape is pinned here:
-                  // colour and elevation stay on the Material defaults until the
-                  // flat-vs-tinted card decision is made.
+                  // Raw cards and shared cards use the same surface geometry.
                   cardTheme: const CardThemeData(
                     shape: RoundedRectangleBorder(
                       borderRadius: FluxoraRadius.cardAll,
@@ -490,11 +547,33 @@ class ApplicationState extends ConsumerState<Application>
                   ),
                   popupMenuTheme: const PopupMenuThemeData(
                     shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.all(
-                        Radius.circular(FluxoraRadius.md),
-                      ),
+                      borderRadius: FluxoraRadius.menuAll,
                     ),
                     elevation: FluxoraElevation.menu,
+                  ),
+                  menuTheme: const MenuThemeData(
+                    style: MenuStyle(
+                      padding: WidgetStatePropertyAll(EdgeInsets.all(6)),
+                      shape: WidgetStatePropertyAll(
+                        RoundedRectangleBorder(
+                          borderRadius: FluxoraRadius.menuAll,
+                        ),
+                      ),
+                    ),
+                  ),
+                  menuButtonTheme: const MenuButtonThemeData(
+                    style: ButtonStyle(
+                      shape: WidgetStatePropertyAll(
+                        RoundedRectangleBorder(
+                          borderRadius: FluxoraRadius.listItemAll,
+                        ),
+                      ),
+                    ),
+                  ),
+                  listTileTheme: const ListTileThemeData(
+                    shape: RoundedRectangleBorder(
+                      borderRadius: FluxoraRadius.listItemAll,
+                    ),
                   ),
                   dividerTheme: DividerThemeData(
                     color: _getAppColorScheme(
@@ -540,12 +619,13 @@ class ApplicationState extends ConsumerState<Application>
                         width: 2,
                       ),
                     ),
-                    // Without these two the error state fell back to the call
-                    // site's bare `OutlineInputBorder()` — a 4 px radius in a
-                    // non-error colour — so a field visibly snapped from 18 px to
-                    // 4 px the moment validation failed. Widths mirror the normal
-                    // (1) and focused (2) states above. `disabledBorder` is left
-                    // untouched in this batch.
+                    disabledBorder: OutlineInputBorder(
+                      borderRadius: FluxoraRadius.fieldAll,
+                      borderSide: BorderSide(
+                        color: lightColorScheme.outlineVariant,
+                      ),
+                    ),
+                    // Keep the field outline stable when validation changes.
                     errorBorder: OutlineInputBorder(
                       borderRadius: FluxoraRadius.fieldAll,
                       borderSide: BorderSide(
@@ -567,11 +647,7 @@ class ApplicationState extends ConsumerState<Application>
                     ),
                   ),
                   chipTheme: ChipThemeData(
-                    shape: const RoundedRectangleBorder(
-                      borderRadius: BorderRadius.all(
-                        Radius.circular(FluxoraRadius.lg),
-                      ),
-                    ),
+                    shape: const StadiumBorder(),
                     side: BorderSide(
                       color: _getAppColorScheme(
                         brightness: Brightness.light,
@@ -582,9 +658,7 @@ class ApplicationState extends ConsumerState<Application>
                   tooltipTheme: TooltipThemeData(
                     decoration: BoxDecoration(
                       color: lightColorScheme.inverseSurface,
-                      borderRadius: const BorderRadius.all(
-                        Radius.circular(FluxoraRadius.sm),
-                      ),
+                      borderRadius: FluxoraRadius.tooltipAll,
                     ),
                     textStyle: TextStyle(
                       color: lightColorScheme.onInverseSurface,
@@ -597,7 +671,10 @@ class ApplicationState extends ConsumerState<Application>
                 glassIntensity: themeProps.glassIntensity,
                 glassClarity: themeProps.glassClarity,
                 motionIntensity: themeProps.motionIntensity,
-                visualStyle: themeProps.visualStyle,
+                backgroundImage: themeProps.backgroundImage ?? '',
+                backgroundBlur: themeProps.backgroundBlur,
+                backgroundShade: themeProps.backgroundShade,
+                backgroundCardOpacity: themeProps.backgroundCardOpacity,
               ),
               darkTheme: fluxoraMaterialTheme(
                 ThemeData(
@@ -626,11 +703,7 @@ class ApplicationState extends ConsumerState<Application>
                     // sheet, which used to dim the page half as much.
                     barrierColor: FluxoraColors.scrim,
                   ),
-                  // Raw `Card` widgets (10 call sites) fell back to Material's
-                  // 12 px shape while `CommonCard` renders at
-                  // `FluxoraRadius.card` (16). Only the shape is pinned here:
-                  // colour and elevation stay on the Material defaults until the
-                  // flat-vs-tinted card decision is made.
+                  // Raw cards and shared cards use the same surface geometry.
                   cardTheme: const CardThemeData(
                     shape: RoundedRectangleBorder(
                       borderRadius: FluxoraRadius.cardAll,
@@ -647,11 +720,33 @@ class ApplicationState extends ConsumerState<Application>
                   ),
                   popupMenuTheme: const PopupMenuThemeData(
                     shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.all(
-                        Radius.circular(FluxoraRadius.md),
-                      ),
+                      borderRadius: FluxoraRadius.menuAll,
                     ),
                     elevation: FluxoraElevation.menu,
+                  ),
+                  menuTheme: const MenuThemeData(
+                    style: MenuStyle(
+                      padding: WidgetStatePropertyAll(EdgeInsets.all(6)),
+                      shape: WidgetStatePropertyAll(
+                        RoundedRectangleBorder(
+                          borderRadius: FluxoraRadius.menuAll,
+                        ),
+                      ),
+                    ),
+                  ),
+                  menuButtonTheme: const MenuButtonThemeData(
+                    style: ButtonStyle(
+                      shape: WidgetStatePropertyAll(
+                        RoundedRectangleBorder(
+                          borderRadius: FluxoraRadius.listItemAll,
+                        ),
+                      ),
+                    ),
+                  ),
+                  listTileTheme: const ListTileThemeData(
+                    shape: RoundedRectangleBorder(
+                      borderRadius: FluxoraRadius.listItemAll,
+                    ),
                   ),
                   dividerTheme: DividerThemeData(
                     color:
@@ -698,9 +793,12 @@ class ApplicationState extends ConsumerState<Application>
                         width: 2,
                       ),
                     ),
-                    // Same reason as the light theme: keep the error state on the
-                    // 18 px outline instead of dropping to the call site's bare
-                    // `OutlineInputBorder()` (4 px, non-error colour).
+                    disabledBorder: OutlineInputBorder(
+                      borderRadius: FluxoraRadius.fieldAll,
+                      borderSide: BorderSide(
+                        color: darkColorScheme.outlineVariant,
+                      ),
+                    ),
                     errorBorder: OutlineInputBorder(
                       borderRadius: FluxoraRadius.fieldAll,
                       borderSide: BorderSide(
@@ -722,11 +820,7 @@ class ApplicationState extends ConsumerState<Application>
                     ),
                   ),
                   chipTheme: ChipThemeData(
-                    shape: const RoundedRectangleBorder(
-                      borderRadius: BorderRadius.all(
-                        Radius.circular(FluxoraRadius.lg),
-                      ),
-                    ),
+                    shape: const StadiumBorder(),
                     side: BorderSide(
                       color:
                           _getAppColorScheme(
@@ -741,9 +835,7 @@ class ApplicationState extends ConsumerState<Application>
                   tooltipTheme: TooltipThemeData(
                     decoration: BoxDecoration(
                       color: darkColorScheme.inverseSurface,
-                      borderRadius: const BorderRadius.all(
-                        Radius.circular(FluxoraRadius.sm),
-                      ),
+                      borderRadius: FluxoraRadius.tooltipAll,
                     ),
                     textStyle: TextStyle(
                       color: darkColorScheme.onInverseSurface,
@@ -756,7 +848,10 @@ class ApplicationState extends ConsumerState<Application>
                 glassIntensity: themeProps.glassIntensity,
                 glassClarity: themeProps.glassClarity,
                 motionIntensity: themeProps.motionIntensity,
-                visualStyle: themeProps.visualStyle,
+                backgroundImage: themeProps.backgroundImage ?? '',
+                backgroundBlur: themeProps.backgroundBlur,
+                backgroundShade: themeProps.backgroundShade,
+                backgroundCardOpacity: themeProps.backgroundCardOpacity,
               ),
               home: FluxoraLaunchReveal(
                 enabled: themeProps.launchAnimation,
@@ -777,6 +872,7 @@ class ApplicationState extends ConsumerState<Application>
     linkManager.destroy();
     _autoUpdateGroupTaskTimer?.cancel();
     _autoUpdateProfilesTaskTimer?.cancel();
+    globalState.appController.dispose();
     ExternalControl.stop();
     if (!system.isAndroid && !globalState.isExiting) {
       unawaited(globalState.appController.handleExit());

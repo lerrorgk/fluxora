@@ -20,35 +20,62 @@ class CoreStatusDialog extends StatefulWidget {
   State<CoreStatusDialog> createState() => _CoreStatusDialogState();
 }
 
-class _CoreStatusDialogState extends State<CoreStatusDialog> {
+class _CoreStatusDialogState extends State<CoreStatusDialog>
+    with WidgetsBindingObserver {
   CoreStatus? _status;
   Timer? _timer;
+  bool _reading = false;
+  bool _foreground = true;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     _fetchStatus();
-    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      _fetchStatus();
-    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+    _timer?.cancel();
+    if (_foreground) _fetchStatus();
   }
 
   @override
   void dispose() {
     _timer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
   Future<void> _fetchStatus() async {
+    if (!mounted || !_foreground || _reading) return;
+    _timer?.cancel();
+    _reading = true;
     try {
+      // Inspecting statistics must never start a stopped core. Schedule the
+      // next read only after this one settles, including slow IPC and errors.
+      if (!clashCore.hasLiveProcess) {
+        if (_status != null) setState(() => _status = null);
+        return;
+      }
       final status = await clashCore.getCoreStatus();
-      if (!mounted) return;
+      if (!mounted || !_foreground) return;
       if (status != null) {
         setState(() {
           _status = status;
         });
       }
-    } catch (_) {}
+    } catch (_) {
+      // Keep the last snapshot during a transient IPC failure.
+    } finally {
+      _reading = false;
+      if (mounted && _foreground) {
+        _timer = Timer(const Duration(seconds: 1), _fetchStatus);
+      }
+    }
   }
 
   String _formatBytes(int bytes) {
@@ -57,20 +84,6 @@ class _CoreStatusDialogState extends State<CoreStatusDialog> {
 
   String _formatCount(int count) {
     return NumberFormat.decimalPattern().format(count);
-  }
-
-  Widget _buildSectionHeader(String title) {
-    return Padding(
-      padding: const EdgeInsets.only(top: 14, bottom: 8),
-      child: Text(
-        '[ $title ]',
-        style: context.textTheme.labelMedium?.copyWith(
-          color: context.colorScheme.primary,
-          fontWeight: FontWeight.bold,
-          letterSpacing: 0.5,
-        ),
-      ),
-    );
   }
 
   Widget _buildLegendItem({
@@ -546,54 +559,54 @@ class _CoreStatusDialogState extends State<CoreStatusDialog> {
     final proxyProvidersText = status != null
         ? _formatCount(status.proxyProviders)
         : '-';
-    final geodataUseText = status?.geodataUse ?? 'None';
+    final geodataUseText = status?.geodataUse ?? context.l10n.none;
 
     final metricItems = <_MetricItem>[
       _MetricItem(
         icon: Icons.rule_rounded,
-        label: appLocalizations.rulesCount,
+        label: context.l10n.rulesCount,
         value: rulesText,
       ),
       _MetricItem(
         icon: Icons.dns_rounded,
-        label: appLocalizations.proxiesCount,
+        label: context.l10n.proxiesCount,
         value: proxiesText,
       ),
       _MetricItem(
         icon: Icons.hub_rounded,
-        label: appLocalizations.proxyGroupsCount,
+        label: context.l10n.proxyGroupsCount,
         value: proxyGroupsText,
       ),
       if ((status?.ruleProviders ?? 0) > 0)
         _MetricItem(
           icon: Icons.library_books_rounded,
-          label: appLocalizations.ruleProvidersCount,
+          label: context.l10n.ruleProvidersCount,
           value: ruleProvidersText,
         ),
       if ((status?.proxyProviders ?? 0) > 0)
         _MetricItem(
           icon: Icons.cloud_sync_rounded,
-          label: appLocalizations.proxyProvidersCount,
+          label: context.l10n.proxyProvidersCount,
           value: proxyProvidersText,
         ),
     ];
 
     return CommonDialog(
-      title: appLocalizations.coreStatus,
+      title: context.l10n.coreStatus,
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
       actions: [
         TextButton(
           onPressed: () {
             Navigator.of(context, rootNavigator: true).pop();
           },
-          child: Text(appLocalizations.confirm),
+          child: Text(context.l10n.confirm),
         ),
       ],
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _buildSectionHeader(appLocalizations.memoryAndRuntime),
+          DialogSectionTitle(context.l10n.memoryAndRuntime),
           _buildMemoryCard(
             inUse: inUse,
             reclaimable: reclaimable,
@@ -606,7 +619,7 @@ class _CoreStatusDialogState extends State<CoreStatusDialog> {
                 child: _buildMiniStatCard(
                   icon: Icons.alt_route_rounded,
                   iconColor: context.colorScheme.primary,
-                  label: appLocalizations.activeGoroutines,
+                  label: context.l10n.activeGoroutines,
                   value: goroutinesText,
                 ),
               ),
@@ -615,13 +628,13 @@ class _CoreStatusDialogState extends State<CoreStatusDialog> {
                 child: _buildMiniStatCard(
                   icon: Icons.layers_rounded,
                   iconColor: context.colorScheme.tertiary,
-                  label: appLocalizations.heapObjects,
+                  label: context.l10n.heapObjects,
                   value: heapObjectsText,
                 ),
               ),
             ],
           ),
-          _buildSectionHeader(appLocalizations.profileAndRules),
+          DialogSectionTitle(context.l10n.profileAndRules),
           _buildMetricGrid(metricItems),
           const SizedBox(height: 8),
           _buildGeodataSection(geodataUseText),

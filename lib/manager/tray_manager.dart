@@ -1,4 +1,9 @@
+import 'package:fluxora/providers/app.dart';
+import 'package:fluxora/common/diagnostic_redaction.dart';
 import 'dart:async';
+import 'package:fluxora/models/quick_control.dart';
+import 'package:fluxora/providers/quick_control.dart';
+import 'package:fluxora/views/quick_control.dart';
 
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/enum/enum.dart';
@@ -19,6 +24,8 @@ class TrayManager extends ConsumerStatefulWidget {
 }
 
 class _TrayContainerState extends ConsumerState<TrayManager> with TrayListener {
+  bool _showingMenu = false;
+
   @override
   void initState() {
     super.initState();
@@ -28,6 +35,34 @@ class _TrayContainerState extends ConsumerState<TrayManager> with TrayListener {
         globalState.appController.updateTray();
       }
     });
+    ref.listenManual(
+      quickControlStatusProvider,
+      (_, _) => globalState.appController.updateTray(),
+    );
+    ref.listenManual(
+      quickActionActivityProvider,
+      (_, _) => globalState.appController.updateTray(),
+    );
+    ref.listenManual(
+      appSettingProvider.select((s) => s.quickControl),
+      (_, _) => globalState.appController.updateTray(),
+    );
+    ref.listenManual(
+      systemProxyAppliedProvider,
+      (_, _) => globalState.appController.updateTray(),
+    );
+    ref.listenManual(
+      realTunEnableProvider,
+      (_, _) => globalState.appController.updateTray(),
+    );
+    ref.listenManual(
+      quickTunReadbackProvider,
+      (_, _) => globalState.appController.updateTray(),
+    );
+    ref.listenManual(
+      quickSystemProxyReadbackProvider,
+      (_, _) => globalState.appController.updateTray(),
+    );
   }
 
   @override
@@ -35,19 +70,42 @@ class _TrayContainerState extends ConsumerState<TrayManager> with TrayListener {
     return widget.child;
   }
 
+  Future<void> _showTrayMenu() async {
+    if (_showingMenu) return;
+    _showingMenu = true;
+    try {
+      // The tray menu and the independent panel may be visible together.
+      // ignore: deprecated_member_use
+      await trayManager.popUpContextMenu(bringAppToFront: false);
+    } finally {
+      _showingMenu = false;
+    }
+  }
+
   Future<void> _handleTrayIconClick({required bool isRightClick}) async {
+    final selected = ref.read(appSettingProvider).quickControl.primaryClick;
+    if (!isRightClick && !system.isLinux && selected != null) {
+      switch (selected) {
+        case QuickControlClick.controlCenter:
+          await showQuickControl(fromTray: true);
+        case QuickControlClick.application:
+          await window?.show();
+        case QuickControlClick.menu:
+          await _showTrayMenu();
+      }
+      return;
+    }
     if (system.isWindows) {
       if (isRightClick) {
-        // ignore: deprecated_member_use
-        await trayManager.popUpContextMenu(bringAppToFront: true);
+        await _showTrayMenu();
       } else {
-        window?.show();
+        await window?.show();
       }
       return;
     }
     if (system.isLinux) {
       if (!isRightClick) {
-        window?.show();
+        await window?.show();
       }
       return;
     }
@@ -56,21 +114,31 @@ class _TrayContainerState extends ConsumerState<TrayManager> with TrayListener {
         ? vpnProps.trayRightClickBehavior
         : vpnProps.trayLeftClickBehavior;
     if (behavior == TrayClickBehavior.showMenu) {
-      // ignore: deprecated_member_use
-      await trayManager.popUpContextMenu(bringAppToFront: true);
+      await _showTrayMenu();
       return;
     }
-    window?.show();
+    await window?.show();
+  }
+
+  Future<void> _click({required bool isRightClick}) async {
+    try {
+      await _handleTrayIconClick(isRightClick: isRightClick);
+    } catch (error) {
+      commonPrint.log(
+        'Tray entry failed: ${redactDiagnosticText(error.toString())}',
+      );
+      await window?.show();
+    }
   }
 
   @override
   void onTrayIconRightMouseDown() {
-    unawaited(_handleTrayIconClick(isRightClick: true));
+    unawaited(_click(isRightClick: true));
   }
 
   @override
   void onTrayIconMouseDown() {
-    unawaited(_handleTrayIconClick(isRightClick: false));
+    unawaited(_click(isRightClick: false));
   }
 
   @override

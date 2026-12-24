@@ -2,17 +2,21 @@ package io.fluxora.app.extensions
 
 import android.app.PendingIntent
 import android.content.Context
+import android.content.ComponentName
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.drawable.Drawable
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.system.OsConstants.IPPROTO_TCP
 import android.system.OsConstants.IPPROTO_UDP
 import android.util.Base64
 import androidx.core.graphics.drawable.toBitmap
 import io.fluxora.app.TempActivity
+import io.fluxora.app.QuickControlActivity
+import io.fluxora.app.services.NOTIFICATION_ACTION_ACTIVITY
 import io.fluxora.app.models.CIDR
 import io.fluxora.app.models.Metadata
 import io.fluxora.app.models.VpnOptions
@@ -42,6 +46,12 @@ suspend fun Drawable.getBase64(maxSizePx: Int = 128): String = withContext(Dispa
         bitmap.compress(Bitmap.CompressFormat.PNG, 80, byteArrayOutputStream)
         Base64.encodeToString(byteArrayOutputStream.toByteArray(), Base64.NO_WRAP)
     }
+}
+
+/** An always-enabled internal alias, independent of the selected launcher icon. */
+fun Context.getApplicationIntent(): Intent = Intent().apply {
+    component = ComponentName(this@getApplicationIntent, NOTIFICATION_ACTION_ACTIVITY)
+    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
 }
 
 fun Metadata.getProtocol(): Int? = when {
@@ -79,8 +89,12 @@ fun String.toCIDR(): CIDR {
     return CIDR(address, prefixLength)
 }
 
-fun ConnectivityManager.resolveDns(network: Network?): List<String> =
-    getLinkProperties(network)?.dnsServers?.map { it.asSocketAddressText(53) } ?: emptyList()
+fun ConnectivityManager.resolveUnderlyingDns(network: Network?): List<String> {
+    if (network == null ||
+        getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) != true
+    ) return emptyList()
+    return getLinkProperties(network)?.dnsServers?.map { it.asSocketAddressText(53) } ?: emptyList()
+}
 
 fun InetAddress.asSocketAddressText(port: Int): String = when (this) {
     is Inet6Address -> "[${numericToTextFormat(this)}]:$port"
@@ -91,9 +105,10 @@ fun InetAddress.asSocketAddressText(port: Int): String = when (this) {
 fun Context.wrapAction(action: String): String = "${packageName}.action.$action"
 
 fun Context.getActionIntent(action: String): Intent =
-    Intent(this, TempActivity::class.java).apply {
+    Intent(this, if (action == "CHANGE") QuickControlActivity::class.java else TempActivity::class.java).apply {
         this.action = wrapAction(action)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (action != "CHANGE") addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
     }
 
 fun Context.getActionPendingIntent(action: String): PendingIntent {

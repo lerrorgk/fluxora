@@ -57,13 +57,14 @@ class AuroraNavigationRail extends StatelessWidget {
     required this.destinations,
     required this.selectedIndex,
     required this.onDestinationSelected,
+    this.header,
     this.extended = true,
   });
 
-  /// Icon-only width.
+  /// Width reserved by the desktop shell when the rail is collapsed.
   static const double collapsedWidth = 68;
 
-  /// Width when labels sit beside the icons.
+  /// Width reserved by the desktop shell when labels are expanded.
   static const double extendedWidth = 208;
 
   /// Minimum target height; expanded text can grow with accessibility scaling.
@@ -75,16 +76,24 @@ class AuroraNavigationRail extends StatelessWidget {
   final List<AuroraRailDestination> destinations;
   final int selectedIndex;
   final ValueChanged<int> onDestinationSelected;
+  final Widget? header;
   final bool extended;
 
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      width: extended ? extendedWidth : collapsedWidth,
+      width:
+          (extended ? extendedWidth : collapsedWidth) - 2 * FluxoraSpacing.sm,
       child: LayoutBuilder(
         builder: (context, constraints) => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (header case final header?)
+              Padding(
+                padding: const EdgeInsets.only(bottom: FluxoraSpacing.sm),
+                child: header,
+              ),
             for (var index = 0; index < destinations.length; index++)
               Padding(
                 padding: const EdgeInsets.only(bottom: FluxoraSpacing.xs),
@@ -137,15 +146,23 @@ class _AuroraRailItemState extends State<_AuroraRailItem> {
     final brightness = scheme.brightness;
     final selected = widget.selected;
     final accent = scheme.primary;
+    final material = FluxoraMaterial.of(context);
+    final motion = FluxoraMotion.ofContext(context);
 
-    final tint = FluxoraColorSet.selectionTint(accent, brightness);
+    final tint = material.enabled
+        ? material.selectionFill(scheme)
+        : FluxoraColorSet.selectionTint(accent, brightness);
     final hoverWash = scheme.onSurface.withValues(
       alpha: brightness == Brightness.dark ? 0.06 : 0.05,
     );
-    final iconColor = selected ? accent : scheme.onSurfaceVariant;
-    // Text stays neutral; the icon and edge carry the violet brand colour.
-    final labelColor = selected ? scheme.onSurface : scheme.onSurfaceVariant;
-    final radius = BorderRadius.circular(FluxoraRadius.md);
+    final iconColor = selected
+        ? (material.enabled ? material.onSelection(scheme) : accent)
+        : scheme.onSurfaceVariant;
+    // Match the foreground to the selected capsule in both brightness modes.
+    final labelColor = selected
+        ? material.onSelection(scheme)
+        : scheme.onSurfaceVariant;
+    const radius = FluxoraRadius.navigationItemAll;
 
     final background = selected
         ? tint
@@ -153,10 +170,8 @@ class _AuroraRailItemState extends State<_AuroraRailItem> {
 
     final icon = ExcludeSemantics(
       child: AnimatedScale(
-        scale: selected
-            ? 1 + .1 * FluxoraMotion.ofContext(context).intensity
-            : 1,
-        duration: FluxoraMotion.ofContext(context).fast,
+        scale: selected && !motion.reduceMotion ? 1 + .1 * motion.intensity : 1,
+        duration: motion.fast,
         child: IconTheme.merge(
           data: IconThemeData(size: 22, color: iconColor),
           child: widget.destination.icon,
@@ -193,6 +208,43 @@ class _AuroraRailItemState extends State<_AuroraRailItem> {
           )
         : icon;
 
+    Widget pill() => Material(
+      // Keep the rail's selection wash in sync with the user's motion choice.
+      // Material animates its color internally; the duration must therefore
+      // follow the same reduced-motion resolver as the icon and dock.
+      animationDuration: motion.base,
+      color: background,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: radius,
+        side: _focused
+            ? BorderSide(color: scheme.primary, width: 2)
+            : BorderSide.none,
+      ),
+      child: InkWell(
+        onTap: widget.onTap,
+        onHover: (value) {
+          if (_hovered != value) setState(() => _hovered = value);
+        },
+        onFocusChange: (value) {
+          if (_focused != value) setState(() => _focused = value);
+        },
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: widget.extended ? FluxoraSpacing.md : 0,
+            vertical: FluxoraSpacing.sm,
+          ),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(
+              minHeight:
+                  AuroraNavigationRail.itemHeight - 2 * FluxoraSpacing.sm,
+            ),
+            child: Center(child: content),
+          ),
+        ),
+      ),
+    );
+
     return Tooltip(
       message: widget.destination.label,
       excludeFromSemantics: true,
@@ -202,66 +254,40 @@ class _AuroraRailItemState extends State<_AuroraRailItem> {
               ? AuroraNavigationRail.extendedItemHeight
               : AuroraNavigationRail.itemHeight,
         ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            // Accent lane. Always 6 px wide so the pill's left edge does not move
-            // when the selection changes; only the bar itself appears or not.
-            SizedBox(
-              width: 3,
-              child: selected
-                  ? Container(
-                      key: const ValueKey('aurora-rail-accent'),
-                      height: 18,
-                      decoration: BoxDecoration(
-                        color: accent,
-                        borderRadius: const BorderRadius.horizontal(
-                          right: Radius.circular(FluxoraRadius.xs),
-                        ),
-                      ),
-                    )
-                  : null,
-            ),
-            const SizedBox(width: 3),
-            Expanded(
-              child: Material(
-                animationDuration: FluxoraMotion.ofContext(context).base,
-                color: background,
-                clipBehavior: Clip.antiAlias,
-                shape: RoundedRectangleBorder(
-                  borderRadius: radius,
-                  side: _focused
-                      ? BorderSide(color: scheme.primary, width: 2)
-                      : BorderSide.none,
-                ),
-                child: InkWell(
-                  onTap: widget.onTap,
-                  onHover: (value) {
-                    if (_hovered != value) setState(() => _hovered = value);
-                  },
-                  onFocusChange: (value) {
-                    if (_focused != value) setState(() => _focused = value);
-                  },
-                  child: Padding(
-                    padding: EdgeInsets.symmetric(
-                      vertical: FluxoraSpacing.sm,
-                      horizontal: widget.extended ? FluxoraSpacing.md : 0,
-                    ),
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(
-                        minHeight:
-                            AuroraNavigationRail.itemHeight -
-                            2 * FluxoraSpacing.sm,
-                      ),
-                      child: Center(child: content),
-                    ),
+        child: widget.extended
+            ? Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  // The edge marker belongs to the expanded desktop pill.
+                  SizedBox(
+                    width: 3,
+                    child: selected
+                        ? Container(
+                            key: const ValueKey('aurora-rail-accent'),
+                            height: 18,
+                            decoration: BoxDecoration(
+                              color: accent,
+                              borderRadius: const BorderRadius.horizontal(
+                                right: Radius.circular(FluxoraRadius.xs),
+                              ),
+                            ),
+                          )
+                        : null,
+                  ),
+                  const SizedBox(width: 3),
+                  Expanded(child: pill()),
+                  const SizedBox(width: 6),
+                ],
+              )
+            : Center(
+                child: SizedBox(
+                  width: 48,
+                  child: KeyedSubtree(
+                    key: const ValueKey('aurora-collapsed-pill'),
+                    child: pill(),
                   ),
                 ),
               ),
-            ),
-            const SizedBox(width: 6),
-          ],
-        ),
       ),
     );
   }

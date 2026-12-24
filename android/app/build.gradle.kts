@@ -20,18 +20,16 @@ if (isReleaseBuild && (!mStoreFile.exists() || mStoreFile.length() == 0L || mSto
     throw GradleException("Android Release Signing Error: KEYSTORE, KEY_ALIAS, STORE_PASSWORD, or KEY_PASSWORD configurations are missing. Fallback to debug signing is strictly prohibited.")
 }
 
+// Flutter plugins in this project still use the legacy AGP DSL.
+@Suppress("DEPRECATION_ERROR")
 android {
     namespace = "io.fluxora.app"
-    compileSdk = 36
+    compileSdk = 37
     ndkVersion = "28.2.13676358"
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = JavaVersion.VERSION_17.toString()
     }
 
     defaultConfig {
@@ -64,6 +62,16 @@ android {
         }
     }
 
+    androidResources {
+        // Keep the Flutter debug kernel directly mappable by Android.
+        noCompress.add("kernel_blob.bin")
+    }
+
+    testOptions.unitTests.isIncludeAndroidResources = true
+    testOptions.unitTests.all {
+        it.systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -77,8 +85,22 @@ android {
     }
 }
 
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
+}
+
 flutter {
     source = "../.."
+}
+
+// Robolectric packages Android resources; Flutter adds assets to that same input.
+tasks.configureEach {
+    if (name.startsWith("package") && name.endsWith("UnitTestForUnitTest")) {
+        val variant = name.removePrefix("package").removeSuffix("UnitTestForUnitTest")
+        dependsOn("copyFlutterAssets$variant")
+    }
 }
 
 dependencies {
@@ -88,6 +110,8 @@ dependencies {
         exclude(group = "com.google.guava", module = "guava")
     }
     implementation("androidx.core:core-splashscreen:1.0.1")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.16.1")
 }
 
 configurations.all {

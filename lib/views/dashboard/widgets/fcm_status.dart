@@ -117,10 +117,7 @@ class _FcmStatusState extends State<FcmStatus> {
                 child: Row(
                   mainAxisSize: MainAxisSize.max,
                   children: [
-                    Icon(
-                      Icons.cloud_outlined,
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
+                    const SectionIcon(Icons.notifications_outlined, size: 24),
                     const SizedBox(width: 8),
                     Flexible(
                       flex: 1,
@@ -171,16 +168,22 @@ class _FcmStatusState extends State<FcmStatus> {
                                   .adjustSize(2),
                             ),
                             const SizedBox(width: 4),
-                            Text(
-                              ' Minutes',
-                              style: context.textTheme.bodyMedium?.toLight
-                                  .adjustSize(0),
+                            Flexible(
+                              child: Text(
+                                context.l10n.minutes(status.minutes!),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: context.textTheme.bodyMedium?.toLight
+                                    .adjustSize(0),
+                              ),
                             ),
                           ],
                         );
                       } else {
                         return Text(
-                          appLocalizations.noStatusAvailable,
+                          context.l10n.noStatusAvailable,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: context.textTheme.bodyMedium?.toLight
                               .adjustSize(0),
                         );

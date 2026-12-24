@@ -39,15 +39,38 @@ class _ClashContainerState extends ConsumerState<ClashManager>
     ref.listenManual(needSetupProvider, (prev, next) {
       if (prev != next) {
         if (ClashManager.suppressNeedSetupListener) return;
-        unawaited(
-          globalState.appController
-              .handleChangeProfile(
-                previousProfileId: prev?.a,
-              )
-              .catchError((Object error, StackTrace stackTrace) {
-                commonPrint.log('Profile change failed: $error');
+        final profileChanged = prev?.a != next.a;
+        if (profileChanged &&
+            globalState.appController.publishingProfileRollback) {
+          return;
+        }
+        // Reload notifications must not inherit a completed lifecycle lock.
+        Zone.root.run(() {
+          // DNS-only edits rebuild the active config without presenting them as
+          // a profile switch or clearing unrelated runtime state.
+          if (prev != null &&
+              !profileChanged &&
+              prev.b == next.b &&
+              prev.c != next.c) {
+            if (globalState.appController.publishingDnsOverride) return;
+            unawaited(
+              globalState.appController.applyProfile().catchError((
+                Object error,
+                StackTrace stackTrace,
+              ) {
+                commonPrint.log('DNS profile apply failed: $error');
               }),
-        );
+            );
+            return;
+          }
+          unawaited(
+            globalState.appController
+                .handleChangeProfile(previousProfileId: prev?.a)
+                .catchError((Object error, StackTrace stackTrace) {
+                  commonPrint.log('Profile change failed: $error');
+                }),
+          );
+        });
       }
     });
     ref.listenManual(coreStateProvider, (prev, next) async {
@@ -57,6 +80,14 @@ class _ClashContainerState extends ConsumerState<ClashManager>
     });
     ref.listenManual(updateParamsProvider, (prev, next) {
       if (prev != next) {
+        // An idle TUN toggle stores the next-start preference. Do not prompt
+        // for elevation or restart the Core merely to prepare that preference.
+        if (prev != null &&
+            prev.copyWith(tun: next.tun) == next &&
+            !ref.read(runTimeProvider.notifier).isStart &&
+            ref.read(connectionTargetProvider) != true) {
+          return;
+        }
         globalState.appController.updateClashConfigDebounce();
       }
     });
@@ -101,6 +132,9 @@ class _ClashContainerState extends ConsumerState<ClashManager>
   @override
   void onRequest(TrackerInfo trackerInfo) async {
     ref.read(requestsProvider.notifier).addRequest(trackerInfo);
+    if (globalState.hasAppController) {
+      globalState.appController.observeConnectionProbe(trackerInfo);
+    }
     super.onRequest(trackerInfo);
   }
 

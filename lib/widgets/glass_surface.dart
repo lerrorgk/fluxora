@@ -3,6 +3,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import '../common/tokens/tokens.dart';
 import 'liquid_backdrop.dart';
+import 'page_background_image.dart';
 
 /// A static sheen by default. Only bounded floating surfaces request blur.
 class GlassSurface extends StatelessWidget {
@@ -12,16 +13,20 @@ class GlassSurface extends StatelessWidget {
     this.radius = FluxoraRadius.card,
     this.floating = false,
     this.blur = false,
+    this.allowNestedBlur = false,
     this.border = true,
     this.readable = false,
+    this.tint,
   });
 
   final Widget child;
   final double radius;
   final bool floating;
   final bool blur;
+  final bool allowNestedBlur;
   final bool border;
   final bool readable;
+  final Color? tint;
 
   @override
   Widget build(BuildContext context) {
@@ -30,12 +35,15 @@ class GlassSurface extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final rounded = BorderRadius.circular(radius);
     final hasBlur = _GlassBlurScope.maybeOf(context);
-    final useBlur = blur && material.blurEnabled && !hasBlur;
-    final fill = material.fill(scheme, floating: floating);
-    final panel =
-        (material.isObsidian || material.liquid) &&
+    final useBlur =
+        (blur || (material.liquid && floating)) &&
         material.blurEnabled &&
-        !useBlur;
+        (!hasBlur || allowNestedBlur);
+    final baseFill = material.fill(scheme, floating: floating);
+    final fill = tint == null
+        ? baseFill
+        : Color.alphaBlend(tint!.withValues(alpha: .08), baseFill);
+    final panel = material.blurEnabled && !useBlur;
     Widget surface = DecoratedBox(
       decoration: BoxDecoration(
         color: material.liquid && useBlur
@@ -53,7 +61,9 @@ class GlassSurface extends StatelessWidget {
       child: DecoratedBox(
         decoration: BoxDecoration(
           gradient: panel
-              ? material.panelGradient(scheme)
+              ? material.liquid || material.hasCustomBackground
+                    ? material.sheen(scheme)
+                    : material.panelGradient(scheme, tint: tint)
               : material.blurEnabled
               ? material.sheen(scheme)
               : null,
@@ -62,12 +72,17 @@ class GlassSurface extends StatelessWidget {
               ? Border.all(color: material.border(scheme))
               : null,
         ),
-        child: _GlassBlurScope(hasBlur: hasBlur || useBlur, child: child),
+        child: _GlassBlurScope(
+          hasBlur: hasBlur || useBlur,
+          child: tint != null && useBlur
+              ? ColoredBox(color: tint!.withValues(alpha: .055), child: child)
+              : child,
+        ),
       ),
     );
-    if (panel) {
+    if (panel && (floating || material.liquid)) {
       surface = CustomPaint(
-        foregroundPainter: _PanelRim(radius, scheme.brightness),
+        foregroundPainter: _PanelRim(radius, scheme),
         child: surface,
       );
     }
@@ -78,15 +93,32 @@ class GlassSurface extends StatelessWidget {
             ? LiquidBackdrop(
                 radius: radius,
                 strength: material.strength,
-                clarity: readable
-                    ? material.clarity.clamp(0, .35)
-                    : material.clarity,
+                readable: readable,
+                clarity: material.clarity,
                 child: surface,
               )
             : BackdropFilter(
                 filter: _blurFilter(material.sigma),
                 child: surface,
               ),
+      );
+    }
+    if (material.blurEnabled &&
+        !floating &&
+        scheme.brightness == Brightness.light) {
+      surface = DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: rounded,
+          boxShadow: [
+            BoxShadow(
+              color: scheme.shadow.withValues(alpha: .07),
+              blurRadius: 16,
+              offset: const Offset(0, 5),
+              spreadRadius: -6,
+            ),
+          ],
+        ),
+        child: surface,
       );
     }
     return surface;
@@ -105,15 +137,15 @@ class GlassSurface extends StatelessWidget {
 }
 
 class _PanelRim extends CustomPainter {
-  const _PanelRim(this.radius, this.brightness);
+  const _PanelRim(this.radius, this.scheme);
   final double radius;
-  final Brightness brightness;
+  final ColorScheme scheme;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
     final bounds = Offset.zero & size;
-    final dark = brightness == Brightness.dark;
+    final dark = scheme.brightness == Brightness.dark;
     canvas.drawRRect(
       RRect.fromRectAndRadius(bounds.deflate(.6), Radius.circular(radius)),
       Paint()
@@ -122,11 +154,17 @@ class _PanelRim extends CustomPainter {
         ..shader = LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
-          colors: [
-            Colors.white.withValues(alpha: dark ? .28 : .95),
-            Colors.white.withValues(alpha: dark ? .025 : .2),
-            const Color(0xFF8492DA).withValues(alpha: dark ? .17 : .18),
-          ],
+          colors: dark
+              ? [
+                  scheme.primary.withValues(alpha: .16),
+                  scheme.primary.withValues(alpha: .025),
+                  scheme.tertiary.withValues(alpha: .12),
+                ]
+              : [
+                  Colors.white.withValues(alpha: dark ? .12 : .8),
+                  Colors.white.withValues(alpha: dark ? .025 : .2),
+                  const Color(0xFF8492DA).withValues(alpha: dark ? .09 : .14),
+                ],
           stops: const [0, .46, 1],
         ).createShader(bounds),
     );
@@ -134,7 +172,7 @@ class _PanelRim extends CustomPainter {
 
   @override
   bool shouldRepaint(_PanelRim old) =>
-      radius != old.radius || brightness != old.brightness;
+      radius != old.radius || scheme != old.scheme;
 }
 
 class _GlassBlurScope extends InheritedWidget {
@@ -148,51 +186,125 @@ class _GlassBlurScope extends InheritedWidget {
       hasBlur != oldWidget.hasBlur;
 }
 
-/// The canvas has no blur, animation or image decode.
+/// One static canvas per page, shared with the desktop sidebar when nested.
 class GlassCanvas extends StatelessWidget {
-  const GlassCanvas({super.key, required this.child});
+  const GlassCanvas({super.key, required this.child, this.independent = false});
   final Widget child;
+  final bool independent;
   @override
   Widget build(BuildContext context) {
     final material = FluxoraMaterial.of(context);
-    if (!material.enabled) return child;
     final scheme = Theme.of(context).colorScheme;
-    return DecoratedBox(
+    final inherited = context
+        .dependOnInheritedWidgetOfExactType<_CanvasScope>();
+    final covered = !independent && inherited?.hasImage == true;
+    final background = DecoratedBox(
       decoration: BoxDecoration(
         gradient: material.blurEnabled && scheme.surface != Colors.black
-            ? material.isObsidian
-                  ? LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [
-                        Color.alphaBlend(
-                          scheme.primary.withValues(alpha: .07),
-                          scheme.surface,
-                        ),
-                        scheme.surface,
-                        scheme.surface,
-                      ],
-                      stops: const [0, .38, 1],
-                    )
-                  : LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                      colors: [
-                        Color.alphaBlend(
-                          scheme.tertiary.withValues(alpha: .055),
-                          scheme.surface,
-                        ),
-                        scheme.surface,
-                        Color.alphaBlend(
-                          scheme.primary.withValues(alpha: .035),
-                          scheme.surface,
-                        ),
-                      ],
-                    )
+            ? LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  Color.alphaBlend(
+                    scheme.secondary.withValues(
+                      alpha: material.liquid ? .085 : .055,
+                    ),
+                    scheme.surface,
+                  ),
+                  scheme.surface,
+                  Color.alphaBlend(
+                    scheme.primary.withValues(
+                      alpha: material.liquid ? .06 : .035,
+                    ),
+                    scheme.surface,
+                  ),
+                ],
+              )
             : null,
-        color: scheme.surface,
+        color: material.enabled ? scheme.surface : null,
       ),
-      child: child,
+      child: CustomPaint(
+        painter: material.blurEnabled && scheme.surface != Colors.black
+            ? _NebulaPainter(scheme, liquid: material.liquid)
+            : null,
+        child: const SizedBox.expand(),
+      ),
+    );
+    // Stable child ancestry preserves navigators and forms on image changes.
+    return Stack(
+      fit: StackFit.passthrough,
+      children: [
+        Positioned.fill(
+          child: IgnorePointer(
+            child: ExcludeSemantics(
+              child: RepaintBoundary(
+                child: covered
+                    ? const SizedBox.expand()
+                    : Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          background,
+                          if (material.hasCustomBackground)
+                            PageBackgroundImage(material: material),
+                        ],
+                      ),
+              ),
+            ),
+          ),
+        ),
+        _CanvasScope(
+          hasImage: material.hasCustomBackground || covered,
+          child: child,
+        ),
+      ],
     );
   }
+}
+
+class _CanvasScope extends InheritedWidget {
+  const _CanvasScope({required this.hasImage, required super.child});
+  final bool hasImage;
+  @override
+  bool updateShouldNotify(_CanvasScope oldWidget) =>
+      hasImage != oldWidget.hasImage;
+}
+
+class _NebulaPainter extends CustomPainter {
+  const _NebulaPainter(this.scheme, {required this.liquid});
+  final ColorScheme scheme;
+  final bool liquid;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final bounds = Offset.zero & size;
+    final dark = scheme.brightness == Brightness.dark;
+    canvas.save();
+    canvas.clipRect(bounds);
+    for (final (center, color) in [
+      (Offset(size.width * .9, 0), scheme.primary),
+      (Offset(0, size.height * .4), scheme.secondary),
+      (Offset(size.width, size.height * .8), scheme.tertiary),
+    ]) {
+      final radius = size.shortestSide.clamp(280.0, 600.0) * .8;
+      canvas.drawCircle(
+        center,
+        radius,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              color.withValues(
+                alpha: liquid ? (dark ? .16 : .10) : (dark ? .11 : .06),
+              ),
+              color.withValues(alpha: 0),
+            ],
+          ).createShader(Rect.fromCircle(center: center, radius: radius)),
+      );
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_NebulaPainter old) =>
+      old.scheme != scheme || old.liquid != liquid;
 }

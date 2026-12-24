@@ -16,9 +16,10 @@ on:
       target_platform:
         description: 'Target platform to build'
         required: false
-        default: 'android'
+        default: 'preview'
         type: choice
         options:
+          - preview
           - android
           - all
           - windows
@@ -64,7 +65,14 @@ jobs:
             {'platform': 'linux', 'os': 'ubuntu-22.04', 'arch': 'amd64', 'compatible': True}
           ]
           if target and target != 'all':
-            if target == 'windows-amd64':
+            if target == 'preview':
+              filtered = [m for m in all_matrix
+                          if (m['platform'], m['arch']) in {
+                            ('windows', 'amd64'),
+                            ('android', 'arm64'),
+                            ('android', 'universal')
+                          } and not m.get('compatible', False)]
+            elif target == 'windows-amd64':
               filtered = [m for m in all_matrix
                           if m['platform'] == 'windows'
                           and m.get('arch') == 'amd64'
@@ -144,6 +152,12 @@ jobs:
           java-version: '17'
           cache: 'gradle'
 
+      - name: Setup Android SDK 37
+        if: matrix.platform == 'android'
+        shell: bash
+        run: |
+          "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37.0" < <(yes)
+
       - name: Setup Android NDK and CMake
         if: matrix.platform == 'android'
         shell: bash
@@ -202,13 +216,19 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update -o Acquire::Retries=3 -o Acquire::ForceIPv4=true
-          sudo apt-get install -y -o Acquire::Retries=3 -o Acquire::ForceIPv4=true --fix-missing libcurl4-openssl-dev ninja-build libgtk-3-dev rpm
+          sudo apt-get install -y -o Acquire::Retries=3 -o Acquire::ForceIPv4=true --fix-missing libcurl4-openssl-dev ninja-build libgtk-3-dev libsecret-1-dev rpm
 
       - name: Setup Golang
         uses: actions/setup-go@v6
         with:
           go-version: ${{ matrix.compatible == true && '1.20.x' || '1.25.x' }}
           cache-dependency-path: core/go.sum
+
+      # Git for Windows no longer bundles unzip (subosito/flutter-action#408).
+      - name: Install Flutter archive dependency (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install unzip --yes --no-progress
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -650,6 +670,13 @@ jobs:
           test -x "$cli"
           "$cli" --version --json | grep -Fq '"cli": "fluxora-cli"' || "$cli" --version --json --compact | grep -Fq '"cli":"fluxora-cli"'
 
+      - name: Verify AppImage runtime and update metadata
+        if: matrix.platform == 'linux' && matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          python3 tool/verify_appimage.py dist/*.AppImage \
+            --channel "$APP_ENV" ${{ matrix.compatible == true && '--compatible' || '' }}
+
       - name: Verify Android APK Signature
         if: matrix.platform == 'android'
         shell: bash
@@ -681,6 +708,25 @@ jobs:
           fi
           echo "Signature verified successfully."
 
+      - name: Measure release packages and payloads
+        shell: bash
+        run: |
+          python tool/measure_release_size.py \
+            --platform '${{ matrix.platform }}-${{ matrix.arch }}' \
+            --label '${{ github.sha }}${{ matrix.compatible == true && '-compatible' || '' }}' \
+            --artifact 'dist/*' \
+            --bundle 'build/windows/*/runner/Release' \
+            --bundle 'build/linux/*/release/bundle' \
+            --bundle 'build/macos/Build/Products/Release/*.app' \
+            --output build/release-size/inventory.json
+
+      - name: Upload release size inventory
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-size-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.compatible == true && '-compatible' || '' }}
+          path: build/release-size/inventory.json
+          if-no-files-found: error
+
       - name: Upload Artifacts (Non-Linux)
         if: matrix.platform != 'linux'
         uses: actions/upload-artifact@v7
@@ -705,6 +751,16 @@ jobs:
           name: Fluxora-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.compatible == true && '-compatible' || '' }}-AppImage
           path: ./dist/*.AppImage
           archive: false
+          overwrite: true
+
+      - name: Upload AppImage Update Metadata
+        if: matrix.platform == 'linux' && matrix.arch == 'amd64'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Fluxora-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.compatible == true && '-compatible' || '' }}-AppImage-zsync
+          path: ./dist/*.AppImage.zsync
+          archive: false
+          if-no-files-found: error
           overwrite: true
 
       - name: Upload RPM Artifact
@@ -760,7 +816,16 @@ jobs:
         uses: softprops/action-gh-release@v3.0.0
         with:
           name: ${{ github.ref_name }}
-          files: ./dist/*
+          # Size inventories remain CI artifacts; publish user packages only.
+          files: |
+            ./dist/Fluxora-*.apk
+            ./dist/Fluxora-*.exe
+            ./dist/Fluxora-*.zip
+            ./dist/Fluxora-*.dmg
+            ./dist/Fluxora-*.deb
+            ./dist/Fluxora-*.rpm
+            ./dist/Fluxora-*.AppImage
+            ./dist/Fluxora-*.AppImage.zsync
           body_path: './release.md'
           fail_on_unmatched_files: true
           prerelease: false

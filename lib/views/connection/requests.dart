@@ -64,22 +64,22 @@ class _RequestsViewState extends ConsumerState<RequestsView> {
     final hasRequests = requests.isNotEmpty;
 
     return CommonScaffold(
+      actionsInCapsule: true,
       backgroundColor: FluxoraMaterial.of(context).enabled
           ? context.colorScheme.surface
           : null,
-      title: widget.titleWidgetOverride == null
-          ? appLocalizations.requests
-          : null,
+      title: widget.titleWidgetOverride == null ? context.l10n.requests : null,
       titleWidget: widget.titleWidgetOverride,
       actions: [
         IconButton(
           onPressed: () {
             ref.read(requestsProvider.notifier).clearRequests();
           },
-          tooltip: appLocalizations.clear,
+          tooltip: context.l10n.clear,
           icon: const Icon(Icons.delete_sweep_outlined),
         ),
         IconButton(
+          isSelected: _autoScrollToEnd,
           style: _autoScrollToEnd
               ? ButtonStyle(
                   backgroundColor: WidgetStatePropertyAll(
@@ -88,7 +88,7 @@ class _RequestsViewState extends ConsumerState<RequestsView> {
                 )
               : null,
           onPressed: _toggleAutoScroll,
-          tooltip: appLocalizations.autoScroll,
+          tooltip: context.l10n.autoScroll,
           icon: const Icon(Icons.vertical_align_top_outlined),
         ),
       ],
@@ -96,7 +96,9 @@ class _RequestsViewState extends ConsumerState<RequestsView> {
       onKeywordsUpdate: _onKeywordsUpdate,
       body: !hasRequests
           ? FluxoraEmptyState(
-              title: appLocalizations.nullTip(appLocalizations.requests),
+              compact: true,
+              icon: Icons.history,
+              title: context.l10n.nullTip(context.l10n.requests),
             )
           : CommonScrollBar(
               trackVisibility: false,
@@ -110,11 +112,16 @@ class _RequestsViewState extends ConsumerState<RequestsView> {
                 child: Align(
                   alignment: Alignment.topCenter,
                   child: ListView.builder(
+                    keyboardDismissBehavior:
+                        ScrollViewKeyboardDismissBehavior.onDrag,
                     reverse: true,
                     shrinkWrap: requests.length < 20,
                     physics: const NextClampingScrollPhysics(),
                     controller: _scrollController,
-                    padding: const EdgeInsets.only(bottom: 16, top: 8),
+                    padding: EdgeInsets.only(
+                      bottom: 16 + getFloatingBottomBarReserveHeight(context),
+                      top: 8,
+                    ),
                     itemBuilder: (context, index) {
                       final trackerInfo = requests[index];
                       return TrackerInfoItem(
@@ -123,10 +130,11 @@ class _RequestsViewState extends ConsumerState<RequestsView> {
                         count: requests.length,
                         reversed: true,
                         trackerInfo: trackerInfo,
+                        active: false,
                         onClickKeyword: (value) {
                           context.commonScaffoldState?.addKeyword(value);
                         },
-                        detailTitle: appLocalizations.details,
+                        detailTitle: context.l10n.details,
                       );
                     },
                     itemExtentBuilder: (index, _) {

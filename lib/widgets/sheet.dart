@@ -32,12 +32,16 @@ class SheetProps {
 @immutable
 class ExtendProps {
   final double? maxWidth;
+
+  /// Resolves the panel width from the live Navigator viewport on desktop.
+  final double Function(double availableWidth)? maxWidthBuilder;
   final bool useSafeArea;
   final bool blur;
   final bool forceFull;
 
   const ExtendProps({
     this.maxWidth,
+    this.maxWidthBuilder,
     this.useSafeArea = true,
     this.blur = false,
     this.forceFull = false,
@@ -59,9 +63,24 @@ Future<T?> showSheet<T>({
     true => showModalBottomSheet<T>(
       context: context,
       isScrollControlled: props.isScrollControlled,
+      constraints: BoxConstraints(
+        maxWidth: props.maxWidth ?? 640,
+        maxHeight: props.maxHeight ?? double.infinity,
+      ),
+      barrierColor: props.barrierColor,
       backgroundColor: material.liquid ? Colors.transparent : null,
-      builder: (_) {
-        final child = SafeArea(child: builder(context, SheetType.bottomSheet));
+      builder: (sheetContext) {
+        final child = SafeArea(
+          top: false,
+          child: Padding(
+            padding: EdgeInsets.only(
+              bottom: props.isScrollControlled
+                  ? MediaQuery.viewInsetsOf(sheetContext).bottom
+                  : 0,
+            ),
+            child: builder(sheetContext, SheetType.bottomSheet),
+          ),
+        );
         return material.liquid
             ? GlassSurface(
                 radius: FluxoraRadius.sheet,
@@ -111,6 +130,7 @@ Future<T?> showExtend<T>(
       useSafeArea: props.useSafeArea,
       context: context,
       constraints: BoxConstraints(maxWidth: props.maxWidth ?? 360),
+      maxWidthBuilder: props.maxWidthBuilder,
       filter:
           props.blur &&
               !material.liquid &&
@@ -144,8 +164,6 @@ class AdaptiveSheetScaffold extends StatelessWidget {
     final glassOverlay = material.liquid && type != SheetType.page;
     final backgroundColor = glassOverlay
         ? Colors.transparent
-        : material.isObsidian
-        ? context.colorScheme.surface
         : material.enabled
         ? material.fill(context.colorScheme, floating: true)
         : context.colorScheme.surface;
@@ -162,7 +180,7 @@ class AdaptiveSheetScaffold extends StatelessWidget {
       backgroundColor: backgroundColor,
       title: EmojiText(title),
       actions: genActions([
-        if (actions.isEmpty && sideSheet) CloseButton(),
+        if (actions.isEmpty && (sideSheet || bottomSheet)) const CloseButton(),
         ...actions,
       ]),
     );

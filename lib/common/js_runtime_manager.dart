@@ -3,13 +3,17 @@ import 'dart:convert';
 
 import 'package:code_forge/code_forge.dart' as rust_script;
 import 'package:fluxora/common/common.dart';
+import 'package:fluxora/common/config_diff.dart';
+import 'package:fluxora/common/provider_script.dart'
+    show missingProviderNodesSignal;
+import 'package:flutter/foundation.dart';
 
 class _ScriptOptionsCache {
   static final _entries = <String, Map<String, dynamic>>{};
   static const _maxEntries = 16;
 
   static Map<String, dynamic>? get(String content) {
-    final key = _key(content);
+    final key = content;
     final v = _entries[key];
     if (v != null) {
       // Move to end (most recently used)
@@ -20,7 +24,7 @@ class _ScriptOptionsCache {
   }
 
   static void put(String content, Map<String, dynamic> value) {
-    final key = _key(content);
+    final key = content;
     _entries[key] = value;
     while (_entries.length > _maxEntries) {
       _entries.remove(_entries.keys.first);
@@ -28,12 +32,7 @@ class _ScriptOptionsCache {
   }
 
   static void remove(String content) {
-    _entries.remove(_key(content));
-  }
-
-  static String _key(String content) {
-    final bytes = utf8.encode(content);
-    return '${bytes.length}_${bytes.fold<int>(0, (p, b) => (p * 31 + b) & 0x7fffffff)}';
+    _entries.remove(content);
   }
 }
 
@@ -59,29 +58,42 @@ class JavaScriptRuntimeManager {
   }) async {
     final token = _nextToken++;
     try {
+      final timer = Stopwatch()..start();
+      final configJson = await compute(jsonEncode, config);
+      final encodeMs = timer.elapsedMilliseconds;
       final run = await rust_script.evaluateScript(
         script: scriptContent,
-        configJson: json.encode(config),
+        configJson: configJson,
         customOptions: customOptions == null || customOptions.isEmpty
             ? null
             : json.encode(customOptions),
         token: token,
       );
-      _logScriptLines(run.logs);
-      final decoded = json.decode(run.config);
-      if (decoded is Map) {
-        return _deepCastMap(decoded);
+      _logConsoleSummary(run.logs);
+      final output = run.config;
+      timer.reset();
+      final decoded = output.length >= 512 * 1024
+          ? await compute(jsonDecode, output)
+          : jsonDecode(output);
+      commonPrint.log(
+        '[Script] encode=${encodeMs}ms runtime=${run.elapsedMs}ms '
+        'decode=${timer.elapsedMilliseconds}ms',
+      );
+      if (decoded is Map<String, dynamic>) {
+        return decoded;
       }
       // 脚本返回了非对象：保持旧行为，原样交回输入配置。
       return config;
     } on rust_script.ScriptError catch (error) {
-      _logScriptLines(error.logs);
-      // 带上脚本开头：语法错误只说"某个 token 不对"，不给出上下文的话，
-      // 用户只能反复截图猜是哪个脚本、哪一段。
-      throw 'JS Script Error: ${error.message}'
-          '${_snippetFor(scriptContent)}';
+      _logConsoleSummary(error.logs);
+      throw StateError('JS Script Error: ${_diagnostic(error, config)}');
     } catch (error) {
-      throw 'JS Script Error: $error';
+      // Encoder/decoder exceptions may include the original profile.
+      final message = error is StateError
+          ? error.message.toString()
+          : error.toString();
+      final retrySignal = missingProviderNodesSignal(message);
+      throw StateError('JS Script Error: ${retrySignal ?? error.runtimeType}');
     }
   }
 
@@ -93,38 +105,24 @@ class JavaScriptRuntimeManager {
     if (cached != null) return cached;
 
     try {
-      final raw = await rust_script.extractScriptOptions(
-        script: scriptContent,
-      );
+      final raw = await rust_script.extractScriptOptions(script: scriptContent);
       final decoded = json.decode(raw);
-      final result = <String, dynamic>{};
-      if (decoded is Map) {
-        result.addAll(_deepCastMap(decoded));
-      }
+      final result = decoded is Map<String, dynamic>
+          ? decoded
+          : <String, dynamic>{};
       _ScriptOptionsCache.put(scriptContent, result);
       return result;
     } on rust_script.ScriptError catch (error) {
-      _logScriptLines(error.logs);
-      commonPrint.log(
-        'extractScriptOptions error: ${error.kind} ${error.message}',
-      );
-      return <String, dynamic>{};
+      final diagnostic = _diagnostic(error);
+      commonPrint.log('extractScriptOptions error: $diagnostic');
+      throw StateError(diagnostic);
     } catch (error) {
-      commonPrint.log('extractScriptOptions error: $error');
-      return <String, dynamic>{};
+      throw StateError('extractScriptOptions: ${error.runtimeType}');
     }
   }
 
   static void invalidateCachedOptions(String scriptContent) {
     _ScriptOptionsCache.remove(scriptContent);
-  }
-
-  static bool hasCachedOptions(String scriptContent) {
-    return _ScriptOptionsCache.get(scriptContent) != null;
-  }
-
-  static Map<String, dynamic>? getCachedOptions(String scriptContent) {
-    return _ScriptOptionsCache.get(scriptContent);
   }
 
   /// 下载回来的内容到底是不是一段脚本。
@@ -136,37 +134,52 @@ class JavaScriptRuntimeManager {
     final trimmed = content.trimLeft();
     if (trimmed.isEmpty) return false;
     // HTML / XML 页面
-    if (trimmed.startsWith('<')) return false;
+    if (trimmed.startsWith('<') ||
+        trimmed.startsWith('MRS\x01') ||
+        trimmed.contains('\x00')) {
+      return false;
+    }
+    // An HTTP 200 error envelope must not replace a working script. A JS
+    // block starting with a brace is valid, so reject only complete JSON.
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        jsonDecode(trimmed);
+        return false;
+      } on FormatException {
+        // JavaScript, not a JSON document.
+      }
+    }
     return true;
   }
 
-  /// 出错时附上脚本开头，让错误信息能直接指认是哪个文件、哪一段。
-  static String _snippetFor(String scriptContent) {
-    final flat = scriptContent.replaceAll(RegExp(r'\s+'), ' ').trim();
-    if (flat.isEmpty) return '';
-    final head = flat.length > 80 ? flat.substring(0, 80) : flat;
-    return ' | 脚本开头: $head';
+  static String _diagnostic(
+    rust_script.ScriptError error, [
+    Map<String, dynamic>? config,
+  ]) {
+    // Parser errors, option extraction and raw stack frames can contain source.
+    final location = RegExp(
+      r':(\d{1,7}(?::\d{1,6})?)\)?$',
+      multiLine: true,
+    ).firstMatch(error.stack ?? '')?.group(1);
+    final kind = error.kind.name;
+    final label = location == null ? kind : '$kind @$location';
+    if (config == null || error.kind != rust_script.ScriptErrorKind.runtime) {
+      return label;
+    }
+    // Preserve evaluateProviderScript's retry signal, never the attached data.
+    final missing = missingProviderNodesSignal(error.message);
+    if (missing != null) return '$label: $missing';
+    if (error.message.contains(RegExp(r'[{}]|=>|\bfunction\s'))) return label;
+    return '$label: ${redactConfigDiagnostic(error.message, config)}';
   }
 
-  /// 把脚本里的 `console.*` 输出转到 App 日志，方便用户排查自己的脚本。
-  static void _logScriptLines(List<rust_script.ScriptLog> lines) {
+  /// JS can log even a fragment of a credential. Only levels come from the engine.
+  static void _logConsoleSummary(List<rust_script.ScriptLog> lines) {
+    if (lines.isEmpty) return;
+    final counts = <String, int>{};
     for (final line in lines) {
-      commonPrint.log('[script] ${line.level}: ${line.text}');
+      counts[line.level] = (counts[line.level] ?? 0) + 1;
     }
-  }
-
-  static Map<String, dynamic> _deepCastMap(Map dynamicMap) {
-    return dynamicMap.map<String, dynamic>((key, value) {
-      return MapEntry(key.toString(), _deepCastValue(value));
-    });
-  }
-
-  static dynamic _deepCastValue(dynamic value) {
-    if (value is Map) {
-      return _deepCastMap(value);
-    } else if (value is List) {
-      return value.map((e) => _deepCastValue(e)).toList();
-    }
-    return value;
+    commonPrint.log('[script] console: $counts');
   }
 }

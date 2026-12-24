@@ -13,11 +13,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../profiles/scripts.dart'
     show showGroupSwitchOptions, showScriptCustomOptions;
+import '../profiles/profile_import_empty_state.dart';
 import 'advanced_settings.dart';
 import 'chain_proxy_view.dart';
 import 'warp_view.dart';
 import 'setting.dart';
 import 'tab.dart';
+import 'icon_library.dart';
 
 class ProxiesView extends ConsumerStatefulWidget {
   const ProxiesView({super.key});
@@ -49,22 +51,20 @@ class _ProxiesViewState extends ConsumerState<ProxiesView> {
   bool _isTab = false;
 
   List<Widget> _buildActions({required bool hasGroups}) {
-    final chinese = Localizations.localeOf(context).languageCode == 'zh';
     final showHiddenItems = ref.watch(
       proxiesStyleSettingProvider.select((state) => state.showHiddenItems),
     );
-    final (scriptOn, compatible) = ref.watch(
-      scriptStateProvider.select(
-        (s) => (
-          s.currentId != null,
-          s.currentScript?.isCompatibleWithFluxora ?? false,
-        ),
-      ),
+    final script = ref.watch(
+      scriptStateProvider.select((state) => state.currentScript),
     );
+    final compatible =
+        script != null &&
+        (ref.watch(scriptOptionsAvailableProvider(script)).asData?.value ??
+            script.isCompatibleWithFluxora);
     final profileOverride = ref.watch(
       currentProfileProvider.select((p) => p?.useScriptOverride ?? false),
     );
-    final hasScriptCustom = scriptOn && compatible && profileOverride;
+    final hasScriptCustom = compatible && profileOverride;
     final hasGroupCustom =
         !hasScriptCustom && ref.watch(currentProfileIdProvider) != null;
     final hasCustom = hasScriptCustom || hasGroupCustom;
@@ -98,7 +98,7 @@ class _ProxiesViewState extends ConsumerState<ProxiesView> {
             PopupMenuItemData(
               icon: Icons.tune,
               label: appLocalizations.settings,
-              section: chinese ? '显示与筛选' : 'Display & filters',
+              section: context.l10n.uiDisplayFilters,
               onPressed: () {
                 showSheet(
                   context: context,
@@ -174,7 +174,7 @@ class _ProxiesViewState extends ConsumerState<ProxiesView> {
             PopupMenuItemData(
               icon: Icons.alt_route,
               label: appLocalizations.chainProxy,
-              section: chinese ? '路由工具' : 'Routing tools',
+              section: context.l10n.uiRoutingTools,
               onPressed: () {
                 showExtend(
                   context,
@@ -224,6 +224,13 @@ class _ProxiesViewState extends ConsumerState<ProxiesView> {
                               );
                             },
                           ),
+                          IconButton(
+                            onPressed: () async {
+                              await showProxyIconLibrary(context);
+                            },
+                            tooltip: context.l10n.uiIconLibrary,
+                            icon: const Icon(Icons.collections_outlined),
+                          ),
                         ],
                       );
                     },
@@ -242,7 +249,10 @@ class _ProxiesViewState extends ConsumerState<ProxiesView> {
       builder: (_, ref, _) {
         final isMobileView = ref.watch(isMobileViewProvider);
         final currentGroupName = ref.watch(
-          proxiesTabControllerStateProvider.select((state) => state.b),
+          proxiesTabControllerStateProvider.select(
+            (state) =>
+                state.a.contains(state.b) ? state.b : state.a.firstOrNull,
+          ),
         );
         return Padding(
           padding: EdgeInsets.only(
@@ -269,10 +279,14 @@ class _ProxiesViewState extends ConsumerState<ProxiesView> {
     final profileOverride =
         ref.read(currentProfileProvider)?.useScriptOverride ?? false;
     final script = ref.read(scriptStateProvider).currentScript;
-    if (script != null && script.isCompatibleWithFluxora && profileOverride) {
+    if (script != null &&
+        profileOverride &&
+        await ref.read(scriptOptionsAvailableProvider(script).future)) {
+      if (!mounted) return;
       await showScriptCustomOptions(context, ref, script: script);
       return;
     }
+    if (!mounted) return;
     final profileId = ref.read(currentProfileIdProvider);
     if (profileId != null) {
       await showGroupSwitchOptions(context, ref, profileId: profileId);
@@ -316,43 +330,93 @@ class _ProxiesViewState extends ConsumerState<ProxiesView> {
       groupsProvider.select((state) => state.isNotEmpty),
     );
     ref.watch(appSettingProvider.select((state) => state.locale));
-    final applying = ref.watch(coreBusyProvider);
+    final applying = ref.watch(isRestartingCoreProvider);
+    final hasProfiles = ref.watch(
+      profilesProvider.select((profiles) => profiles.isNotEmpty),
+    );
+    final hasUnloadedProviders = ref.watch(
+      providersProvider.select(
+        (providers) => providers.any(
+          (provider) =>
+              provider.type == 'Proxy' &&
+              provider.vehicleType == 'HTTP' &&
+              provider.count == 0 &&
+              !provider.isUpdating,
+        ),
+      ),
+    );
+    final proxies = switch (hasGroups) {
+      false when !hasProfiles && !hasUnloadedProviders =>
+        const ProfileImportEmptyState(),
+      false => Align(
+        alignment: Alignment.topCenter,
+        child: FluxoraEmptyState(
+          icon: Icons.hub_outlined,
+          title: context.l10n.noProxy,
+          action: FilledButton.icon(
+            onPressed: () =>
+                globalState.appController.toPage(PageLabel.profiles),
+            icon: const Icon(Icons.folder_open_outlined),
+            label: Text(context.l10n.profiles),
+          ),
+        ),
+      ),
+      true => switch (proxiesType) {
+        ProxiesType.tab => ProxiesTabView(key: _proxiesTabKey),
+        ProxiesType.list => const ProxiesListView(),
+      },
+    };
     return CommonScaffold(
+      actionsInCapsule: true,
       floatingActionButton: hasGroups && !applying ? _buildFAB() : null,
       actions: _buildActions(hasGroups: hasGroups && !applying),
-      title: appLocalizations.proxies,
-      searchState: AppBarSearchState(onSearch: _onSearch),
+      title: context.l10n.proxies,
+      searchState: hasGroups ? AppBarSearchState(onSearch: _onSearch) : null,
       body: applying
           ? Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const CircularProgressIndicator(),
-                  const SizedBox(height: 16),
-                  Text(
-                    Localizations.localeOf(context).languageCode == 'zh'
-                        ? '正在应用配置'
-                        : 'Applying configuration',
+              child: Padding(
+                padding: const EdgeInsets.all(FluxoraSpacing.lg),
+                child: Semantics(
+                  liveRegion: true,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      FluxoraMotion.ofContext(context).reduceMotion
+                          ? const Icon(Icons.hourglass_top_rounded, size: 32)
+                          : const CircularProgressIndicator(),
+                      const SizedBox(height: 16),
+                      Text(
+                        context.l10n.uiApplyingConfiguration,
+                        textAlign: TextAlign.center,
+                      ),
+                    ],
                   ),
-                ],
-              ),
-            )
-          : switch (hasGroups) {
-              false => FluxoraEmptyState(
-                icon: Icons.hub_outlined,
-                title: appLocalizations.noProxy,
-                action: FilledButton.icon(
-                  onPressed: () =>
-                      globalState.appController.toPage(PageLabel.profiles),
-                  icon: const Icon(Icons.folder_open_outlined),
-                  label: Text(appLocalizations.profiles),
                 ),
               ),
-              true => switch (proxiesType) {
-                ProxiesType.tab => ProxiesTabView(key: _proxiesTabKey),
-                ProxiesType.list => const ProxiesListView(),
-              },
-            },
+            )
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (hasUnloadedProviders)
+                  MaterialBanner(
+                    dividerColor: Colors.transparent,
+                    content: Text(
+                      context.l10n.uiSomeSubscriptionSourcesHaveNoNodesYet,
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => updateExternalProviders(
+                          ref,
+                          context,
+                          type: 'Proxy',
+                        ),
+                        child: Text(context.l10n.update),
+                      ),
+                    ],
+                  ),
+                Expanded(child: proxies),
+              ],
+            ),
     );
   }
 }
@@ -366,10 +430,10 @@ class _IconConfigView extends ConsumerWidget {
       proxiesStyleSettingProvider.select((state) => state.iconMap),
     );
     return MapInputPage(
-      title: appLocalizations.iconConfiguration,
+      title: context.l10n.iconConfiguration,
       map: iconMap,
-      keyLabel: appLocalizations.regExp,
-      valueLabel: appLocalizations.icon,
+      keyLabel: context.l10n.regExp,
+      valueLabel: context.l10n.icon,
       titleBuilder: (item) => EmojiText(item.key),
       leadingBuilder: (item) => Container(
         decoration: BoxDecoration(borderRadius: BorderRadius.circular(16)),

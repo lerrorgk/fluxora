@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import 'text.dart';
 import 'glass_surface.dart';
+import 'section_icon.dart';
 
 class Info {
   final String label;
@@ -27,6 +28,7 @@ class InfoHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return Padding(
       padding: padding ?? baseInfoEdgeInsets,
       child: Row(
@@ -39,11 +41,7 @@ class InfoHeader extends StatelessWidget {
               mainAxisSize: MainAxisSize.max,
               children: [
                 if (info.iconData != null) ...[
-                  Icon(
-                    info.iconData,
-                    size: 18,
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
+                  SectionIcon(info.iconData, size: 24),
                   const SizedBox(width: 8),
                 ],
                 Flexible(
@@ -54,7 +52,8 @@ class InfoHeader extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        color: context.colorScheme.onSurfaceVariant,
+                        color: scheme.onSurface,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                   ),
@@ -125,6 +124,7 @@ class CommonCard extends StatelessWidget {
     this.padding,
     this.enterAnimated = false,
     this.info,
+    this.tint,
   }) : isSelected = isSelected ?? false;
 
   final bool enterAnimated;
@@ -135,6 +135,7 @@ class CommonCard extends StatelessWidget {
   final Widget child;
   final EdgeInsets? padding;
   final Info? info;
+  final Color? tint;
   final CommonCardType type;
   final double? radius;
 
@@ -143,14 +144,20 @@ class CommonCard extends StatelessWidget {
 
   BorderSide getBorderSide(BuildContext context, Set<WidgetState> states) {
     final colorScheme = context.colorScheme;
-    if (type == CommonCardType.filled) {
+    if (type == CommonCardType.filled &&
+        !isSelected &&
+        !states.contains(WidgetState.focused) &&
+        !states.contains(WidgetState.hovered) &&
+        !states.contains(WidgetState.pressed)) {
       return BorderSide.none;
     }
     final hoverColor = isSelected
         ? colorScheme.primary.opacity80
         : colorScheme.primary.opacity60;
+    if (states.contains(WidgetState.focused)) {
+      return BorderSide(color: colorScheme.primary, width: 2);
+    }
     if (states.contains(WidgetState.hovered) ||
-        states.contains(WidgetState.focused) ||
         states.contains(WidgetState.pressed)) {
       return BorderSide(color: hoverColor);
     }
@@ -168,10 +175,17 @@ class CommonCard extends StatelessWidget {
   Color? getBackgroundColor(BuildContext context, Set<WidgetState> states) {
     final colorScheme = context.colorScheme;
     final material = FluxoraMaterial.of(context);
-    if ((material.isObsidian || material.liquid) && material.blurEnabled) {
-      return isSelected
-          ? colorScheme.primary.withValues(alpha: .12)
-          : Colors.transparent;
+    if (material.hasCustomBackground &&
+        material.style != FluxoraSurfaceStyle.reduced) {
+      if (isSelected) {
+        return colorScheme.secondaryContainer.withValues(alpha: .94);
+      }
+      if (material.enabled && type != CommonCardType.filled) {
+        return Colors.transparent;
+      }
+      return colorScheme.surfaceContainer.withValues(
+        alpha: material.cardOpacity,
+      );
     }
     if (type == CommonCardType.filled) {
       if (isSelected) {
@@ -180,6 +194,11 @@ class CommonCard extends StatelessWidget {
             : colorScheme.secondaryContainer.opacity80;
       }
       return colorScheme.surfaceContainer;
+    }
+    if (material.liquid && material.blurEnabled) {
+      return isSelected
+          ? colorScheme.primary.withValues(alpha: .12)
+          : Colors.transparent;
     }
     if (isSelected) {
       return colorScheme.secondaryContainer;
@@ -191,9 +210,6 @@ class CommonCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Align the default with the design-system card radius (D4.6: card = lg = 16)
-    // instead of the legacy 20, so CommonCard and FluxoraCard share one corner
-    // language. Call sites that pass an explicit radius keep their own value.
     final material = FluxoraMaterial.of(context);
     final actualRadius = radius ?? FluxoraRadius.card;
     var childWidget = child;
@@ -219,36 +235,65 @@ class CommonCard extends StatelessWidget {
     }
 
     final isInteractive = onPressed != null || onLongPress != null;
-    Widget card = OutlinedButton(
-      onLongPress: onLongPress,
-      clipBehavior: Clip.antiAlias,
-      style: ButtonStyle(
-        animationDuration: FluxoraMotion.ofContext(context).fast,
-        padding: const WidgetStatePropertyAll(EdgeInsets.zero),
-        shape: WidgetStatePropertyAll(
-          SmoothRoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(actualRadius),
-          ),
-        ),
-        iconColor: WidgetStatePropertyAll(context.colorScheme.primary),
-        iconSize: WidgetStateProperty.all(20),
-        backgroundColor: WidgetStateProperty.resolveWith(
-          (states) => getBackgroundColor(context, states),
-        ),
-        side: WidgetStateProperty.resolveWith(
-          (states) => getBorderSide(context, states),
-        ),
-        minimumSize: WidgetStatePropertyAll(isInteractive ? null : Size.zero),
-        tapTargetSize: isInteractive ? null : MaterialTapTargetSize.shrinkWrap,
-      ),
-      onPressed: onPressed,
-      child: childWidget,
+    // Content cards scroll and update together. Their transparent surface and
+    // rim share the material; live backdrop lenses belong to floating controls.
+    final shape = SmoothRoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(actualRadius),
     );
-    if (material.enabled &&
-        (type != CommonCardType.filled ||
-            material.isObsidian ||
-            material.liquid)) {
-      card = GlassSurface(radius: actualRadius, border: false, child: card);
+    Widget card = isInteractive
+        ? OutlinedButton(
+            onLongPress: onLongPress,
+            clipBehavior: Clip.antiAlias,
+            style: ButtonStyle(
+              animationDuration: FluxoraMotion.ofContext(context).fast,
+              padding: const WidgetStatePropertyAll(EdgeInsets.zero),
+              shape: WidgetStatePropertyAll(shape),
+              foregroundColor: WidgetStatePropertyAll(
+                context.colorScheme.onSurface,
+              ),
+              iconColor: WidgetStatePropertyAll(context.colorScheme.primary),
+              iconSize: WidgetStateProperty.all(20),
+              backgroundColor: WidgetStateProperty.resolveWith(
+                (states) => getBackgroundColor(context, states),
+              ),
+              side: WidgetStateProperty.resolveWith(
+                (states) => getBorderSide(context, states),
+              ),
+              minimumSize: WidgetStatePropertyAll(
+                isInteractive ? null : Size.zero,
+              ),
+              tapTargetSize: isInteractive
+                  ? null
+                  : MaterialTapTargetSize.shrinkWrap,
+            ),
+            onPressed: onPressed,
+            child: childWidget,
+          )
+        : Material(
+            color: getBackgroundColor(context, const {}),
+            shape: shape.copyWith(side: getBorderSide(context, const {})),
+            clipBehavior: Clip.antiAlias,
+            animationDuration: FluxoraMotion.ofContext(context).fast,
+            child: DefaultTextStyle(
+              style: context.textTheme.bodyMedium!.copyWith(
+                color: context.colorScheme.onSurface,
+              ),
+              child: IconTheme.merge(
+                data: IconThemeData(
+                  color: context.colorScheme.primary,
+                  size: 20,
+                ),
+                child: childWidget,
+              ),
+            ),
+          );
+    if (material.enabled && type != CommonCardType.filled) {
+      card = GlassSurface(
+        tint: tint,
+        radius: actualRadius,
+        border: false,
+        child: card,
+      );
     }
 
     return switch (enterAnimated) {

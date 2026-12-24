@@ -1,4 +1,7 @@
+import 'dart:convert';
+
 import 'package:fluxora/common/common.dart';
+import 'package:fluxora/common/diagnostic_redaction.dart';
 import 'package:fluxora/enum/enum.dart';
 import 'package:fluxora/models/models.dart';
 import 'package:fluxora/state.dart';
@@ -22,11 +25,24 @@ class RealTunEnable extends _$RealTunEnable with AutoDisposeNotifierMixin {
   }
 }
 
-@riverpod
+Log _safeLog(Log log) {
+  final safe = redactLogText(log.payload);
+  return safe == log.payload ? log : log.copyWith(payload: safe);
+}
+
+Uint8List encodeLogExport(List<Log> logs) =>
+    utf8.encode(logs.map(_safeLog).join('\n'));
+
+@Riverpod(keepAlive: true)
 class Logs extends _$Logs with AutoDisposeNotifierMixin {
+  final _pending = FixedList<Log>(maxLength);
+  bool _flushScheduled = false;
+
   @override
   FixedList<Log> build() {
-    return globalState.appState.logs;
+    final logs = globalState.appState.logs;
+    if (logs.length == 0) return logs;
+    return FixedList(logs.maxLength, list: logs.list.map(_safeLog).toList());
   }
 
   void addLog(Log value) {
@@ -35,13 +51,17 @@ class Logs extends _$Logs with AutoDisposeNotifierMixin {
     // `appController.addLog`) and can fire while a widget or provider is
     // building, where mutating a provider is not allowed.
     //
-    // `Logs` is autoDispose and nothing watches it while the Logs page is
-    // closed, so the provider can already be disposed by the time this
-    // microtask runs. `ref.mounted` is Riverpod 3's lifecycle check for exactly
-    // that case — bail out instead of touching a disposed notifier.
+    // The container may be disposed before the queued write runs.
+    _pending.add(_safeLog(value));
+    if (_flushScheduled) return;
+    _flushScheduled = true;
     Future.microtask(() {
+      _flushScheduled = false;
       if (!ref.mounted) return;
-      state = state.copyWith()..add(value);
+      if (_pending.length == 0) return;
+      final batch = _pending.list;
+      _pending.clear();
+      state = FixedList(state.maxLength, list: [...state.list, ...batch]);
     });
   }
 
@@ -51,24 +71,19 @@ class Logs extends _$Logs with AutoDisposeNotifierMixin {
   }
 
   void clearLogs() {
+    _pending.clear();
     state = FixedList(maxLength);
   }
 
-  /// item 6 — replace the whole list, used to seed the buffered log history when
-  /// the Logs page opens.
-  ///
-  /// A **fresh backing list** on purpose: `FixedList.copyWith()` shares the same
-  /// `_list` reference (`common/fixed.dart:31`), so reusing the current state's
-  /// list would leave a stale `_cachedList` on the old wrapper. Assigning `state`
-  /// runs `onUpdate`, which keeps `globalState.appState.logs` in step — so the
-  /// seeded history survives this provider being auto-disposed and rebuilt.
-  ///
-  /// Same deferred-write / `ref.mounted` dance as [addLog]: this can fire from a
-  /// post-frame callback after the page has already gone away.
+  /// Seeds the core history while retaining messages produced by the app.
   void setLogs(List<Log> logs) {
     Future.microtask(() {
       if (!ref.mounted) return;
-      state = FixedList(maxLength, list: [...logs]);
+      final merged = {
+        ...logs.map(_safeLog),
+        ...state.list.where((log) => log.category == 'APP'),
+      }.toList()..sort((a, b) => a.dateTime.compareTo(b.dateTime));
+      state = FixedList(maxLength, list: merged);
     });
   }
 }
@@ -76,13 +91,31 @@ class Logs extends _$Logs with AutoDisposeNotifierMixin {
 // Search and filter providers for logs
 final logsSearchProvider = StateProvider<String>((ref) => '');
 final logsKeywordsProvider = StateProvider<List<String>>((ref) => []);
+final logsCategoryFilterProvider = StateProvider.autoDispose<String?>(
+  (ref) => null,
+);
+final logsModulesProvider = Provider.autoDispose<List<String>>((ref) {
+  final modules =
+      ref
+          .watch(logsProvider.select((state) => state.list))
+          .map((log) => log.category)
+          .toSet()
+        ..removeAll({'APP', 'CORE'});
+  return modules.toList()..sort();
+});
 
 final filteredLogsProvider = Provider<List<Log>>((ref) {
   final logs = ref.watch(logsProvider.select((s) => s.list));
   final query = ref.watch(logsSearchProvider).toLowerCase();
   final keywords = ref.watch(logsKeywordsProvider);
+  final category = ref.watch(logsCategoryFilterProvider);
 
   return logs.where((item) {
+    if (category == 'CORE') {
+      if (item.category == 'APP') return false;
+    } else if (category != null && item.category != category) {
+      return false;
+    }
     if (query.isNotEmpty) {
       final matchesQuery =
           item.payload.toLowerCase().contains(query) ||
@@ -102,8 +135,11 @@ final filteredLogsProvider = Provider<List<Log>>((ref) {
   }).toList();
 });
 
-@riverpod
+@Riverpod(keepAlive: true)
 class Requests extends _$Requests with AutoDisposeNotifierMixin {
+  final _pending = FixedList<TrackerInfo>(maxLength);
+  bool _flushScheduled = false;
+
   @override
   FixedList<TrackerInfo> build() {
     return globalState.appState.requests;
@@ -114,18 +150,31 @@ class Requests extends _$Requests with AutoDisposeNotifierMixin {
     globalState.appState = globalState.appState.copyWith(requests: value);
   }
 
+  @override
+  set value(FixedList<TrackerInfo> value) {
+    // Profile switches replace the history through the shared notifier API.
+    _pending.clear();
+    super.value = value;
+  }
+
   void addRequest(TrackerInfo value) {
-    // Same lifecycle race as `Logs.addLog`: `Requests` is autoDispose and is
-    // fed from the clash connection stream, which keeps producing requests
-    // while no page is watching this provider.
+    // Record close events even while the connection page is hidden.
+    // Flush each synchronous burst once, keeping only the bounded history.
+    _pending.add(value);
+    if (_flushScheduled) return;
+    _flushScheduled = true;
     Future.microtask(() {
+      _flushScheduled = false;
       if (!ref.mounted) return;
-      state = state.copyWith()..add(value);
+      if (_pending.length == 0) return;
+      final batch = _pending.list;
+      _pending.clear();
+      state = FixedList(state.maxLength, list: [...state.list, ...batch]);
     });
   }
 
   void clearRequests() {
-    state = FixedList(maxLength);
+    value = FixedList(maxLength);
   }
 }
 
@@ -138,30 +187,41 @@ final filteredRequestsProvider = Provider<List<TrackerInfo>>((ref) {
   final query = ref.watch(requestsSearchProvider).toLowerCase().trim();
   final keywords = ref.watch(requestsKeywordsProvider);
 
-  return requests.where((item) {
-    if (query.isNotEmpty) {
-      final networkText = item.metadata.network.toLowerCase();
-      final hostText = item.metadata.host.toLowerCase();
-      final destinationIPText = item.metadata.destinationIP.toLowerCase();
-      final processText = item.metadata.process.toLowerCase();
-      final chainsText = item.chains.join('').toLowerCase();
-      final matchesQuery =
-          networkText.contains(query) ||
-          hostText.contains(query) ||
-          destinationIPText.contains(query) ||
-          processText.contains(query) ||
-          chainsText.contains(query);
-      if (!matchesQuery) return false;
-    }
-    if (keywords.isNotEmpty) {
-      final chains = item.chains;
-      final process = item.metadata.process;
-      final matchesKeywords = {...chains, process}.containsAll(keywords);
-      if (!matchesKeywords) return false;
-    }
-    return true;
-  }).toList();
+  return requests
+      .where((item) => _trackerMatches(item, query, keywords))
+      .toList();
 });
+
+bool _trackerMatches(TrackerInfo item, String query, List<String> keywords) {
+  if (query.isNotEmpty) {
+    final networkText = item.metadata.network.toLowerCase();
+    final hostText = item.metadata.host.toLowerCase();
+    final destinationIPText = item.metadata.destinationIP.toLowerCase();
+    final processText = item.metadata.process.toLowerCase();
+    final chainsText = item.chains.join('').toLowerCase();
+    final matchesQuery =
+        networkText.contains(query) ||
+        hostText.contains(query) ||
+        destinationIPText.contains(query) ||
+        processText.contains(query) ||
+        item.rule.toLowerCase().contains(query) ||
+        item.rulePayload.toLowerCase().contains(query) ||
+        chainsText.contains(query);
+    if (!matchesQuery) return false;
+  }
+  if (keywords.isNotEmpty) {
+    final chains = item.chains;
+    final process = item.metadata.process;
+    final matchesKeywords = {
+      ...chains,
+      process,
+      item.rule,
+      item.rulePayload,
+    }.containsAll(keywords);
+    if (!matchesKeywords) return false;
+  }
+  return true;
+}
 
 @Riverpod(keepAlive: true)
 class Providers extends _$Providers with AutoDisposeNotifierMixin {
@@ -293,7 +353,8 @@ class LocalNetwork extends _$LocalNetwork with AutoDisposeNotifierMixin {
 
 @riverpod
 class RunTime extends _$RunTime with AutoDisposeNotifierMixin {
-  @override  int? build() {
+  @override
+  int? build() {
     return globalState.appState.runTime;
   }
 
@@ -397,8 +458,9 @@ class SortNum extends _$SortNum with AutoDisposeNotifierMixin {
 /// `false` = ascending (the existing behaviour), `true` = descending. Unknown /
 /// failed delays sink to the end in **both** directions — see
 /// `AppController._sortOfDelay`.
-final delaySortDescendingProvider =
-    NotifierProvider<DelaySortDescending, bool>(DelaySortDescending.new);
+final delaySortDescendingProvider = NotifierProvider<DelaySortDescending, bool>(
+  DelaySortDescending.new,
+);
 
 class DelaySortDescending extends Notifier<bool> {
   @override
@@ -508,10 +570,23 @@ class DelayDataSource extends _$DelayDataSource with AutoDisposeNotifierMixin {
             (delay.value ?? 0) <= 0)) {
       return;
     }
-    state = {
-      ...state,
-      delay.url: {...?results, delay.name: delay.value},
-    };
+    setDelays([delay]);
+  }
+
+  /// Applies a group of manual probe updates with one copy per test URL and
+  /// one provider notification. Single updates still use [setDelay].
+  void setDelays(Iterable<Delay> delays) {
+    final changed = <String, Map<String, int?>>{};
+    for (final delay in delays) {
+      final current = changed[delay.url] ?? state[delay.url];
+      if (current?[delay.name] == delay.value) continue;
+      changed.putIfAbsent(
+        delay.url,
+        () => Map<String, int?>.of(state[delay.url] ?? const {}),
+      )[delay.name] = delay.value;
+    }
+    if (changed.isEmpty) return;
+    state = {...state, ...changed};
   }
 }
 
@@ -531,8 +606,14 @@ class IsSmartStopped extends _$IsSmartStopped {
 
 // Connections providers
 final connectionsProvider = StateProvider<List<TrackerInfo>>((ref) => []);
-final connectionsSearchProvider = StateProvider<String>((ref) => '');
-final connectionsKeywordsProvider = StateProvider<List<String>>((ref) => []);
+final connectionsSearchProvider = StateProvider<String>(
+  (ref) => '',
+  dependencies: const [],
+);
+final connectionsKeywordsProvider = StateProvider<List<String>>(
+  (ref) => [],
+  dependencies: const [],
+);
 final connectionsSortProvider = StateProvider<ConnectionsSortType>(
   (ref) => ConnectionsSortType.creationTime,
 );
@@ -542,29 +623,9 @@ final filteredConnectionsProvider = Provider<List<TrackerInfo>>((ref) {
   final query = ref.watch(connectionsSearchProvider).toLowerCase().trim();
   final keywords = ref.watch(connectionsKeywordsProvider);
 
-  final filtered = connections.where((item) {
-    if (query.isNotEmpty) {
-      final networkText = item.metadata.network.toLowerCase();
-      final hostText = item.metadata.host.toLowerCase();
-      final destinationIPText = item.metadata.destinationIP.toLowerCase();
-      final processText = item.metadata.process.toLowerCase();
-      final chainsText = item.chains.join('').toLowerCase();
-      final matchesQuery =
-          networkText.contains(query) ||
-          hostText.contains(query) ||
-          destinationIPText.contains(query) ||
-          processText.contains(query) ||
-          chainsText.contains(query);
-      if (!matchesQuery) return false;
-    }
-    if (keywords.isNotEmpty) {
-      final chains = item.chains;
-      final process = item.metadata.process;
-      final matchesKeywords = {...chains, process}.containsAll(keywords);
-      if (!matchesKeywords) return false;
-    }
-    return true;
-  }).toList();
+  final filtered = connections
+      .where((item) => _trackerMatches(item, query, keywords))
+      .toList();
 
   final sortType = ref.watch(connectionsSortProvider);
   switch (sortType) {
@@ -589,4 +650,14 @@ final filteredConnectionsProvider = Provider<List<TrackerInfo>>((ref) {
       break;
   }
   return filtered;
-});
+}, dependencies: [connectionsSearchProvider, connectionsKeywordsProvider]);
+
+final filteredConnectionHistoryProvider =
+    Provider.autoDispose<List<TrackerInfo>>((ref) {
+      final history = ref.watch(requestsProvider.select((state) => state.list));
+      final query = ref.watch(connectionsSearchProvider).toLowerCase().trim();
+      final keywords = ref.watch(connectionsKeywordsProvider);
+      return history.reversed
+          .where((item) => _trackerMatches(item, query, keywords))
+          .toList();
+    }, dependencies: [connectionsSearchProvider, connectionsKeywordsProvider]);

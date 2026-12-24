@@ -13,28 +13,56 @@ import 'package:window_manager/window_manager.dart';
 
 import 'item.dart';
 
-class ConnectionsView extends ConsumerStatefulWidget {
-  final bool respectCurrentPage;
+enum _ConnectionScope { active, closed, all }
 
-  /// 合并页面用：把标题位置让给「请求 / 连接」切换器。
-  final Widget? titleWidgetOverride;
+class ConnectionsView extends StatelessWidget {
+  final bool respectCurrentPage;
+  final bool startWithHistory;
 
   const ConnectionsView({
     super.key,
     this.respectCurrentPage = true,
-    this.titleWidgetOverride,
+    this.startWithHistory = false,
   });
 
   @override
-  ConsumerState<ConnectionsView> createState() => _ConnectionsViewState();
+  Widget build(BuildContext context) => ProviderScope(
+    // Each entry point owns its search bar. Snapshots, history and sort stay shared.
+    overrides: [connectionsSearchProvider, connectionsKeywordsProvider],
+    child: _ConnectionsPanel(
+      respectCurrentPage: respectCurrentPage,
+      startWithHistory: startWithHistory,
+    ),
+  );
 }
 
-class _ConnectionsViewState extends ConsumerState<ConnectionsView>
+class _ConnectionsPanel extends ConsumerStatefulWidget {
+  final bool respectCurrentPage;
+  final bool startWithHistory;
+
+  const _ConnectionsPanel({
+    required this.respectCurrentPage,
+    required this.startWithHistory,
+  });
+
+  @override
+  ConsumerState<_ConnectionsPanel> createState() => _ConnectionsViewState();
+}
+
+class _ConnectionsViewState extends ConsumerState<_ConnectionsPanel>
     with WidgetsBindingObserver, WindowListener {
   late final ScrollController _scrollController;
   Timer? _timer;
   ProviderSubscription? _pageLabelSubscription;
   final _connectionUpdateGate = SerialTaskGate();
+  late var _scope = widget.startWithHistory
+      ? _ConnectionScope.closed
+      : _ConnectionScope.active;
+  var _network = 'all';
+  var _autoScrollToEnd = false;
+  var _loading = false;
+  var _refreshFailed = false;
+  var _resetConnectionSpeeds = true;
 
   bool get _isForeground {
     final lifecycleState = WidgetsBinding.instance.lifecycleState;
@@ -79,6 +107,9 @@ class _ConnectionsViewState extends ConsumerState<ConnectionsView>
 
   Future<bool> _shouldRunTimer() async {
     if (!mounted) return false;
+    // Closed records arrive through requestsProvider. Polling live snapshots
+    // here would decode and sort every active connection for an unused list.
+    if (_scope == _ConnectionScope.closed) return false;
     if (globalState.backgroundMode.value) {
       return false;
     }
@@ -92,7 +123,7 @@ class _ConnectionsViewState extends ConsumerState<ConnectionsView>
     if (system.isDesktop && await window?.isVisible == false) {
       return false;
     }
-    return true;
+    return mounted && _scope != _ConnectionScope.closed;
   }
 
   Future<void> _syncUpdateTimer() async {
@@ -101,6 +132,7 @@ class _ConnectionsViewState extends ConsumerState<ConnectionsView>
     if (!shouldRun) {
       _timer?.cancel();
       _timer = null;
+      _resetConnectionSpeeds = true;
       return;
     }
     if (_timer != null) {
@@ -119,8 +151,13 @@ class _ConnectionsViewState extends ConsumerState<ConnectionsView>
   Future<void> _updateConnections() async {
     try {
       await _connectionUpdateGate.run(_refreshConnectionsOnce);
-    } catch (e) {
-      commonPrint.log('Connections refresh failed: $e');
+    } catch (_) {
+      if (mounted && _scope != _ConnectionScope.closed) {
+        setState(() => _refreshFailed = true);
+      }
+      commonPrint.log('Connections refresh failed');
+    } finally {
+      if (mounted && _loading) setState(() => _loading = false);
     }
   }
 
@@ -128,22 +165,36 @@ class _ConnectionsViewState extends ConsumerState<ConnectionsView>
     if (!mounted || !await _shouldRunTimer()) {
       _timer?.cancel();
       _timer = null;
+      _resetConnectionSpeeds = true;
       return;
     }
-    final connections = await clashCore.getConnections();
+    if (ref.read(connectionsProvider).isEmpty && !_refreshFailed) {
+      setState(() => _loading = true);
+    }
+    final connections = clashCore.hasLiveProcess
+        ? await clashCore.getConnections(throwOnError: true)
+        : const <TrackerInfo>[];
     if (!mounted || !await _shouldRunTimer()) {
       _timer?.cancel();
       _timer = null;
+      _resetConnectionSpeeds = true;
       return;
     }
     final oldConnections = ref.read(connectionsProvider);
+    if (_refreshFailed) setState(() => _refreshFailed = false);
     final oldMap = {for (final e in oldConnections) e.id: e};
     var hasChanges = oldConnections.length != connections.length;
     final newConnections = connections.map((item) {
       final oldItem = oldMap[item.id];
       if (oldItem != null) {
-        final upSpeed = item.upload - oldItem.upload;
-        final downSpeed = item.download - oldItem.download;
+        // After polling resumes, the accumulated bytes cover the whole pause,
+        // not one refresh interval. Take a fresh baseline before showing speed.
+        final upSpeed = _resetConnectionSpeeds
+            ? 0
+            : item.upload - oldItem.upload;
+        final downSpeed = _resetConnectionSpeeds
+            ? 0
+            : item.download - oldItem.download;
         final newItem = item.copyWith(
           uploadSpeed: upSpeed > 0 ? upSpeed : 0,
           downloadSpeed: downSpeed > 0 ? downSpeed : 0,
@@ -154,6 +205,7 @@ class _ConnectionsViewState extends ConsumerState<ConnectionsView>
       hasChanges = true;
       return item.copyWith(uploadSpeed: 0, downloadSpeed: 0);
     }).toList();
+    _resetConnectionSpeeds = false;
     if (hasChanges) {
       ref.read(connectionsProvider.notifier).state = newConnections;
     }
@@ -196,105 +248,284 @@ class _ConnectionsViewState extends ConsumerState<ConnectionsView>
     ref.read(connectionsKeywordsProvider.notifier).state = keywords;
   }
 
+  void _changeScope(_ConnectionScope scope) {
+    setState(() {
+      _scope = scope;
+      _autoScrollToEnd = false;
+      if (scope == _ConnectionScope.closed) {
+        _loading = false;
+        _refreshFailed = false;
+      }
+    });
+    if (_scrollController.hasClients) _scrollController.jumpTo(0);
+    unawaited(_syncUpdateTimer());
+  }
+
   @override
   Widget build(BuildContext context) {
     return CommonScaffold(
+      actionsInCapsule: true,
       backgroundColor: FluxoraMaterial.of(context).enabled
           ? context.colorScheme.surface
           : null,
-      title: widget.titleWidgetOverride == null
-          ? appLocalizations.connections
-          : null,
-      titleWidget: widget.titleWidgetOverride,
+      title: context.l10n.connections,
       onKeywordsUpdate: _onKeywordsUpdate,
       searchState: AppBarSearchState(onSearch: _onSearch),
       actions: [
-        IconButton(
-          onPressed: _handleCloseAll,
-          tooltip: appLocalizations.closeAll,
-          icon: const Icon(Icons.delete_sweep_outlined),
-        ),
-        IconButton(
-          tooltip: appLocalizations.connectionsSort,
-          onPressed: () async {
-            final currentSortType = ref.read(connectionsSortProvider);
-            final selectedSortType = await globalState
-                .showCommonDialog<ConnectionsSortType>(
-                  child: OptionsDialog<ConnectionsSortType>(
-                    title: appLocalizations.connectionsSort,
-                    options: ConnectionsSortType.values
-                        .where(
-                          (sortType) =>
-                              sortType != ConnectionsSortType.creationTime,
-                        )
-                        .toList(),
-                    value: currentSortType,
-                    textBuilder: (sortType) {
-                      return switch (sortType) {
-                        ConnectionsSortType.defaultSort =>
-                          appLocalizations.defaultSort,
-                        ConnectionsSortType.realTimeSpeed =>
-                          appLocalizations.realTimeSpeed,
-                        ConnectionsSortType.totalTraffic =>
-                          appLocalizations.totalTraffic,
-                        ConnectionsSortType.creationTime =>
-                          appLocalizations.creationTime,
-                      };
-                    },
-                  ),
-                );
-            if (selectedSortType != null &&
-                selectedSortType != currentSortType) {
-              ref.read(connectionsSortProvider.notifier).state =
-                  selectedSortType;
-            }
-          },
-          icon: const Icon(Icons.sort),
-        ),
+        if (_scope == _ConnectionScope.closed) ...[
+          IconButton(
+            onPressed: ref.read(requestsProvider.notifier).clearRequests,
+            tooltip: context.l10n.clear,
+            icon: const Icon(Icons.delete_sweep_outlined),
+          ),
+          IconButton(
+            isSelected: _autoScrollToEnd,
+            onPressed: () =>
+                setState(() => _autoScrollToEnd = !_autoScrollToEnd),
+            tooltip: context.l10n.autoScroll,
+            icon: const Icon(Icons.vertical_align_top_outlined),
+          ),
+        ] else ...[
+          IconButton(
+            onPressed: _handleCloseAll,
+            tooltip: context.l10n.closeAll,
+            icon: const Icon(Icons.delete_sweep_outlined),
+          ),
+          IconButton(
+            tooltip: context.l10n.connectionsSort,
+            onPressed: () async {
+              final currentSortType = ref.read(connectionsSortProvider);
+              final selectedSortType = await globalState
+                  .showCommonDialog<ConnectionsSortType>(
+                    child: OptionsDialog<ConnectionsSortType>(
+                      title: context.l10n.connectionsSort,
+                      options: ConnectionsSortType.values
+                          .where(
+                            (sortType) =>
+                                sortType != ConnectionsSortType.creationTime,
+                          )
+                          .toList(),
+                      value: currentSortType,
+                      textBuilder: (sortType) {
+                        return switch (sortType) {
+                          ConnectionsSortType.defaultSort =>
+                            context.l10n.defaultSort,
+                          ConnectionsSortType.realTimeSpeed =>
+                            context.l10n.realTimeSpeed,
+                          ConnectionsSortType.totalTraffic =>
+                            context.l10n.totalTraffic,
+                          ConnectionsSortType.creationTime =>
+                            context.l10n.creationTime,
+                        };
+                      },
+                    ),
+                  );
+              if (selectedSortType != null &&
+                  selectedSortType != currentSortType) {
+                ref.read(connectionsSortProvider.notifier).state =
+                    selectedSortType;
+              }
+            },
+            icon: const Icon(Icons.sort),
+          ),
+        ],
       ],
       body: Consumer(
         builder: (_, ref, _) {
-          final connections = ref.watch(filteredConnectionsProvider);
-          final hasConnections = connections.isNotEmpty;
+          final live = _scope == _ConnectionScope.closed
+              ? const <TrackerInfo>[]
+              : ref.watch(filteredConnectionsProvider);
+          final history = _scope == _ConnectionScope.active
+              ? const <TrackerInfo>[]
+              : ref.watch(filteredConnectionHistoryProvider);
+          // The close event can arrive a frame before the next live snapshot.
+          final closedIds = _scope == _ConnectionScope.closed
+              ? const <String>{}
+              : ref
+                    .watch(requestsProvider.select((state) => state.list))
+                    .map((item) => item.id)
+                    .toSet();
+          bool matchesNetwork(TrackerInfo item) =>
+              _network == 'all' ||
+              item.metadata.network.toLowerCase() == _network;
+          final seen = <String>{};
+          final rows = <(TrackerInfo, bool)>[
+            if (_scope != _ConnectionScope.closed)
+              for (final item in live)
+                if (!closedIds.contains(item.id) &&
+                    matchesNetwork(item) &&
+                    seen.add(item.id))
+                  (item, true),
+            if (_scope != _ConnectionScope.active)
+              for (final item in history)
+                if (matchesNetwork(item) && seen.add(item.id)) (item, false),
+          ];
 
-          if (!hasConnections) {
-            return FluxoraEmptyState(
-              title: appLocalizations.nullTip(appLocalizations.connections),
-            );
-          }
-
-          return CommonScrollBar(
+          final list = CommonScrollBar(
             controller: _scrollController,
             child: ListView.builder(
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
               controller: _scrollController,
-              padding: const EdgeInsets.only(bottom: 16, top: 8),
+              padding: EdgeInsets.only(
+                bottom: 16 + getFloatingBottomBarReserveHeight(context),
+                top: 8,
+              ),
               itemBuilder: (context, index) {
-                final trackerInfo = connections[index];
+                final (trackerInfo, active) = rows[index];
                 return TrackerInfoItem(
                   key: ValueKey(trackerInfo.id),
                   index: index,
-                  count: connections.length,
+                  count: rows.length,
                   trackerInfo: trackerInfo,
+                  active: active,
                   onClickKeyword: (value) {
                     context.commonScaffoldState?.addKeyword(value);
                   },
-                  trailing: IconButton(
-                    padding: EdgeInsets.zero,
-                    visualDensity: VisualDensity.compact,
-                    style: const ButtonStyle(
-                      minimumSize: WidgetStatePropertyAll(Size.zero),
-                    ),
-                    icon: const Icon(Icons.block),
-                    onPressed: () => _handleBlockConnection(trackerInfo.id),
-                  ),
-                  detailTitle: appLocalizations.details,
+                  trailing: active
+                      ? IconButton(
+                          tooltip: context.l10n.uiCloseConnection,
+                          constraints: const BoxConstraints(
+                            minWidth: 48,
+                            minHeight: 48,
+                          ),
+                          icon: const Icon(Icons.block),
+                          onPressed: () =>
+                              _handleBlockConnection(trackerInfo.id),
+                        )
+                      : _scope == _ConnectionScope.all
+                      ? Tooltip(
+                          message: context.l10n.connectionDisabled,
+                          child: const Icon(Icons.history, size: 18),
+                        )
+                      : null,
+                  detailTitle: context.l10n.details,
                 );
               },
               itemExtentBuilder: (index, _) {
                 return TrackerInfoItem.height + 1;
               },
-              itemCount: connections.length,
+              itemCount: rows.length,
             ),
+          );
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              CategoryFilterBar(
+                key: const ValueKey('connection-category-strip'),
+                children: [
+                  for (final scope in _ConnectionScope.values)
+                    CategoryFilterChip(
+                      label: switch (scope) {
+                        _ConnectionScope.active => context.l10n.connection,
+                        _ConnectionScope.closed =>
+                          context.l10n.connectionDisabled,
+                        _ConnectionScope.all => context.l10n.filterAll,
+                      },
+                      selected: _scope == scope,
+                      onSelected: (_) => _changeScope(scope),
+                    ),
+                  const SizedBox(height: 20, child: VerticalDivider(width: 8)),
+                  for (final network in ['all', 'tcp', 'udp'])
+                    CategoryFilterChip(
+                      label: network == 'all'
+                          ? (context.l10n.uiAnyProtocol)
+                          : network.toUpperCase(),
+                      selected: _network == network,
+                      onSelected: (selected) =>
+                          setState(() => _network = selected ? network : 'all'),
+                    ),
+                ],
+              ),
+              if (_loading) const LinearProgressIndicator(),
+              if (_refreshFailed)
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 8,
+                  ),
+                  child: Semantics(
+                    liveRegion: true,
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.error_outline,
+                          size: 20,
+                          color: context.colorScheme.error,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            context.l10n.uiRefreshFailedShowingTheLastSnapshot,
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: _updateConnections,
+                          child: Text(context.l10n.retry),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              Expanded(
+                child: rows.isEmpty
+                    ? Center(
+                        key: const ValueKey('connections-empty-state'),
+                        child: FluxoraEmptyState(
+                          compact: false,
+                          illustration: Container(
+                            key: const ValueKey('connection-empty-artwork'),
+                            width: 76,
+                            height: 76,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: _refreshFailed
+                                  ? context.colorScheme.errorContainer
+                                  : context.colorScheme.primaryContainer,
+                              border: Border.all(
+                                color:
+                                    (_refreshFailed
+                                            ? context.colorScheme.error
+                                            : context.colorScheme.primary)
+                                        .withValues(alpha: .16),
+                              ),
+                              borderRadius: BorderRadius.circular(25),
+                            ),
+                            child: Icon(
+                              _refreshFailed
+                                  ? Icons.cloud_off_rounded
+                                  : _scope == _ConnectionScope.closed
+                                  ? Icons.history_rounded
+                                  : _loading
+                                  ? Icons.sync_rounded
+                                  : Icons.swap_calls_rounded,
+                              size: 34,
+                              color: _refreshFailed
+                                  ? context.colorScheme.onErrorContainer
+                                  : context.colorScheme.onPrimaryContainer,
+                            ),
+                          ),
+                          title: _loading
+                              ? context.l10n.uiLoadingConnections
+                              : _refreshFailed
+                              ? context.l10n.uiConnectionsUnavailable
+                              : context.l10n.nullTip(context.l10n.connections),
+                        ),
+                      )
+                    : ScrollToEndBox(
+                        controller: _scrollController,
+                        dataSource: rows,
+                        enable:
+                            _scope == _ConnectionScope.closed &&
+                            _autoScrollToEnd,
+                        onCancelToEnd: () {
+                          if (_autoScrollToEnd) {
+                            setState(() => _autoScrollToEnd = false);
+                          }
+                        },
+                        child: list,
+                      ),
+              ),
+            ],
           );
         },
       ),

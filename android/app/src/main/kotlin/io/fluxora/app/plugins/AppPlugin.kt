@@ -3,15 +3,18 @@ package io.fluxora.app.plugins
 import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.ComponentInfo
 import android.content.pm.PackageManager
+import android.content.pm.PackageInstaller
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
 import android.net.VpnService
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.util.Base64
@@ -23,9 +26,12 @@ import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import io.fluxora.app.FluxoraApplication
+import io.fluxora.app.AppLocale
 import io.fluxora.app.GlobalState
+import io.fluxora.app.QuickControlActivity
 import io.fluxora.app.LauncherIcons
 import io.fluxora.app.R
+import io.fluxora.app.SessionLifecycle
 import io.fluxora.app.extensions.awaitResult
 import io.fluxora.app.extensions.getActionIntent
 import io.fluxora.app.models.Package
@@ -36,10 +42,12 @@ import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.Result
+import io.flutter.plugin.common.PluginRegistry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -48,7 +56,6 @@ import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
 import android.content.res.Configuration
-import android.net.Uri
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -58,7 +65,14 @@ import android.graphics.drawable.Icon
 class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware {
 
     private var activityRef: WeakReference<Activity>? = null
+    private var activityBinding: ActivityPluginBinding? = null
+    private val activityResultListener = PluginRegistry.ActivityResultListener(::onActivityResult)
+    private val permissionResultListener = PluginRegistry.RequestPermissionsResultListener(::onRequestPermissionsResultListener)
     private var cachedTaskId: Int? = null
+    private var excludeFromRecentsRequest = 0
+    private val taskPreferences by lazy {
+        FluxoraApplication.getAppContext().getSharedPreferences("recent_task", Context.MODE_PRIVATE)
+    }
     private lateinit var channel: MethodChannel
     private lateinit var scope: CoroutineScope
     private var vpnCallBack: ((Boolean) -> Unit)? = null
@@ -152,28 +166,30 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
         return IconCompat.createWithBitmap(bitmap)
     }
 
-    private fun initShortcuts(labels: Map<*, *>) {
-        val toggleShortcut = ShortcutInfoCompat.Builder(FluxoraApplication.getAppContext(), "toggle")
-            .setShortLabel(labels["toggle"]?.toString() ?: "Toggle")
+    fun refreshLocalizedShortcuts() {
+        val context = AppLocale.context(FluxoraApplication.getAppContext())
+        // Keep the ID so upgrades update existing launcher/pinned shortcuts.
+        val switchShortcut = ShortcutInfoCompat.Builder(FluxoraApplication.getAppContext(), "toggle")
+            .setShortLabel(context.getString(R.string.action_switch))
             .setIcon(createBitmapIcon(FluxoraApplication.getAppContext(), R.drawable.ic_shortcut_toggle))
             .setIntent(FluxoraApplication.getAppContext().getActionIntent("CHANGE"))
             .build()
 
         val startShortcut = ShortcutInfoCompat.Builder(FluxoraApplication.getAppContext(), "start")
-            .setShortLabel(labels["start"]?.toString() ?: "Start")
+            .setShortLabel(context.getString(R.string.action_start))
             .setIcon(createBitmapIcon(FluxoraApplication.getAppContext(), R.drawable.ic_shortcut_start))
             .setIntent(FluxoraApplication.getAppContext().getActionIntent("START"))
             .build()
 
         val stopShortcut = ShortcutInfoCompat.Builder(FluxoraApplication.getAppContext(), "stop")
-            .setShortLabel(labels["stop"]?.toString() ?: "Stop")
+            .setShortLabel(context.getString(R.string.action_stop))
             .setIcon(createBitmapIcon(FluxoraApplication.getAppContext(), R.drawable.ic_shortcut_stop))
             .setIntent(FluxoraApplication.getAppContext().getActionIntent("STOP"))
             .build()
 
         ShortcutManagerCompat.setDynamicShortcuts(
             FluxoraApplication.getAppContext(),
-            listOf(startShortcut, stopShortcut, toggleShortcut)
+            listOf(startShortcut, stopShortcut, switchShortcut)
         )
     }
 
@@ -220,6 +236,9 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        detachActivityBinding()
+        vpnCallBack?.invoke(false)
+        vpnCallBack = null
         channel.setMethodCallHandler(null)
         scope.cancel()
     }
@@ -232,17 +251,60 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
 
     override fun onMethodCall(call: MethodCall, result: Result) {
         when (call.method) {
+            "getAppLocale" -> result.success(
+                AppLocale.context(FluxoraApplication.getAppContext())
+                    .resources.configuration.locales[0].toLanguageTag()
+            )
+            "setAppLocale" -> {
+                val locale = call.argument<String>("locale")
+                if (locale == null || AppLocale.normalize(locale) == null) {
+                    result.error("INVALID_LOCALE", "Unsupported app locale", null)
+                    return
+                }
+                runCatching {
+                    AppLocale.set(FluxoraApplication.getAppContext(), locale)
+                    true
+                }.onSuccess { result.success(it) }
+                    .onFailure { result.error("LOCALE_SYNC_FAILED", it.message, null) }
+            }
             "moveTaskToBack" -> {
                 activityRef?.get()?.moveTaskToBack(true)
                 result.success(true)
             }
             "updateExcludeFromRecents" -> {
-                updateExcludeFromRecents(call.argument<Boolean>("value"))
-                result.success(true)
+                val value = call.argument<Boolean>("value") ?: false
+                val request = ++excludeFromRecentsRequest
+                val previousValue = taskPreferences.getBoolean("hidden", false)
+                taskPreferences.edit().putBoolean("hidden", value).apply()
+                if (updateExcludeFromRecents(value)) {
+                    result.success(true)
+                    return
+                }
+                scope.launch {
+                    repeat(4) { attempt ->
+                        if (request != excludeFromRecentsRequest) {
+                            result.success(false)
+                            return@launch
+                        }
+                        if (updateExcludeFromRecents(value)) {
+                            result.success(true)
+                            return@launch
+                        }
+                        if (attempt < 3) delay(150L)
+                    }
+                    if (request == excludeFromRecentsRequest) {
+                        taskPreferences.edit().putBoolean("hidden", previousValue).apply()
+                        updateExcludeFromRecents(previousValue)
+                        android.util.Log.w(
+                            "AppPlugin",
+                            "Could not apply the recent-task visibility setting",
+                        )
+                    }
+                    result.success(false)
+                }
             }
             "initShortcuts" -> {
-                val labels = call.arguments as? Map<String, String> ?: emptyMap()
-                initShortcuts(labels)
+                refreshLocalizedShortcuts()
                 result.success(true)
             }
             "getPackages" -> scope.launch {
@@ -257,11 +319,12 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
             "getPackageIcon" -> scope.launch {
                 val packageName = call.argument<String>("packageName")
                 val forceRefresh = call.argument<Boolean>("forceRefresh") ?: false
+                val defaultIfMissing = call.argument<Boolean>("defaultIfMissing") ?: true
                 val icon = runCatching {
                     packageName?.let { 
                         getPackageIconBytes(it, forceRefresh) 
-                    } ?: getDefaultIconBytes()
-                }.getOrNull() ?: getDefaultIconBytes()
+                    }
+                }.getOrNull() ?: if (defaultIfMissing) getDefaultIconBytes() else null
                 result.success(icon)
             }
             "tip" -> {
@@ -270,6 +333,31 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
             }
             "getSelfLastUpdateTime" -> {
                 result.success(getSelfLastUpdateTime())
+            }
+            "installApk" -> scope.launch {
+                val context = FluxoraApplication.getAppContext()
+                try {
+                    val file = File(call.argument<String>("path") ?: "")
+                    require(file.isFile && file.length() > 0L && file.extension == "apk")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                        !context.packageManager.canRequestPackageInstalls()
+                    ) {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:${context.packageName}"),
+                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                        result.success("permission-required")
+                        return@launch
+                    }
+                    val sessionId = withContext(Dispatchers.IO) {
+                        createApkInstallSession(file)
+                    }
+                    result.success(if (sessionId >= 0) "started" else "failed")
+                } catch (error: Exception) {
+                    result.error("APK_INSTALL_FAILED", error.message, null)
+                }
             }
             "isIgnoringBatteryOptimizations" -> {
                 result.success(isIgnoringBatteryOptimizations())
@@ -358,21 +446,80 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
         }.getOrElse { false }
     }
 
-    private fun updateExcludeFromRecents(value: Boolean?) {
+    private fun createApkInstallSession(file: File): Int {
+        val context = FluxoraApplication.getAppContext()
+        val installer = context.packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(
+            PackageInstaller.SessionParams.MODE_FULL_INSTALL,
+        ).apply {
+            setAppPackageName(context.packageName)
+            setSize(file.length())
+        }
+        val sessionId = installer.createSession(params)
+        try {
+            installer.openSession(sessionId).use { session ->
+                file.inputStream().use { input ->
+                    session.openWrite("base.apk", 0, file.length()).use { output ->
+                        input.copyTo(output)
+                        session.fsync(output)
+                    }
+                }
+                val statusIntent = Intent(
+                    context,
+                    io.fluxora.app.receivers.ApkInstallStatusReceiver::class.java,
+                ).setAction("io.fluxora.app.action.INSTALL_STATUS")
+                    .putExtra(PackageInstaller.EXTRA_SESSION_ID, sessionId)
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        PendingIntent.FLAG_MUTABLE
+                    } else {
+                        0
+                    }
+                val callback = PendingIntent.getBroadcast(
+                    context,
+                    sessionId,
+                    statusIntent,
+                    flags,
+                )
+                session.commit(callback.intentSender)
+            }
+            return sessionId
+        } catch (error: Exception) {
+            installer.abandonSession(sessionId)
+            throw error
+        }
+    }
+
+    private fun updateExcludeFromRecents(value: Boolean): Boolean = runCatching {
+        // The transient control task never represents the normal app in Recents.
+        if (activityRef?.get() is QuickControlActivity) return@runCatching true
+        activityRef?.get()?.intent?.let { intent ->
+            intent.flags = if (value) intent.flags or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                else intent.flags and Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS.inv()
+        }
+        val taskId = activityRef?.get()?.taskId ?: cachedTaskId ?: return@runCatching false
+        cachedTaskId = taskId
         val am = FluxoraApplication.getAppContext().getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val task = am?.appTasks?.firstOrNull { task ->
+            val taskInfo = task.taskInfo ?: return@firstOrNull false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                task.taskInfo.taskId == activityRef?.get()?.taskId
+                taskInfo.taskId == taskId
             } else {
                 @Suppress("DEPRECATION")
-                task.taskInfo.id == activityRef?.get()?.taskId
+                taskInfo.id == taskId
             }
-        }
+        } ?: return@runCatching false
+        task.setExcludeFromRecents(value)
+        SessionLifecycle.event("recents_visibility", "hidden=$value")
+        true
+    }.getOrElse {
+        SessionLifecycle.event("recents_visibility_failed", it.javaClass.simpleName)
+        false
+    }
 
-        when (value) {
-            true -> task?.setExcludeFromRecents(value)
-            false -> task?.setExcludeFromRecents(value)
-            null -> task?.setExcludeFromRecents(false)
+    fun restoreRecentTaskVisibility() {
+        if (taskPreferences.contains("hidden")) {
+            updateExcludeFromRecents(taskPreferences.getBoolean("hidden", false))
         }
     }
 
@@ -572,25 +719,38 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
     }.getOrDefault(false)
 
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
+        detachActivityBinding()
+        activityBinding = binding
         activityRef = WeakReference(binding.activity)
-        if (!isActivityAttached) {
-            isActivityAttached = true
-            binding.addActivityResultListener(::onActivityResult)
-            binding.addRequestPermissionsResultListener(::onRequestPermissionsResultListener)
-        }
+        cachedTaskId = binding.activity.taskId
+        isActivityAttached = true
+        binding.addActivityResultListener(activityResultListener)
+        binding.addRequestPermissionsResultListener(permissionResultListener)
+        restoreRecentTaskVisibility()
+    }
+
+    private fun detachActivityBinding() {
+        activityBinding?.removeActivityResultListener(activityResultListener)
+        activityBinding?.removeRequestPermissionsResultListener(permissionResultListener)
+        activityBinding = null
+        isActivityAttached = false
+        activityRef = null
+        cachedTaskId = null
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
-        activityRef = null
+        // Keep the pending VPN permission result across Activity recreation.
+        detachActivityBinding()
     }
     override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
-        activityRef = WeakReference(binding.activity)
+        onAttachedToActivity(binding)
     }
     override fun onDetachedFromActivity() {
-        channel.invokeMethod("exit", null)
-        activityRef = null
-        cachedTaskId = null
-        isActivityAttached = false
+        channel.invokeMethod("exit", activityRef?.get()?.isFinishing == true)
+        detachActivityBinding()
+        val callback = vpnCallBack
+        vpnCallBack = null
+        callback?.invoke(false)
     }
 
     private fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {

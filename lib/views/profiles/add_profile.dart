@@ -7,8 +7,20 @@ import 'package:fluxora/widgets/widgets.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'edit_profile.dart';
+import 'aggregate_view.dart';
 import 'profile_nodes_view.dart';
 import 'tv_qr_import_dialog.dart';
+
+void showAddProfileSheet(BuildContext context) {
+  showExtend(
+    context,
+    builder: (_, type) => AdaptiveSheetScaffold(
+      type: type,
+      body: AddProfileView(context: context),
+      title: appLocalizations.addProfile,
+    ),
+  );
+}
 
 class AddProfileView extends StatelessWidget {
   final BuildContext context;
@@ -19,12 +31,12 @@ class AddProfileView extends StatelessWidget {
     globalState.appController.addProfileFormFile();
   }
 
-  Future<void> _handleAddProfileFormURL(String url, {String? ageSecretKey}) async {
+  Future<void> _handleAddProfileFormURL(
+    String url, {
+    String? ageSecretKey,
+  }) async {
     final editKey = GlobalKey<EditProfileViewState>();
-    final profile = Profile.normal(
-      url: url,
-      ageSecretKey: ageSecretKey,
-    );
+    final profile = Profile.normal(url: url, ageSecretKey: ageSecretKey);
     showExtend(
       context,
       builder: (_, type) {
@@ -77,7 +89,7 @@ class AddProfileView extends StatelessWidget {
       _handleAddProfileFormURL(text);
     } catch (e) {
       if (context.mounted) {
-        context.showSnackBar(e.toString());
+        context.showSnackBar(e.formatError);
       }
     }
   }
@@ -119,7 +131,7 @@ class AddProfileView extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               ListItem(
-                leading: const Icon(Icons.qr_code_sharp),
+                leading: const SectionIcon(Icons.qr_code_scanner_rounded),
                 title: Text(appLocalizations.qrcode),
                 subtitle: Text(appLocalizations.qrcodeDesc),
                 onTap: _toScan,
@@ -128,13 +140,15 @@ class AddProfileView extends StatelessWidget {
                 height: 1,
                 thickness: 1,
                 color: context.colorScheme.outlineVariant.withValues(
-                  alpha: context.colorScheme.brightness == Brightness.light ? 0.6 : 0.45,
+                  alpha: context.colorScheme.brightness == Brightness.light
+                      ? 0.6
+                      : 0.45,
                 ),
                 indent: 16,
                 endIndent: 16,
               ),
               ListItem(
-                leading: const Icon(Icons.content_paste),
+                leading: const SectionIcon(Icons.content_paste_rounded),
                 title: Text(appLocalizations.clipboard),
                 subtitle: Text(appLocalizations.clipboardDesc),
                 onTap: _handleAddProfileFromClipboard,
@@ -143,13 +157,15 @@ class AddProfileView extends StatelessWidget {
                 height: 1,
                 thickness: 1,
                 color: context.colorScheme.outlineVariant.withValues(
-                  alpha: context.colorScheme.brightness == Brightness.light ? 0.6 : 0.45,
+                  alpha: context.colorScheme.brightness == Brightness.light
+                      ? 0.6
+                      : 0.45,
                 ),
                 indent: 16,
                 endIndent: 16,
               ),
               ListItem(
-                leading: const Icon(Icons.upload_file_sharp),
+                leading: const SectionIcon(Icons.upload_file_rounded),
                 title: Text(appLocalizations.file),
                 subtitle: Text(appLocalizations.fileDesc),
                 onTap: _handleAddProfileFormFile,
@@ -158,13 +174,15 @@ class AddProfileView extends StatelessWidget {
                 height: 1,
                 thickness: 1,
                 color: context.colorScheme.outlineVariant.withValues(
-                  alpha: context.colorScheme.brightness == Brightness.light ? 0.6 : 0.45,
+                  alpha: context.colorScheme.brightness == Brightness.light
+                      ? 0.6
+                      : 0.45,
                 ),
                 indent: 16,
                 endIndent: 16,
               ),
               ListItem(
-                leading: const Icon(Icons.cloud_download_sharp),
+                leading: const SectionIcon(Icons.add_link_rounded),
                 title: Text(appLocalizations.url),
                 subtitle: Text(appLocalizations.urlDesc),
                 onTap: _toAdd,
@@ -173,13 +191,33 @@ class AddProfileView extends StatelessWidget {
                 height: 1,
                 thickness: 1,
                 color: context.colorScheme.outlineVariant.withValues(
-                  alpha: context.colorScheme.brightness == Brightness.light ? 0.6 : 0.45,
+                  alpha: context.colorScheme.brightness == Brightness.light
+                      ? 0.6
+                      : 0.45,
                 ),
                 indent: 16,
                 endIndent: 16,
               ),
               ListItem(
-                leading: const Icon(Icons.playlist_add_rounded, color: Colors.blueAccent),
+                key: const ValueKey('add-aggregate-profile'),
+                leading: const SectionIcon(Icons.layers_rounded),
+                title: Text(appLocalizations.aggregateTitle),
+                subtitle: Text(appLocalizations.aggregateAddDescription),
+                onTap: () {
+                  Navigator.of(context).pop();
+                  showExtend(
+                    this.context,
+                    builder: (_, type) => AdaptiveSheetScaffold(
+                      type: type,
+                      title: appLocalizations.aggregateTitle,
+                      body: const AggregateView(),
+                    ),
+                  );
+                },
+              ),
+              const Divider(height: 1, indent: 16, endIndent: 16),
+              ListItem(
+                leading: const SectionIcon(Icons.playlist_add_rounded),
                 title: Text(appLocalizations.createEmptyGroup),
                 subtitle: Text(appLocalizations.createEmptyGroupDesc),
                 onTap: () => _handleCreateEmptyProfile(context),
@@ -192,22 +230,17 @@ class AddProfileView extends StatelessWidget {
   }
 
   Future<void> _handleCreateEmptyProfile(BuildContext ctx) async {
-    final nameCtrl = TextEditingController(text: appLocalizations.customNodesDefaultName);
+    final nameCtrl = TextEditingController(
+      text: appLocalizations.customNodesDefaultName,
+    );
     final confirmed = await showDialog<bool>(
       context: ctx,
       builder: (dialogCtx) => GlassAlertDialog(
         title: Row(
           children: [
-            const Icon(Icons.playlist_add_rounded, color: Colors.blueAccent),
+            const SectionIcon(Icons.playlist_add_rounded),
             const SizedBox(width: 8),
-            // item 4 — unwrapped this dialog title overflowed by 24 px at
-            // 280 dp under the 1.4x text scale.
-            Flexible(
-              child: Text(
-                appLocalizations.createEmptyGroup,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
+            Flexible(child: Text(appLocalizations.createEmptyGroup)),
           ],
         ),
         content: SizedBox(
@@ -286,7 +319,7 @@ rules:
       }
     } catch (e) {
       if (ctx.mounted) {
-        ctx.showSnackBar(appLocalizations.createGroupFailed(e.toString()));
+        ctx.showSnackBar(appLocalizations.createGroupFailed(e.formatError));
       }
     }
   }

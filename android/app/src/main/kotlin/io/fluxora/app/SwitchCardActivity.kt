@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.os.Build
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -12,21 +13,18 @@ import android.widget.BaseAdapter
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
+import io.fluxora.app.services.EXTRA_SHOW_SWITCH_CARD
 import io.fluxora.app.services.NotificationComponentCache
+import io.fluxora.app.extensions.getActionIntent
+import io.fluxora.app.extensions.wrapAction
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
+import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
-/// 通知栏「切换」卡片。
-///
-/// 原生 Activity，**不经过 Flutter**：Flutter 的渲染表面要么不透明（共用主
-/// 引擎），要么干脆画不出内容（独立引擎），而这张卡片必须浮在别的 App 之上
-/// 并且四周透明。原生视图没有这两类问题。
-///
-/// 数据直接问内核要（`/proxies`），不依赖 Flutter 引擎是否在跑 —— 内核在常驻
-/// service 里，地址和密钥由 Dart 写进 SharedPreferences。
+/// Legacy native picker. Pinned shortcuts retaining this component forward to
+/// the shared quick control; explicit legacy picker launches remain supported.
 class SwitchCardActivity : Activity() {
     private class Node(
         val name: String,
@@ -45,21 +43,33 @@ class SwitchCardActivity : Activity() {
 
     private val groups = mutableListOf<Group>()
     private var selectedGroup = 0
+    private var mode = "rule"
 
     private val nodes: MutableList<Node>
         get() = groups.getOrNull(selectedGroup)?.nodes ?: mutableListOf()
     private var adapter: NodeAdapter? = null
-    private var endpoint: String? = null
-    private var secret: String? = null
     private val io = Executors.newFixedThreadPool(5)
 
     private lateinit var statusView: TextView
+    private val localeChanged: () -> Unit = {
+        if (!isFinishing && !isDestroyed) recreate()
+    }
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppLocale.context(newBase))
+    }
 
     /// 点「订阅」后要先把 App 拉起来、再关自己，见 `btn_profiles`。
     private var closeWhenBackgrounded = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT < 33) AppLocale.addListener(localeChanged)
+        if (intent.action == wrapAction("CHANGE")) {
+            startActivity(getActionIntent("CHANGE"))
+            finish()
+            return
+        }
         setFinishOnTouchOutside(true)
         setContentView(R.layout.activity_switch_card)
         val metrics = resources.displayMetrics
@@ -73,10 +83,11 @@ class SwitchCardActivity : Activity() {
             else if (group.type in listOf("URLTest", "Fallback") && group.fixed.isNotEmpty()) {
                 io.execute {
                     runCatching {
-                        val name = URLEncoder.encode(group.name, "UTF-8").replace("+", "%20")
-                        request("/proxies/$name", method = "DELETE")
+                        request("unlock", mapOf("group" to group.name))
                         loadNodes()
-                    }.onFailure { error -> runOnUiThread { statusView.text = "恢复自动失败：${error.message}" } }
+                    }.onFailure { error -> runOnUiThread {
+                        statusView.text = errorText(R.string.switch_card_restore_auto_failed, error)
+                    } }
                 }
             }
         }
@@ -94,6 +105,7 @@ class SwitchCardActivity : Activity() {
         }
 
         findViewById<TextView>(R.id.btn_close).setOnClickListener { finish() }
+        findViewById<TextView>(R.id.btn_open_app).setOnClickListener { openApp(false) }
         findViewById<TextView>(R.id.btn_profiles).setOnClickListener {
             // 切订阅要重新生成配置，原生卡片做不到 —— 把用户送到 App 里。
             //
@@ -104,23 +116,27 @@ class SwitchCardActivity : Activity() {
             // 进程随后被回收，连带把代理/VPN 服务一起带走。
             //
             // 改成：先把 App 拉起来，等卡片真正让位（onPause）再关自己。
-            runCatching {
-                startActivity(Intent(Intent.ACTION_MAIN).apply {
-                    component = NotificationComponentCache.get(this@SwitchCardActivity)
-                    addCategory(Intent.CATEGORY_LAUNCHER)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    putExtra("open_profiles", true)
-                })
-                closeWhenBackgrounded = true
-            }.onFailure {
-                statusView.text = getString(R.string.action_switch) + ": " + (it.message ?: "Unable to open app")
-            }
+            openApp(true)
         }
         findViewById<TextView>(R.id.btn_test).setOnClickListener { testAll() }
         findViewById<TextView>(R.id.btn_locate).setOnClickListener { locateSelectedNode() }
 
-        readEndpoint()
         loadNodes()
+    }
+
+    private fun openApp(profiles: Boolean) {
+        runCatching {
+            startActivity(Intent(Intent.ACTION_MAIN).apply {
+                component = NotificationComponentCache.get(this@SwitchCardActivity)
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                if (profiles) putExtra("open_profiles", true)
+                else putExtra(EXTRA_SHOW_SWITCH_CARD, true)
+            })
+            closeWhenBackgrounded = true
+        }.onFailure {
+            statusView.text = errorText(R.string.switch_card_open_failed, it)
+        }
     }
 
     override fun onStop() {
@@ -132,85 +148,52 @@ class SwitchCardActivity : Activity() {
     }
 
     override fun onDestroy() {
+        AppLocale.removeListener(localeChanged)
         io.shutdownNow()
         super.onDestroy()
     }
 
-    /// 地址和密钥有两个来源：
-    /// 1. Dart 在生成配置时写下的 `core_endpoint` / `core_secret`（首选）
-    /// 2. 直接读 Dart 的整份 `config`，从里面取 `external-controller`
-    ///
-    /// 第二条是兜底：App 刚装好、还没生成过配置时，第一条还不存在。
-    private fun readEndpoint() {
-        val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-        var host = prefs.getString("flutter.core_endpoint", null)
-        var key = prefs.getString("flutter.core_secret", null)
-
-        if (host.isNullOrEmpty()) {
-            val raw = prefs.getString("flutter.config", null)
-            if (!raw.isNullOrEmpty()) {
-                try {
-                    val config = JSONObject(raw)
-                    val controller = config.opt("external-controller")
-                    host = when (controller) {
-                        is JSONObject -> controller.optString("value", "")
-                        is String -> controller
-                        else -> ""
-                    }
-                    if (key.isNullOrEmpty()) {
-                        key = config.optString("secret", "")
-                    }
-                } catch (_: Exception) {
-                    // 配置格式变了也不该让卡片直接崩掉。
+    private fun request(method: String, arguments: Map<String, String> = emptyMap()): Any? {
+        val response = CompletableFuture<Any?>()
+        runOnUiThread {
+            if (isDestroyed || isFinishing) {
+                response.cancel(false)
+                return@runOnUiThread
+            }
+            GlobalState.requestSwitchCard(method, arguments, object : MethodChannel.Result {
+                override fun success(result: Any?) { response.complete(result) }
+                override fun error(code: String, message: String?, details: Any?) {
+                    response.completeExceptionally(IllegalStateException(message ?: code))
                 }
-            }
+                override fun notImplemented() {
+                    response.completeExceptionally(IllegalStateException(getString(R.string.switch_card_service_unavailable)))
+                }
+            })
         }
-
-        // 只写了端口时补上主机名。
-        if (!host.isNullOrEmpty() && !host.contains(":")) host = "$host:9090"
-        endpoint = host?.takeIf { it.isNotEmpty() }
-        secret = key
-    }
-
-    private fun request(path: String, method: String = "GET", body: String? = null): String {
-        val base = endpoint ?: throw IllegalStateException("内核地址未知")
-        val url = URL("http://$base$path")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = method
-            connectTimeout = 3000
-            readTimeout = 4000
-            if (!secret.isNullOrEmpty()) {
-                setRequestProperty("Authorization", "Bearer $secret")
-            }
-            if (body != null) {
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-            }
-        }
-        if (body != null) {
-            conn.outputStream.use { it.write(body.toByteArray()) }
-        }
-        val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
-        conn.disconnect()
-        if (code !in 200..299) throw IllegalStateException("HTTP $code")
-        return text
+        val timeout = if (method == "delay") {
+            getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                .getLong("flutter.core_test_timeout", 10_000L).coerceAtLeast(10_000L) + 3_000L
+        } else 6_000L
+        return response.get(timeout, TimeUnit.MILLISECONDS)
     }
 
     private fun loadNodes() {
+        if (!GlobalState.isServiceEngineRunning() && GlobalState.currentRunState == RunState.STOP) {
+            showUnavailable(getString(R.string.switch_card_service_stopped))
+            return
+        }
         io.execute {
-            // 冷启动时内核可能还没开始监听，Dart 也可能还没把地址写进 prefs。
-            // 只试一次就报错，用户看到的就是"读取节点失败"，过一会儿再打开
-            // 又正常——所以这里退避重试，并且每次重试都重读一次地址。
+            // 冷启动期间，内核可能还没有发布当前配置的节点。
             var lastError: Exception? = null
             for (attempt in 0 until 8) {
             try {
-                readEndpoint()
-                val json = JSONObject(request("/proxies"))
-                val proxies = json.getJSONObject("proxies")
+                val snapshot = SwitchCardSnapshot(request("groups", mapOf(
+                    "show-hidden" to showHiddenGroups().toString(),
+                )) as String)
+                val proxies = snapshot.proxies
+                check(snapshot.mode == "direct" || proxies.length() > 0) { getString(R.string.switch_card_service_unavailable) }
                 val collected = mutableListOf<Group>()
-                for (groupName in proxies.keys()) {
+                for (groupName in snapshot.groupNames) {
                     val group = proxies.optJSONObject(groupName) ?: continue
                     // 只认 Selector 会漏掉 url-test / fallback / load-balance
                     // 这些组 —— 它们同样是"可以切换的组"，只是类型不同。
@@ -229,10 +212,12 @@ class SwitchCardActivity : Activity() {
                         val delay = lastDelay(proxies.optJSONObject(name))
                         entry.nodes.add(Node(name, delay, false, name == now))
                     }
-                    if (entry.nodes.isNotEmpty()) collected.add(entry)
+                    collected.add(entry)
                 }
-                val preferred = readPreferredGroup()
+                val preferred = if (snapshot.mode == "global") "GLOBAL" else readPreferredGroup()
                 runOnUiThread {
+                    if (isDestroyed || isFinishing) return@runOnUiThread
+                    mode = snapshot.mode
                     groups.clear()
                     groups.addAll(collected)
                     val index = groups.indexOfFirst { it.name == preferred }
@@ -240,7 +225,13 @@ class SwitchCardActivity : Activity() {
                     adapter?.notifyDataSetChanged()
                     renderChips()
                     updateStatus()
+                    findViewById<View>(R.id.btn_open_app).visibility = View.GONE
+                    findViewById<View>(R.id.node_list).visibility = if (groups.isEmpty()) View.GONE else View.VISIBLE
+                    findViewById<TextView>(R.id.btn_test).isEnabled = groups.isNotEmpty()
+                    findViewById<TextView>(R.id.btn_locate).isEnabled = groups.isNotEmpty()
                 }
+                return@execute
+            } catch (_: InterruptedException) {
                 return@execute
             } catch (e: Exception) {
                 lastError = e
@@ -253,45 +244,63 @@ class SwitchCardActivity : Activity() {
                 }
             }
             }
-            runOnUiThread { statusView.text = "读取节点失败：${lastError?.message}" }
+            showUnavailable(errorText(R.string.switch_card_load_failed, lastError))
         }
     }
 
-    /// 和 App 用同一个测速目标：分组自己的 testUrl 优先，其次 App 的全局设置。
+    private fun showUnavailable(message: String) = runOnUiThread {
+        if (isDestroyed || isFinishing) return@runOnUiThread
+        statusView.text = message
+        findViewById<View>(R.id.node_list).visibility = View.GONE
+        findViewById<View>(R.id.btn_open_app).visibility = View.VISIBLE
+        findViewById<TextView>(R.id.btn_test).isEnabled = false
+        findViewById<TextView>(R.id.btn_locate).isEnabled = false
+    }
+
+    private fun errorText(resource: Int, error: Throwable?): String = getString(
+        resource, AppLocale.displayName(this, error?.message?.takeIf { it.isNotBlank() }
+            ?: getString(R.string.error_unknown)))
+
+    /// Match the application's URL override setting before probing.
     private fun testUrlForCurrentGroup(): String {
-        groups.getOrNull(selectedGroup)?.testUrl?.takeIf { it.isNotEmpty() }?.let {
-            return it
-        }
-        getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-            .getString("flutter.core_test_url", null)
-            ?.takeIf { it.isNotEmpty() }
-            ?.let { return it }
-        return "https://www.gstatic.com/generate_204"
+        val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+        val config = runCatching { JSONObject(prefs.getString("flutter.config", "") ?: "") }.getOrNull()
+        return switchCardTestUrl(groups.getOrNull(selectedGroup)?.testUrl, config,
+            prefs.getString("flutter.core_test_url", null))
     }
 
     private fun readPreferredGroup(): String? =
         getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
             .getString("flutter.core_group", null)
 
+    private fun showHiddenGroups(): Boolean = runCatching {
+        val saved = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            .getString("flutter.config", null) ?: return@runCatching false
+        JSONObject(saved).optJSONObject("proxiesStyle")?.optBoolean("showHiddenItems", false) ?: false
+    }.getOrDefault(false)
+
     private fun updateStatus() {
         val group = groups.getOrNull(selectedGroup)
         statusView.text = when {
-            group == null -> "没有可切换的节点"
+            mode == "direct" -> getString(R.string.switch_card_direct)
+            group == null -> getString(R.string.switch_card_empty)
             group.type in listOf("URLTest", "Fallback") && group.fixed.isNotEmpty() ->
-                "${group.name} · 已锁定，点击恢复自动"
-            else -> "${group.name} · ${group.nodes.size} 个节点"
+                getString(R.string.switch_card_locked, AppLocale.displayName(this, group.name))
+            else -> resources.getQuantityString(R.plurals.switch_card_group_nodes,
+                group.nodes.size, AppLocale.displayName(this, group.name), group.nodes.size)
         }
     }
 
     private fun locateSelectedNode() {
         val position = nodes.indexOfFirst { it.selected }
         if (position < 0) {
-            statusView.text = "当前分组暂无选中节点"
+            statusView.text = getString(R.string.switch_card_no_selection)
             return
         }
         val list = findViewById<ListView>(R.id.node_list)
         list.smoothScrollToPositionFromTop(position, list.height / 3, 280)
-        list.announceForAccessibility(nodes[position].name)
+        list.announceForAccessibility(getString(R.string.switch_card_selected,
+            AppLocale.displayName(this, nodes[position].name)))
     }
 
     /// 分组切换用一排横向 chips：节点会同时出现在多个组里，平铺展开必然重复。
@@ -302,6 +311,8 @@ class SwitchCardActivity : Activity() {
         for ((index, group) in groups.withIndex()) {
             val chip = TextView(this)
             chip.text = group.name
+            chip.isSelected = index == selectedGroup
+            chip.isFocusable = true
             chip.textSize = 13f
             chip.minHeight = (48 * density).toInt()
             chip.gravity = android.view.Gravity.CENTER
@@ -340,42 +351,37 @@ class SwitchCardActivity : Activity() {
         }
     }
 
-    /// `/proxies` 里每个节点带 `history`，最后一条就是上次测得的延迟。
+    /// 节点历史的最后一条就是上次测得的延迟。
     private fun lastDelay(detail: JSONObject?): Int {
-        val history = detail?.optJSONArray("history") ?: return -1
-        if (history.length() == 0) return -1
-        return history.optJSONObject(history.length() - 1)?.optInt("delay", -1) ?: -1
+        val history = detail?.optJSONArray("history") ?: return -2
+        if (history.length() == 0) return -2
+        val delay = history.optJSONObject(history.length() - 1)?.optInt("delay", 0) ?: 0
+        return if (delay in 1..65534) delay else -1
     }
 
     private fun testAll() {
         val current = nodes.toList()
         if (current.isEmpty()) return
-        statusView.text = "正在测速…"
+        statusView.text = getString(R.string.switch_card_testing)
         for (node in current) testDelay(node)
     }
 
     private fun testDelay(node: Node) {
         if (node.testing) return
+        val groupName = groups.getOrNull(selectedGroup)?.name ?: return
         node.testing = true
+        val testUrl = testUrlForCurrentGroup()
         runOnUiThread { adapter?.notifyDataSetChanged() }
         io.execute {
             val value = try {
-                // URLEncoder 把空格编成 `+`，而路径段里的 `+` 就是加号本身。
-                // 节点名几乎都带空格（"🇺🇸美国05 |公益1倍"），不换成 %20 的话
-                // 请求打到一个不存在的名字上，表现就是"这个节点测不出来"。
-                val encoded = URLEncoder.encode(node.name, "UTF-8").replace("+", "%20")
-                val url = URLEncoder.encode(testUrlForCurrentGroup(), "UTF-8")
-                    .replace("+", "%20")
-                val json = JSONObject(
-                    request("/proxies/$encoded/delay?timeout=3000&url=$url"),
-                )
-                json.optInt("delay", -1)
+                (request("delay", mapOf("node" to node.name, "url" to testUrl, "group" to groupName)) as? Number)
+                    ?.toInt() ?: -1
             } catch (e: Exception) {
                 -1
             }
-            node.delay = value
-            node.testing = false
             runOnUiThread {
+                node.delay = value
+                node.testing = false
                 adapter?.notifyDataSetChanged()
                 if (nodes.none { it.testing }) updateStatus()
             }
@@ -385,21 +391,15 @@ class SwitchCardActivity : Activity() {
     private fun select(node: Node) {
         val group = groups.getOrNull(selectedGroup) ?: return
         if (group.type !in listOf("Selector", "URLTest", "Fallback")) {
-            statusView.text = "该策略组由内核自动分配"
+            statusView.text = getString(R.string.switch_card_automatic)
             return
         }
         io.execute {
             try {
-                val groupName = group.name
-            val encoded = URLEncoder.encode(groupName, "UTF-8").replace("+", "%20")
-                request(
-                    "/proxies/$encoded",
-                    method = "PUT",
-                    body = JSONObject().put("name", node.name).toString(),
-                )
+                request("select", mapOf("group" to group.name, "node" to node.name))
                 runOnUiThread { finish() }
             } catch (e: Exception) {
-                runOnUiThread { statusView.text = "切换失败：${e.message}" }
+                runOnUiThread { statusView.text = errorText(R.string.switch_card_select_failed, e) }
             }
         }
     }
@@ -419,6 +419,9 @@ class SwitchCardActivity : Activity() {
 
             // 当前选中的节点加对勾前缀：列表里没有别的视觉层级，靠这个区分。
             name.text = if (node.selected) "✓ ${node.name}" else node.name
+            name.contentDescription = if (node.selected)
+                context.getString(R.string.switch_card_selected, AppLocale.displayName(context, node.name))
+                else node.name
             name.setTextColor(context.getColor(R.color.switch_card_text))
 
             when {
@@ -427,11 +430,11 @@ class SwitchCardActivity : Activity() {
                     delay.setTextColor(context.getColor(R.color.switch_card_sub))
                 }
                 node.delay < 0 -> {
-                    delay.text = ""
+                    delay.text = if (node.delay == -2) "" else context.getString(R.string.switch_card_unavailable)
                     delay.setTextColor(context.getColor(R.color.switch_card_sub))
                 }
                 else -> {
-                    delay.text = "${node.delay}ms"
+                    delay.text = context.getString(R.string.switch_card_delay, node.delay)
                     delay.setTextColor(
                         when {
                             node.delay < 200 -> Color.parseColor("#3BA55D")

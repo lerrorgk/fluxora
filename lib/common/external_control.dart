@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/state.dart';
@@ -204,11 +203,7 @@ class ExternalControl {
   /// the port, and must be echoed as the first field of every command.
   static String? _sessionToken;
 
-  static String _generateToken() {
-    final random = Random.secure();
-    final bytes = List<int>.generate(32, (_) => random.nextInt(256));
-    return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
-  }
+  static String _generateToken() => secureRandomHex();
 
   static Future<void> _startTcpSocket() async {
     // Loopback only — never 0.0.0.0.
@@ -216,6 +211,7 @@ class ExternalControl {
     _ownsControlChannel = true;
     final token = _generateToken();
     _sessionToken = token;
+    _listen(requireToken: true);
     final portFilePath = await appPath.controlPortFilePath;
     try {
       await _publishTcpChannel(portFilePath, _server!.port, token);
@@ -230,7 +226,6 @@ class ExternalControl {
       );
       rethrow;
     }
-    _listen(requireToken: true);
   }
 
   /// Publishes `<port>\n<token>\n` at [path] without ever leaving the target

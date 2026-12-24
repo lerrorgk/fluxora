@@ -1,5 +1,6 @@
 import 'package:fluxora/common/aggregate_plan.dart';
 import 'package:fluxora/common/print.dart';
+import 'package:fluxora/common/provider_script.dart';
 import 'package:fluxora/enum/enum.dart';
 import 'package:fluxora/models/models.dart';
 
@@ -40,11 +41,171 @@ class AggregateMemberConfig {
   });
 }
 
+/// A node pool still needs the groups used as a node's transport. Keep that
+/// dependency closure without importing unrelated member selectors or rules.
+List<Map> aggregateDialerGroups(Map<String, dynamic> config) {
+  final nodes = (config['proxies'] as List? ?? const []).whereType<Map>();
+  final nodeNames = nodes.map((node) => node['name']).toSet();
+  final groups = <String, Map>{
+    for (final group
+        in (config['proxy-groups'] as List? ?? const []).whereType<Map>())
+      if (group['name'] is String) group['name'] as String: group,
+  };
+  final needed = <String>{};
+  void visit(String name) {
+    if (nodeNames.contains(name) || isBuiltInAggregateTarget(name)) return;
+    final group = groups[name];
+    if (group == null) {
+      throw FormatException('Unknown aggregate dialer target: $name');
+    }
+    if (!needed.add(name)) return;
+    for (final target
+        in (group['proxies'] as List? ?? const []).whereType<String>()) {
+      visit(target);
+    }
+  }
+
+  for (final node in nodes) {
+    final dialer = node['dialer-proxy'];
+    if (dialer is String && dialer.isNotEmpty) visit(dialer);
+  }
+  return [
+    for (final entry in groups.entries)
+      if (needed.contains(entry.key)) entry.value,
+  ];
+}
+
+/// Extend the base subscription's node-bearing groups without adding groups or
+/// changing routing rules. Group-only selectors retain their existing hierarchy;
+/// relay chains and DIRECT/REJECT-only selectors are not node pools.
+void extendAggregateNodePool(
+  Map<String, dynamic> config, {
+  required Set<String> baseNodeNames,
+  required Map<String, Map<String, dynamic>> memberNodes,
+  required Map<String, String> originalNames,
+  required List<Map> baseGroups,
+}) {
+  final options = {for (final group in baseGroups) group['name']: group};
+  for (final group in config['proxy-groups'] as List? ?? const []) {
+    if (group is! Map ||
+        !const {
+          'select',
+          'url-test',
+          'fallback',
+          'load-balance',
+        }.contains(group['type'])) {
+      continue;
+    }
+    final source = options[group['name']] ?? group;
+    final names = <String>{
+      ...(group['proxies'] as List? ?? const []).whereType<String>(),
+    };
+    final hasNodeSource =
+        names.any(baseNodeNames.contains) ||
+        (source['use'] is List && (source['use'] as List).isNotEmpty) ||
+        source['include-all'] == true ||
+        source['include-all-proxies'] == true ||
+        source['include-all-providers'] == true;
+    if (!hasNodeSource) continue;
+    // Materialization adds an empty fallback only when no source nodes match.
+    // Remove that placeholder as soon as a member supplies a real node.
+    final emptyPlaceholder =
+        names.length == 1 &&
+        names.single == (source['empty-fallback'] ?? 'COMPATIBLE') &&
+        !(source['proxies'] as List? ?? const []).contains(names.single);
+    final include = proxyNameFilters(source['filter']);
+    final exclude = proxyNameFilters(source['exclude-filter']);
+    final excludedTypes = (source['exclude-type'] as String? ?? '')
+        .toLowerCase()
+        .split('|');
+    for (final entry in memberNodes.entries) {
+      final name = originalNames[entry.key] ?? entry.key;
+      if (include.isNotEmpty &&
+          !include.any((filter) => filter.hasMatch(name))) {
+        continue;
+      }
+      if (exclude.any((filter) => filter.hasMatch(name))) continue;
+      if (excludedTypes.contains(
+        entry.value['type']?.toString().toLowerCase(),
+      )) {
+        continue;
+      }
+      names.add(entry.key);
+    }
+    if (emptyPlaceholder && names.length > 1) {
+      names.remove(source['empty-fallback'] ?? 'COMPATIBLE');
+    }
+    group['proxies'] = names.toList();
+  }
+}
+
+/// Removes rules whose proxy target disappeared after scripts or profile
+/// switching. Mihomo rejects the whole config for one stale target, which can
+/// otherwise leave the previous subscription active and make the new one look
+/// like it failed to switch.
+List<String> removeRulesWithUnknownTargets(
+  Map<String, dynamic> rawConfig, {
+  Set<String> knownStaleTargets = const {},
+  void Function(String message)? log,
+}) {
+  final rules = rawConfig['rules'];
+  if (rules is! List) return const [];
+  final writeLog = log ?? commonPrint.log;
+  final nodes = <String, String>{
+    for (final node in (rawConfig['proxies'] as List? ?? const []))
+      if (node is Map && node['name'] is String)
+        node['name'] as String: node['name'] as String,
+  };
+  final groups = <String, String>{
+    for (final group in (rawConfig['proxy-groups'] as List? ?? const []))
+      if (group is Map && group['name'] is String)
+        group['name'] as String: group['name'] as String,
+  };
+  final subRules =
+      (rawConfig['sub-rules'] as Map?)?.keys
+          .map((name) => name.toString())
+          .toSet() ??
+      const <String>{};
+  final hasDynamicProxyProviders =
+      (rawConfig['proxy-providers'] as Map?)?.isNotEmpty == true;
+  final dropped = <String>[];
+  final validRules = <dynamic>[];
+  for (final rule in rules) {
+    if (rule is! String || rule.isEmpty) {
+      validRules.add(rule);
+      continue;
+    }
+    final parsed = ParsedRule.parseString(rule);
+    final target = parsed.ruleAction == RuleAction.SUB_RULE
+        ? parsed.subRule
+        : parsed.ruleTarget;
+    final missing =
+        target != null &&
+            (parsed.ruleAction == RuleAction.SUB_RULE
+                ? !subRules.contains(target)
+                : mapAggregateRuleTarget(
+                        target,
+                        nodeNames: nodes,
+                        groupNames: groups,
+                        baseGroups: groups.keys.toSet(),
+                      ) ==
+                      null)
+        ? target
+        : null;
+    if (missing != null &&
+        (!hasDynamicProxyProviders || knownStaleTargets.contains(missing))) {
+      dropped.add(rule);
+      writeLog('config: drop rule with missing proxy target "$missing"');
+    } else {
+      validRules.add(rule);
+    }
+  }
+  if (dropped.isNotEmpty) rawConfig['rules'] = validRules;
+  return dropped;
+}
+
 typedef AggregateRuleProviderPathResolver =
-    Future<String?> Function(
-      String profileId,
-      Map<String, dynamic> provider,
-    );
+    Future<String?> Function(String profileId, Map<String, dynamic> provider);
 
 /// Merges member groups/rules/rule-providers into [rawConfig].
 ///
@@ -78,6 +239,9 @@ Future<AggregateMergeReport> mergeAggregateMembers(
     (rule) => ParsedRule.parseString(rule).ruleAction == RuleAction.MATCH,
   );
   final mergedRules = <String>[];
+  // Membership must not rescan growing rule lists for every member. Keep the
+  // ordered lists for output and use this set only for duplicate detection.
+  final seenRules = baseRules.toSet();
   String? fallbackMatch;
 
   for (final member in members) {
@@ -89,11 +253,17 @@ Future<AggregateMergeReport> mergeAggregateMembers(
           node['name'] as String: '[${member.alias}] ${node['name']}',
     };
     final groupMap = <String, String>{};
-    if (mergeGroups && memberGroups is List) {
+    final requiredGroups = aggregateDialerGroups(
+      member.config,
+    ).map((group) => group['name']).toSet();
+    if (memberGroups is List) {
       for (final group in memberGroups) {
         if (group is! Map || group['name'] is! String) continue;
         final original = group['name'] as String;
-        if (member.profile.groupSwitches[original] == false) continue;
+        if (!requiredGroups.contains(original) &&
+            (!mergeGroups || member.profile.groupSwitches[original] == false)) {
+          continue;
+        }
         final candidate = '[${member.alias}] $original';
         final unique = uniqueAggregateGroupName(candidate, usedGroupNames);
         if (unique != candidate) {
@@ -120,7 +290,19 @@ Future<AggregateMergeReport> mergeAggregateMembers(
           )
         : const <String, String>{};
 
-    if (mergeGroups && memberGroups is List) {
+    final mergedNodes = {
+      for (final node
+          in (rawConfig['proxies'] as List? ?? const []).whereType<Map>())
+        node['name']: node,
+    };
+    for (final node in (memberProxies as List? ?? const []).whereType<Map>()) {
+      final dialer = node['dialer-proxy'];
+      final mappedDialer = nodeMap[dialer] ?? groupMap[dialer];
+      if (mappedDialer != null) {
+        mergedNodes[nodeMap[node['name']]]?['dialer-proxy'] = mappedDialer;
+      }
+    }
+    if (memberGroups is List) {
       for (final group in memberGroups) {
         if (group is! Map || group['name'] is! String) continue;
         final mappedName = groupMap[group['name'] as String];
@@ -146,7 +328,8 @@ Future<AggregateMergeReport> mergeAggregateMembers(
               })
               .whereType<String>()
               .toList();
-          copy['proxies'] = mappedProxies.isEmpty &&
+          copy['proxies'] =
+              mappedProxies.isEmpty &&
                   (copy['use'] is! List || (copy['use'] as List).isEmpty)
               ? ['DIRECT']
               : mappedProxies;
@@ -236,8 +419,9 @@ Future<AggregateMergeReport> mergeAggregateMembers(
         subRule: subRule,
         ruleProvider: provider,
       );
-      if (!baseRules.contains(next.value) && !mergedRules.contains(next.value)) {
-        mergedRules.add(next.value);
+      final value = next.value;
+      if (seenRules.add(value)) {
+        mergedRules.add(value);
       }
     }
   }
@@ -304,10 +488,7 @@ Future<Map<String, String>> _mergeRuleProviders(
     final value = entry.value;
     if (value is! Map) continue;
     final copy = Map<String, dynamic>.from(value);
-    final resolvedPath = await resolveRuleProviderPath(
-      member.profile.id,
-      copy,
-    );
+    final resolvedPath = await resolveRuleProviderPath(member.profile.id, copy);
     if (resolvedPath == null && copy['type'] == 'file') {
       log(
         'aggregate: skip file rule-provider "${entry.key}" from ${member.profile.id}, path not found',

@@ -1,11 +1,17 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:fluxora/clash/clash.dart';
+import 'package:fluxora/common/atomic_file.dart';
+import 'package:fluxora/common/node_exclusion.dart';
 import 'package:fluxora/common/theme.dart';
+import 'package:fluxora/common/provider_script.dart';
+import 'package:fluxora/common/provider_route_nodes.dart';
+import 'package:fluxora/models/warp_config.dart';
 import 'package:fluxora/enum/enum.dart';
 import 'package:fluxora/l10n/l10n.dart';
 import 'package:fluxora/plugins/app.dart';
@@ -14,7 +20,8 @@ import 'package:fluxora/providers/providers.dart';
 import 'package:fluxora/providers/state.dart' as providers_state;
 
 import 'package:fluxora/widgets/dialog.dart';
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart' as flutter_riverpod;
@@ -25,11 +32,16 @@ import 'package:synchronized/synchronized.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'common/common.dart';
+import 'common/connection_timezone.dart';
+import 'common/quick_control_window.dart';
+import 'common/startup_cancellation.dart';
 import 'controller.dart';
 import 'manager/chain_proxy_manager.dart';
 import 'manager/warp_manager.dart';
 import 'manager/profile_chain_manager.dart';
 import 'manager/fixed_proxy_routes.dart';
+import 'manager/mesh_manager.dart';
+import 'services/mesh_config.dart';
 import 'models/models.dart';
 import 'package:fluxora/common/node_overrides.dart';
 
@@ -65,16 +77,44 @@ Uri externalControllerPanelUri(String address, String secret) {
   return endpoint.replace(fragment: setup.toString());
 }
 
+({String endpoint, String secret}) applyExternalControllerConfig(
+  Map<String, dynamic> rawConfig, {
+  required ExternalControllerStatus configured,
+  required bool forceLoopback,
+  String? sessionController,
+  String? configuredSecret,
+}) {
+  final endpoint = resolveExternalControllerValue(
+    configured: configured,
+    forceLoopback: forceLoopback,
+    sessionController: sessionController,
+  );
+  final secret = configuredSecret == null || configuredSecret.isEmpty
+      ? rawConfig['secret']?.toString() ?? ''
+      : configuredSecret;
+  rawConfig['external-controller'] = endpoint;
+  if (secret.isEmpty) {
+    rawConfig.remove('secret');
+  } else {
+    rawConfig['secret'] = secret;
+  }
+  return (endpoint: endpoint, secret: secret);
+}
+
 class GlobalState {
   static GlobalState? _instance;
   Map<CacheTag, FixedMap<String, double>> computeHeightMapCache = {};
   AggregateMergeReport? lastAggregateMergeReport;
   AggregateConfigSummary? lastAggregateConfigSummary;
   AggregateConfigDiff? lastAggregateConfigDiff;
+  String? lastGeneratedConfigProfileId;
+  ChainPolicyAliases chainPolicyAliases = {};
+  Map<String, String> injectionLabels = const {};
   final Map<String, Map<String, dynamic>> _aggregateMemberCache = {};
   bool isService = false;
   bool isExiting = false;
   bool isScreenOn = true;
+  String? androidPrivateDnsServerName;
 
   /// 重启内核时是否保持 VPN 服务在线。
   ///
@@ -87,20 +127,15 @@ class GlobalState {
 
   bool get hasConfig => _config != null;
 
-  Config get config =>
-      _config ??
-      Config(
-        themeProps: defaultThemeProps,
-        patchClashConfig: system.isAndroid
-            ? const ClashConfig(findProcessMode: FindProcessMode.always)
-            : defaultClashConfig,
-        networkProps: defaultNetworkProps.copyWith(
-          systemProxy: system.isDesktop,
-        ),
-        appSetting: defaultAppSettingProps.copyWith(
-          showStartSwitch: _isAndroidTV ?? false,
-        ),
-      );
+  Config get config => _config ?? initialConfig();
+
+  static Config initialConfig() => Config(
+    themeProps: defaultThemeProps,
+    patchClashConfig: system.isAndroid
+        ? const ClashConfig(findProcessMode: FindProcessMode.always)
+        : defaultClashConfig,
+    networkProps: defaultNetworkProps.copyWith(systemProxy: system.isDesktop),
+  );
 
   set config(Config value) => _config = value;
   late AppState appState;
@@ -275,27 +310,7 @@ class GlobalState {
     if (system.isAndroid) {
       _isAndroidTV = await app.isAndroidTV();
     }
-    config =
-        await preferences.getConfig() ??
-        Config(
-          themeProps: defaultThemeProps,
-          patchClashConfig: system.isAndroid
-              ? const ClashConfig(findProcessMode: FindProcessMode.always)
-              : defaultClashConfig,
-          networkProps: defaultNetworkProps.copyWith(
-            systemProxy: system.isDesktop,
-          ),
-          appSetting: defaultAppSettingProps.copyWith(
-            // Android TV always showed it; a phone now does too. On a phone the
-            // Hero sits at the top of the dashboard grid, but the title-bar
-            // switch stays reachable without scrolling — which is the whole
-            // point. Desktop keeps it off: it has the tray and the Hero is
-            // already prominent there.
-            showStartSwitch: defaultShowStartSwitch(
-              isAndroidTV: _isAndroidTV == true,
-            ),
-          ),
-        );
+    config = await preferences.getConfig() ?? initialConfig();
     // P1 ② — move legacy inline script content into side files before
     // anything reads it, and persist right away so the migration runs once.
     final scriptProps = await config.scriptProps.externalize();
@@ -312,6 +327,9 @@ class GlobalState {
     } catch (e) {
       commonPrint.log('Fixed proxy configuration: $e');
     }
+    // Native notification/Tile entry points also run without a Flutter view.
+    // Persist their locale before resolving "follow system" on API 33+.
+    await app.setAppLocale(config.appSetting.locale);
     final locale =
         utils.getLocaleForString(config.appSetting.locale) ??
         utils.getSystemLocale();
@@ -320,9 +338,10 @@ class GlobalState {
 
   bool get isAndroidTV => _isAndroidTV ?? false;
 
-  String get ua => config.patchClashConfig.globalUa ?? packageInfo.ua;
+  String get ua => subscriptionUserAgent(config.patchClashConfig.globalUa);
 
   Future<void> startUpdateTasks([UpdateTasks? tasks]) async {
+    if (isExiting) return;
     if (tasks != null) {
       this.tasks = tasks;
     }
@@ -337,10 +356,10 @@ class GlobalState {
   }
 
   Future<void> _runUpdateLoop(int token) async {
-    if (token != _taskLoopToken) return;
+    if (isExiting || token != _taskLoopToken) return;
     _isExecutingTasks = true;
     try {
-      await executorUpdateTask();
+      await executorUpdateTask(token);
     } finally {
       _isExecutingTasks = false;
     }
@@ -349,14 +368,15 @@ class GlobalState {
       await _runUpdateLoop(_taskLoopToken);
       return;
     }
-    if (token != _taskLoopToken) return;
+    if (isExiting || token != _taskLoopToken) return;
     timer = Timer(const Duration(seconds: 1), () {
       unawaited(_runUpdateLoop(token));
     });
   }
 
-  Future<void> executorUpdateTask() async {
+  Future<void> executorUpdateTask(int token) async {
     for (final task in tasks) {
+      if (isExiting || token != _taskLoopToken) break;
       try {
         await task();
       } catch (e) {
@@ -373,11 +393,24 @@ class GlobalState {
     timer = null;
   }
 
+  int _foregroundRevision = 0;
+
   Future<void> handleBackground() async {
+    if (isExiting) {
+      animationEnabled.value = false;
+      stopUpdateTasks();
+      dashboardRefreshManager.stop();
+      _backgroundCleanupTimer?.cancel();
+      _backgroundCleanupTimer = null;
+      return;
+    }
     if (system.isDesktop) {
+      final revision = _foregroundRevision;
       final isMinimized = await window?.isMinimized ?? false;
       final isVisible = await window?.isVisible ?? true;
-      if (!isMinimized && isVisible) {
+      if (revision != _foregroundRevision ||
+          quickControlWindow.active ||
+          (!isMinimized && isVisible)) {
         return;
       }
       animationEnabled.value = false;
@@ -400,6 +433,8 @@ class GlobalState {
   }
 
   void handleForeground() {
+    if (isExiting) return;
+    _foregroundRevision++;
     if (system.isDesktop) {
       animationEnabled.value = true;
     }
@@ -412,26 +447,67 @@ class GlobalState {
     _syncVpnState();
   }
 
+  Future<void> syncVpnState() => _syncVpnState();
+
   @visibleForTesting
   Future<void> testSyncVpnState() => _syncVpnState();
 
+  int _vpnSyncGeneration = 0;
+
   Future<void> _syncVpnState() async {
     if (!system.isAndroid) return;
+    final generation = ++_vpnSyncGeneration;
+    final previousStart = startTime;
+    final controller = _appController;
+    bool current() =>
+        !isExiting &&
+        generation == _vpnSyncGeneration &&
+        startTime == previousStart &&
+        (controller == null ||
+            (controller.context.mounted &&
+                controller.ref.read(connectionTargetProvider) == null &&
+                !controller.ref.read(isRestartingCoreProvider)));
+    void publish(int? elapsed) {
+      if (controller != null) {
+        controller.ref.read(runTimeProvider.notifier).value = elapsed;
+      } else {
+        appState = appState.copyWith(runTime: elapsed);
+      }
+    }
+
     try {
-      final actuallyRunning = await service?.getStatus() ?? false;
+      if (!current()) return;
+      final actuallyRunning =
+          await service?.getStatus().timeout(const Duration(seconds: 3)) ??
+          false;
+      if (!current()) return;
       final flutterState = appState.runTime != null;
 
       if (actuallyRunning && !flutterState) {
-        await updateStartTime();
-        if (startTime != null) {
-          appState = appState.copyWith(runTime: 0);
-          if (hasAppController) {
-            await startUpdateTasks([appController.updateTraffic]);
-          }
+        final observed = await readStartTime().timeout(
+          const Duration(seconds: 3),
+        );
+        if (!current()) return;
+        startTime = observed ?? previousStart ?? DateTime.now();
+        publish(0);
+        if (controller != null) {
+          unawaited(
+            startUpdateTasks([
+              controller.updateRunTime,
+              controller.updateTraffic,
+            ]),
+          );
         }
-      } else if (!actuallyRunning && flutterState) {
-        appState = appState.copyWith(runTime: null);
+      } else if (!actuallyRunning) {
+        stopUpdateTasks();
         startTime = null;
+        publish(null);
+        if (controller != null) {
+          controller.ref.read(connectionCheckProvider.notifier).state =
+              ConnectionCheck.untested;
+          controller.ref.read(trafficsProvider.notifier).clear();
+          controller.ref.read(totalTrafficProvider.notifier).value = Traffic();
+        }
       }
     } catch (e) {
       commonPrint.log('Sync VPN state error: $e');
@@ -439,13 +515,12 @@ class GlobalState {
   }
 
   Future<void> resumeForegroundUpdates() async {
+    if (isExiting) return;
     dashboardRefreshManager.start();
     if (!isStart) {
       return;
     }
 
-    await appController.updateRunTime();
-    await appController.updateTraffic();
     await startUpdateTasks([
       appController.updateRunTime,
       appController.updateTraffic,
@@ -478,25 +553,32 @@ class GlobalState {
     await clashCore.requestGc();
   }
 
-  Future<void> handleStart([
+  Future<void> handleStart({
     UpdateTasks? tasks,
     bool includeVpnService = true,
     Completer<void>? cancellation,
-  ]) async {
+    Duration vpnStartTimeout = Service.defaultVpnStartTimeout,
+  }) async {
     final nativeService = includeVpnService ? service : null;
+    _vpnSyncGeneration++;
+    checkStartupCancellation(cancellation);
     try {
       final started = system.isAndroid && isService
           ? await clashLibHandler?.startListener()
           : await clashCore.startListener();
       if (started != true) throw StateError(appLocalizations.checkError);
+      checkStartupCancellation(cancellation);
       if (nativeService != null &&
-          !await nativeService.waitForVpnStart(cancellation: cancellation?.future)) {
+          !await nativeService.waitForVpnStart(
+            timeout: vpnStartTimeout,
+            cancellation: cancellation?.future,
+          )) {
         if (cancellation?.isCompleted == true) {
-          await handleStop(includeVpnService);
-          return;
+          throw const StartupCancelled();
         }
         throw StateError(appLocalizations.networkErrorRetryLater);
       }
+      checkStartupCancellation(cancellation);
     } catch (error) {
       try {
         await handleStop(includeVpnService);
@@ -542,12 +624,11 @@ class GlobalState {
   DateTime? testStartTimeOverride;
 
   Future updateStartTime() async {
-    if (testStartTimeOverride != null) {
-      startTime = testStartTimeOverride;
-      return;
-    }
-    startTime = await clashLib?.getRunTime();
+    startTime = await readStartTime();
   }
+
+  Future<DateTime?> readStartTime() async =>
+      testStartTimeOverride ?? await clashLib?.getRunTime();
 
   void updateWakelockState(bool enabled) {
     if (_appController != null) {
@@ -573,26 +654,38 @@ class GlobalState {
       await service?.getStatus() ?? false;
 
   Future handleStop([bool includeVpnService = true]) async {
-    startTime = null;
+    _vpnSyncGeneration++;
     stopUpdateTasks();
     try {
-      if (system.isAndroid && isService) {
-        await clashLibHandler?.stopListener();
+      if (system.isAndroid) {
+        await Service().stopCoreAndVpn(
+          stopListener: () async {
+            if (isService) {
+              if (await clashLibHandler?.stopListener() != true) {
+                throw StateError('Core did not acknowledge listener shutdown');
+              }
+            } else {
+              await clashCore.stopListener();
+            }
+          },
+          includeVpnService: includeVpnService,
+        );
       } else {
         await clashCore.stopListener();
       }
     } finally {
+      stopUpdateTasks();
+      // These flags authorize recovery after an abnormal exit; they are not
+      // proof of cleanup. A stop request must revoke that intent even when
+      // cleanup fails, while startTime below remains available for a retry.
       if (includeVpnService) {
-        try {
-          await service?.stopVpn();
-        } finally {
-          final prefs = await preferences.sharedPreferencesCompleter.future;
-          await prefs?.setBool('is_vpn_running', false);
-          if (system.isDesktop) await prefs?.setBool('is_tun_running', false);
-        }
+        final prefs = await preferences.sharedPreferencesCompleter.future;
+        await prefs?.setBool('is_vpn_running', false);
+        if (system.isDesktop) await prefs?.setBool('is_tun_running', false);
       }
     }
-    stopUpdateTasks();
+    // An unacknowledged stop must retain its session so the UI can retry.
+    startTime = null;
   }
 
   Future<bool?> showMessage({
@@ -660,13 +753,12 @@ class GlobalState {
       pageBuilder: (context, animation, secondaryAnimation) => child,
       transitionBuilder: (context, animation, secondaryAnimation, child) {
         // Keep the liquid backdrop out of the fade's intermediate opacity layer.
-        if (liquid || FluxoraMotion.ofContext(context).reduceMotion) return child;
+        if (liquid || FluxoraMotion.ofContext(context).reduceMotion) {
+          return child;
+        }
         final curved = animation.drive(CurveTween(curve: FluxoraMotion.enter));
         return RepaintBoundary(
-          child: FadeTransition(
-            opacity: curved,
-            child: child,
-          ),
+          child: FadeTransition(opacity: curved, child: child),
         );
       },
     );
@@ -808,15 +900,55 @@ class GlobalState {
   Future<SetupParams> getSetupParams({
     required ClashConfig pathConfig,
     Profile? profile,
+    bool preferCachedProviderNodes = false,
+    Completer<void>? cancellation,
+    bool? overrideDns,
+    bool validateBeforeWrite = false,
   }) async {
-    final target = profile ?? config.currentProfile;
-    var selectedMap = target?.selectedMap ?? const <String, String>{};
+    final setupTimer = preferCachedProviderNodes
+        ? (Stopwatch()..start())
+        : null;
+    final config = this.config;
+    final sourceProfile = profile ?? config.currentProfile;
+    final sourceProfileId = sourceProfile?.id;
+    var selectedMap = Map<String, String>.of(sourceProfile?.selectedMap ?? {});
+    final aliases = <String, ({String source, Map<String, String> members})>{};
+    final labels = <String, String>{};
     final clashConfig = await patchRawConfig(
       patchConfig: pathConfig,
-      profile: target,
-      onSelectionRemapped: (selection) => selectedMap = selection,
+      profile: sourceProfile,
+      onSelectionRemapped: (selection) => selectedMap = Map.of(selection),
+      policyAliases: aliases,
+      aggregateLabels: labels,
+      rethrowScriptErrors: true,
+      preferCachedProviderNodes: preferCachedProviderNodes,
+      cancellation: cancellation,
+      overrideDns: overrideDns,
     );
+    checkStartupCancellation(cancellation);
+    if (validateBeforeWrite) {
+      final error = await clashCore.validateConfig(
+        await encodeYamlTask(clashConfig),
+      );
+      if (error.isNotEmpty) throw FormatException(error);
+      checkStartupCancellation(cancellation);
+    }
     await _writeRunningConfig(clashConfig);
+    final aggregate = config.aggregateForProfile(sourceProfileId);
+    if (aggregate?.profileId case final id?) {
+      await _writeRunningConfig(
+        clashConfig,
+        path: await appPath.getProfilePath(id),
+      );
+    }
+    if (setupTimer != null) {
+      commonPrint.log(
+        '[Startup] prepareConfig=${setupTimer.elapsedMilliseconds}ms',
+      );
+    }
+    lastGeneratedConfigProfileId = sourceProfileId;
+    chainPolicyAliases = aliases;
+    injectionLabels = labels;
     return SetupParams(
       selectedMap: selectedMap,
       testUrl: config.appSetting.testUrl,
@@ -824,54 +956,84 @@ class GlobalState {
     );
   }
 
-  Future<void> _writeRunningConfig(Map<String, dynamic> clashConfig) async {
+  Future<void> _writeRunningConfig(
+    Map<String, dynamic> clashConfig, {
+    String? path,
+  }) async {
     final content = await encodeCompactYamlTask(clashConfig);
-    final configPath = await appPath.configFilePath;
-    final tempFile = File('$configPath.tmp');
-    await tempFile.writeAsString(content, flush: true);
-    try {
-      await tempFile.rename(configPath);
-    } catch (_) {
-      final targetFile = File(configPath);
-      if (await targetFile.exists()) {
-        await targetFile.delete();
-      }
-      await tempFile.rename(configPath);
-    }
+    final configPath = path ?? await appPath.configFilePath;
+    await writeTextAtomically(File(configPath), content, ownerOnly: true);
   }
 
   Future<Map<String, dynamic>> patchRawConfig({
     required ClashConfig patchConfig,
     Profile? profile,
-    void Function(SelectedMap)? onSelectionRemapped,
+    void Function(Map<String, String>)? onSelectionRemapped,
+    ChainPolicyAliases? policyAliases,
+    Map<String, String>? aggregateLabels,
+    bool rethrowScriptErrors = false,
+    bool preferCachedProviderNodes = false,
+    Completer<void>? cancellation,
+    bool? overrideDns,
+    bool includeMesh = true,
+    bool forInjectionPicker = false,
   }) async {
+    final selectedId = profile?.id ?? this.config.currentProfileId;
+    final aggregate = this.config.aggregateForProfile(selectedId);
+    final config = this.config.copyWith(
+      currentProfileId: selectedId,
+      currentAggregateId: aggregate?.id,
+    );
     final targetProfile = profile ?? config.currentProfile;
     if (targetProfile == null) {
       return <String, dynamic>{};
     }
     final profileId = targetProfile.id;
-    lastAggregateMergeReport = null;
-    final configMap = await getProfileConfig(profileId);
+    final labels = aggregateLabels ?? <String, String>{};
+    if (!forInjectionPicker) lastAggregateMergeReport = null;
+    final configMap = await awaitStartupRead(
+      getProfileConfig(profileId),
+      cancellation,
+    );
     final scriptConfigured =
         config.scriptProps.currentScript != null &&
         targetProfile.useScriptOverride;
     final postMergeScript =
-        (config.effectiveAggregateMode == AggregateMode.full ||
-            config.effectiveAggregateMode == AggregateMode.custom) &&
-        config.effectiveScriptTiming == AggregateScriptTiming.after &&
+        (aggregate != null ||
+            (config.aggregates.isEmpty &&
+                config.profiles.any(
+                  (p) => p.joinAggregate && p.id != profileId,
+                ))) &&
         scriptConfigured;
     var rawConfig = postMergeScript
         ? configMap
-        : await handleEvaluate(configMap, profile: targetProfile);
+        : await awaitStartupRead(
+            handleEvaluate(
+              configMap,
+              profile: targetProfile,
+              rethrowScriptErrors: rethrowScriptErrors,
+              preferCachedProviderNodes: preferCachedProviderNodes,
+              cancellation: cancellation,
+            ),
+            cancellation,
+          );
     var aggregateProxies = const <String, Map<String, dynamic>>{};
     if (postMergeScript) {
       // Merge first so the script sees every aggregate node and can generate
       // groups/rules that cover them. App-level settings are applied below and
       // therefore still win over anything the script writes.
-      aggregateProxies = await _injectAggregateProviders(
-        rawConfig,
-        targetProfile.id,
-        applyMemberTransforms: false,
+      aggregateProxies = await awaitStartupRead(
+        _injectAggregateProviders(
+          rawConfig,
+          aggregate?.baseProfileId ?? targetProfile.id,
+          applyMemberTransforms: false,
+          labels: labels,
+          forInjectionPicker: forInjectionPicker,
+          settings: config,
+          preferCachedProviderNodes: preferCachedProviderNodes,
+          cancellation: cancellation,
+        ),
+        cancellation,
       );
       final beforeProxies = rawConfig['proxies'];
       final beforeGroups = rawConfig['proxy-groups'];
@@ -881,7 +1043,16 @@ class GlobalState {
         'groups=${beforeGroups is List ? beforeGroups.length : 0}, '
         'rules=${beforeRules is List ? beforeRules.length : 0}',
       );
-      rawConfig = await handleEvaluate(rawConfig, profile: targetProfile);
+      rawConfig = await awaitStartupRead(
+        handleEvaluate(
+          rawConfig,
+          profile: targetProfile,
+          rethrowScriptErrors: rethrowScriptErrors,
+          preferCachedProviderNodes: preferCachedProviderNodes,
+          cancellation: cancellation,
+        ),
+        cancellation,
+      );
       final afterProxies = rawConfig['proxies'];
       final afterGroups = rawConfig['proxy-groups'];
       final afterRules = rawConfig['rules'];
@@ -889,6 +1060,14 @@ class GlobalState {
         'aggregate script output: nodes=${afterProxies is List ? afterProxies.length : 0}, '
         'groups=${afterGroups is List ? afterGroups.length : 0}, '
         'rules=${afterRules is List ? afterRules.length : 0}',
+      );
+    }
+    final normalizedNames = normalizeDuplicateProxyNamesInConfig(rawConfig);
+    rawConfig = normalizedNames.config;
+    if (normalizedNames.renamedCount > 0) {
+      commonPrint.log(
+        '[Config] assigned unique names to '
+        '${normalizedNames.renamedCount} duplicate proxy nodes',
       );
     }
     final originalProxyGroups = rawConfig['proxy-groups'];
@@ -909,46 +1088,37 @@ class GlobalState {
             config.networkProps.realBypassPrivateRouteAddress,
       ),
     );
-    // 通知栏切换卡片走的是内核的 HTTP 接口，控制器必须是开着的。用户关掉
-    // 「外部控制器」时仍然绑到本机回环地址：只有本机进程能访问，和"对局域网
-    // 开放"是两件事，后者才由 allowLan 控制。
-    // 卡片功能依赖内核 HTTP 接口；用户可以在设置里关掉这个强制开启。
+    // allow-lan 只控制代理入口。回环控制器是独立设置。
     //
     // 这里必须能容忍"读不到"：没有 SharedPreferences 插件时（单元测试、
     // 早期启动）那个 future 永远不会完成，一旦无条件 await，配置生成就会
     // 卡死在这一行，appState 也永远赋不上值。
     var forceLoopback = true;
     try {
-      final prefs = await Preferences().sharedPreferencesCompleter.future
-          .timeout(const Duration(milliseconds: 300), onTimeout: () => null);
-      forceLoopback = prefs?.getBool('force_loopback_controller') ?? true;
+      if (!forInjectionPicker) {
+        final prefs = await Preferences().sharedPreferencesCompleter.future
+            .timeout(const Duration(milliseconds: 300), onTimeout: () => null);
+        forceLoopback = prefs?.getBool('force_loopback_controller') ?? true;
+      }
     } catch (e) {
       commonPrint.log('read force_loopback_controller failed: $e');
     }
     // 用会话里实际生效的地址：控制器端口被占用时会被避让到别的端口，这里
     // 若还写配置里的 9090，内核监听的和 App/通知栏卡片连的就不是同一个端口。
-    final controllerValue = resolveExternalControllerValue(
+    final controller = applyExternalControllerConfig(
+      rawConfig,
       configured: realPatchConfig.externalController,
       forceLoopback: forceLoopback,
       sessionController: sessionExternalController,
-      allowLan: realPatchConfig.allowLan,
+      configuredSecret: realPatchConfig.secret,
     );
-    rawConfig['external-controller'] = controllerValue;
-    {
-      final secret = realPatchConfig.secret;
-      if (secret != null && secret.isNotEmpty) {
-        rawConfig['secret'] = secret;
-      }
-      // 通知栏切换卡片是原生 Activity，它不跑 Flutter，拿不到这份配置。
-      // 把地址和密钥写进 SharedPreferences，原生侧直接读。
-      unawaited(
-        _persistCoreEndpoint(
-          rawConfig['external-controller']?.toString(),
-          realPatchConfig.secret,
-        ),
-      );
+    // Keep the controller on its configured/session endpoint. `allow-lan`
+    // controls proxy listeners and must not expose the management API.
+    if (!forInjectionPicker) {
+      unawaited(_persistCoreEndpoint(controller.endpoint, controller.secret));
+      unawaited(_persistSwitchCardPreferences());
+      rawConfig['external-ui'] = await optionalResources.prepareDashboardPath();
     }
-    rawConfig['external-ui'] = await appPath.uiPath;
     rawConfig['external-ui-url'] =
         'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip';
     rawConfig.remove('external-ui-name');
@@ -1033,7 +1203,7 @@ class GlobalState {
       }
     }
 
-    if (rawConfig['rule-providers'] != null) {
+    if (!forInjectionPicker && rawConfig['rule-providers'] != null) {
       final ruleProviders = rawConfig['rule-providers'] as Map;
       for (final key in ruleProviders.keys) {
         final ruleProvider = ruleProviders[key];
@@ -1041,10 +1211,13 @@ class GlobalState {
           continue;
         }
         if (ruleProvider['url'] != null) {
-          ruleProvider['path'] = await appPath.getProvidersFilePath(
-            targetProfile.id,
-            'rules',
-            ruleProvider['url'],
+          ruleProvider['path'] = await awaitStartupRead(
+            prepareRuleProviderCache(
+              targetProfile.id,
+              ruleProvider,
+              userAgent: realPatchConfig.globalUa,
+            ),
+            cancellation,
           );
         }
       }
@@ -1057,7 +1230,7 @@ class GlobalState {
       rawConfig['profile']['store-fake-ip'] = true;
     }
     rawConfig['geox-url'] = realPatchConfig.geoXUrl.toJson();
-    rawConfig['global-ua'] = realPatchConfig.globalUa;
+    rawConfig['global-ua'] = subscriptionUserAgent(realPatchConfig.globalUa);
     if (rawConfig['hosts'] == null) {
       rawConfig['hosts'] = <String, dynamic>{};
     }
@@ -1074,38 +1247,31 @@ class GlobalState {
       rawConfig['dns'] = <String, dynamic>{};
     }
     final isEnableDns = rawConfig['dns']['enable'] == true;
-    final overrideDns = globalState.config.overrideDns;
+    overrideDns ??= globalState.config.overrideDns;
     if (overrideDns || !isEnableDns) {
       final originalDns = rawConfig['dns'] is Map
           ? (rawConfig['dns'] as Map).cast<String, dynamic>()
           : null;
-      final originalHosts = rawConfig['hosts'] is Map
-          ? (rawConfig['hosts'] as Map).cast<String, dynamic>()
-          : null;
-      final dns = switch (!isEnableDns) {
-        true => realPatchConfig.dns.copyWith(
-          nameserver: [...realPatchConfig.dns.nameserver, 'system://'],
-        ),
-        false => realPatchConfig.dns,
-      };
-      rawConfig['dns'] = dns.toJson();
-      rawConfig['dns']['nameserver-policy'] = <String, dynamic>{};
-      for (final entry in dns.nameserverPolicy.entries) {
-        rawConfig['dns']['nameserver-policy'][entry.key] =
-            entry.value.splitByMultipleSeparators;
-      }
+      // A TUN still needs a DNS handler when the subscription omits DNS.
+      // Keep that system-resolver mode separate from the user's DNS override.
+      final dns = overrideDns
+          ? realPatchConfig.dns
+          : const Dns(
+              enhancedMode: DnsMode.redirHost,
+              nameserver: ['system'],
+              defaultNameserver: ['system'],
+              proxyServerNameserver: ['system'],
+              nameserverPolicy: {},
+              fakeIpFilter: [],
+            );
+      rawConfig['dns'] = dns.toCoreJson();
       applyDnsNodeOverride(
         rawConfig,
         originalDns: originalDns,
-        originalHosts: originalHosts,
+        keepSubscriptionPublicNodeResolvers: !overrideDns,
+        preserveConfiguredResolvers:
+            overrideDns && dns.configurationVersion >= 1,
       );
-    }
-
-    if (rawConfig['dns'] != null &&
-        rawConfig['dns']['fallback-filter'] != null) {
-      if (rawConfig['dns']['fallback-filter'] is Map) {
-        (rawConfig['dns']['fallback-filter'] as Map).remove('geosite');
-      }
     }
 
     if (system.isAndroid && rawConfig['dns']['listen'] != null) {
@@ -1128,6 +1294,19 @@ class GlobalState {
         rawConfig['dns']['listen'] =
             '127.0.0.1${listen.substring('0.0.0.0'.length)}';
       }
+    }
+
+    String? privateDnsHost;
+    if (system.isAndroid && !forInjectionPicker) {
+      final privateDnsServerName = await awaitStartupRead(
+        utils.requireAndroidPrivateDnsServerName(),
+        cancellation,
+      );
+      if (privateDnsServerName.isNotEmpty &&
+          normalizeAndroidPrivateDnsHost(privateDnsServerName) == null) {
+        throw const FormatException('Invalid Android Private DNS hostname');
+      }
+      privateDnsHost = privateDnsServerName;
     }
 
     if (rawConfig['ntp'] == null) {
@@ -1169,75 +1348,12 @@ class GlobalState {
       rawConfig['experimental'] = experimental.toJson();
     }
 
-    final nodeExcludeFilter = globalState.config.nodeExcludeFilter;
+    applyNodeExclusion(rawConfig, globalState.config.nodeExcludeFilter);
     final healthCheckTimeout = globalState.config.healthCheckTimeout;
-    if ((nodeExcludeFilter.isNotEmpty || healthCheckTimeout != 5000) &&
-        rawConfig['proxy-groups'] is List) {
-      RegExp? filterRegex;
-      if (nodeExcludeFilter.isNotEmpty) {
-        try {
-          filterRegex = RegExp(nodeExcludeFilter);
-        } catch (_) {}
-      }
-
-      final proxyGroups = rawConfig['proxy-groups'] as List;
-
-      final Set<String> protectedNames = {
-        'DIRECT',
-        'REJECT',
-        'REJECT-DROP',
-        'COMPATIBLE',
-        'PASS',
-      };
-      for (final g in proxyGroups) {
-        if (g is Map && g['name'] is String) {
-          protectedNames.add(g['name'] as String);
-        }
-      }
-
-      for (final group in proxyGroups) {
-        if (group is! Map) continue;
-
-        if (filterRegex != null && group['use'] != null) {
-          final existing = group['exclude-filter'];
-          if (existing is String && existing.isNotEmpty) {
-            group['exclude-filter'] = '$existing|$nodeExcludeFilter';
-          } else {
-            group['exclude-filter'] = nodeExcludeFilter;
-          }
-        }
-
-        if (filterRegex != null && group['proxies'] is List) {
-          final proxiesList = group['proxies'] as List;
-          final filtered = proxiesList.where((item) {
-            if (item is! String || protectedNames.contains(item)) return true;
-            return !filterRegex!.hasMatch(item);
-          }).toList();
-
-          if (filtered.isEmpty &&
-              (group['use'] == null ||
-                  (group['use'] is List && group['use'].isEmpty))) {
-            filtered.add('DIRECT');
-          }
-          group['proxies'] = filtered;
-        }
-
-        if (healthCheckTimeout != 5000) {
-          group['timeout'] ??= healthCheckTimeout;
-        }
-      }
-
-      if (filterRegex != null && rawConfig['proxy-providers'] is Map) {
-        final proxyProviders = rawConfig['proxy-providers'] as Map;
-        for (final provider in proxyProviders.values) {
-          if (provider is! Map) continue;
-          final existing = provider['exclude-filter'];
-          if (existing is String && existing.isNotEmpty) {
-            provider['exclude-filter'] = '$existing|$nodeExcludeFilter';
-          } else {
-            provider['exclude-filter'] = nodeExcludeFilter;
-          }
-        }
+    if (healthCheckTimeout != 5000 && rawConfig['proxy-groups'] is List) {
+      for (final group
+          in (rawConfig['proxy-groups'] as List).whereType<Map>()) {
+        group['timeout'] ??= healthCheckTimeout;
       }
     }
 
@@ -1295,12 +1411,13 @@ class GlobalState {
                   utils.getSystemLocale())
               .languageCode ==
           'ru';
-      final quicRules = config.vpnProps.excludeChina && !isRussian
-          ? [
-              'AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((OR,((GEOSITE,geolocation-cn),(GEOIP,CN,no-resolve)))))),REJECT',
-            ]
-          : ['AND,((NETWORK,UDP),(DST-PORT,443)),REJECT'];
-      rules = [...quicRules, ...rules];
+      rules = [
+        ...buildQuicDisableRules(
+          excludeChina: config.vpnProps.excludeChina,
+          isRussian: isRussian,
+        ),
+        ...rules,
+      ];
     }
 
     if (rawConfig['proxy-groups'] == null && originalProxyGroups != null) {
@@ -1387,15 +1504,25 @@ class GlobalState {
     // Post-merge script mode already injected and scripted the aggregate above;
     // doing it again here would duplicate nodes/groups.
     if (!postMergeScript) {
-      aggregateProxies = await _injectAggregateProviders(
-        rawConfig,
-        targetProfile.id,
+      aggregateProxies = await awaitStartupRead(
+        _injectAggregateProviders(
+          rawConfig,
+          aggregate?.baseProfileId ?? targetProfile.id,
+          labels: labels,
+          forInjectionPicker: forInjectionPicker,
+          settings: config,
+          preferCachedProviderNodes: preferCachedProviderNodes,
+          cancellation: cancellation,
+        ),
+        cancellation,
       );
     }
 
     // Aggregate-level override runs after merge and after the optional
     // post-merge script, so it is the final say on rules.
-    final aggregateOverride = config.effectiveAggregateOverride;
+    final aggregateOverride = aggregate == null && config.aggregates.isNotEmpty
+        ? const OverrideData()
+        : config.effectiveAggregateOverride;
     if (aggregateOverride.enable) {
       final currentRules = rawConfig['rules'] is List
           ? (rawConfig['rules'] as List).whereType<String>().toList()
@@ -1406,25 +1533,130 @@ class GlobalState {
           : [...aggregateOverride.runningRule, ...currentRules];
     }
 
+    // Repair older node imports before chain/WARP transforms consume the groups.
+    if (ensureDefaultProxyTarget(rawConfig)) {
+      commonPrint.log('config: restored missing default PROXY selector');
+    }
+
+    // The picker needs the subscription's final groups, before any generated
+    // exits or provider bindings. A stale dialer must not block this preview.
+    if (forInjectionPicker) {
+      checkStartupCancellation(cancellation);
+      return {
+        for (final key in ['proxy-groups', 'proxies', 'proxy-providers'])
+          if (rawConfig.containsKey(key)) key: rawConfig[key],
+      };
+    }
+
     // Apply chain proxy configuration if enabled (including WebRTC leak prevention rules)
+    final chain = chainProxyManager.config;
+    final warp = warpManager.config;
+    final chainTwoHop =
+        chain.hopMode == ChainHopMode.twoHop &&
+        chain.hop2Node.trim().isNotEmpty;
+    final chainThreeHop =
+        chain.hopMode == ChainHopMode.threeHop &&
+        chain.hop2Node.trim().isNotEmpty &&
+        chain.hop3Node.trim().isNotEmpty;
+    final chainHasLanding = chain.landingProxies.any(
+      (landing) => landing.enable,
+    );
+    await awaitStartupRead(
+      bindProviderRouteNodes(
+        rawConfig,
+        [
+          if (chain.enable && (chainTwoHop || chainThreeHop || chainHasLanding))
+            ...[
+              ...chain.effectiveFrontHops,
+              if (chainTwoHop || chainThreeHop) chain.hop2Node,
+              if (chainThreeHop) chain.hop3Node,
+            ].where(
+              (name) => !chain.landingProxies.any(
+                (landing) => landing.enable && landing.name == name,
+              ),
+            ),
+          if (warp.enable &&
+              warp.privateKey.trim().isNotEmpty &&
+              warp.routingMode == WarpRoutingMode.warpOverProxy)
+            warp.defaultDialerProxy,
+        ],
+        (definition) => awaitStartupRead(
+          ClashCore.readProviderNodes(
+            definition,
+            preferCache: preferCachedProviderNodes,
+          ),
+          cancellation,
+        ),
+      ),
+      cancellation,
+    );
     chainProxyManager.applyToClashConfig(
       rawConfig,
+      profileId: profileId,
+      injectionLabels: labels,
       extraProxyConfigs: aggregateProxies,
+      selectedMap: targetProfile.selectedMap,
+      policyAliases: policyAliases,
     );
 
     // Apply Cloudflare WARP on Proxy configuration if enabled (including Google anti-redirect & AI unlock rules)
-    warpManager.applyToClashConfig(rawConfig);
+    warpManager.applyToClashConfig(
+      rawConfig,
+      profileId: profileId,
+      injectionLabels: labels,
+      protectedRuleCount: chainProxyManager.config.webRtcProtectionRuleCount,
+    );
 
     // 旧的两槽位链路（profile_chain_dialog）仍然保留，但它会把**所有**节点的
     // dialer-proxy 改成 preProxy。新链路系统已经写好了 dialer-proxy，这里再跑
     // 一遍会把结果整个覆盖掉——两套都开时，以新系统为准。
     if (!chainProxyManager.config.enable) {
-      profileChainManager.applyToClashConfig(rawConfig, targetProfile.id);
+      profileChainManager.applyToClashConfig(
+        rawConfig,
+        targetProfile.id,
+        warp: warpManager.config,
+        selectedMap: targetProfile.selectedMap,
+        policyAliases: policyAliases,
+      );
+    }
+
+    if (includeMesh) {
+      await awaitStartupRead(meshManager.init(), cancellation);
+      await awaitStartupRead(
+        applyMeshConfig(
+          rawConfig,
+          meshManager.nodes,
+          targetProfile.id,
+          (definition) => ClashCore.readProviderNodes(
+            definition,
+            preferCache: preferCachedProviderNodes,
+          ),
+        ),
+        cancellation,
+      );
+    }
+
+    if (system.isAndroid) {
+      rawConfig['fluxora-android-private-dns'] = {
+        'server-name': privateDnsHost ?? '',
+        'dns': Map<String, dynamic>.from(rawConfig['dns'] as Map? ?? const {}),
+        'rules': List<dynamic>.from(rawConfig['rules'] as List? ?? const []),
+      };
+      // Apply after scripts, DNS overrides, aggregation, Chain and WARP so
+      // their resolver policies cannot silently bypass the system provider.
+      applyAndroidPrivateDnsServer(rawConfig, privateDnsHost ?? '');
+      applyPrivateDnsBypass(rawConfig, privateDnsHost);
+      applyAndroidPrivateDnsRules(rawConfig, privateDnsHost);
+    } else {
+      // Runtime Android metadata is app-owned, including when a generated
+      // Android config was imported on a desktop.
+      rawConfig.remove('fluxora-android-private-dns');
     }
 
     // Scripts may rename aggregate nodes (for example, adding a region flag).
     // Keep a best-effort selection mapping so the user does not have to pick the
     // same node again after a config apply.
+    checkStartupCancellation(cancellation);
     final finalProxies = rawConfig['proxies'];
     final finalNames = finalProxies is List
         ? finalProxies
@@ -1437,6 +1669,7 @@ class GlobalState {
       targetProfile.selectedMap,
       finalNames,
     );
+    onSelectionRemapped?.call(remappedSelection);
     var selectionChanged = false;
     for (final entry in remappedSelection.entries) {
       if (targetProfile.selectedMap[entry.key] != entry.value) {
@@ -1449,11 +1682,26 @@ class GlobalState {
       final remappedProfile = targetProfile.copyWith(
         selectedMap: remappedSelection,
       );
-      Future.microtask(() {
-        if (globalState.config.currentProfileId == targetProfile.id) {
-          globalState.appController.setProfile(remappedProfile);
-        }
-      });
+      if (isService) {
+        // Quick-start parameters need this selection without a UI controller
+        // or a stale whole-config write from the service isolate.
+        this.config = this.config.copyWith(
+          profiles: [
+            for (final profile in this.config.profiles)
+              if (profile.id == remappedProfile.id)
+                remappedProfile
+              else
+                profile,
+          ],
+        );
+      } else {
+        Future.microtask(() {
+          if (cancellation?.isCompleted != true &&
+              globalState.config.currentProfileId == targetProfile.id) {
+            globalState.appController.setProfile(remappedProfile);
+          }
+        });
+      }
     }
 
     await fixedProxyRoutes.apply(rawConfig);
@@ -1463,94 +1711,75 @@ class GlobalState {
         : AggregateConfigDiff.between(lastAggregateConfigSummary!, summary);
     lastAggregateConfigSummary = summary;
 
+    await awaitStartupRead(
+      optionalResources.prepareForConfig(rawConfig),
+      cancellation,
+    );
     return rawConfig;
   }
 
-  /// Writes the script/override-evaluated nodes of an aggregate member.
-  ///
-  /// `proxy-providers` with `type: file` loads the file directly, so pointing
-  /// it at the original subscription would silently discard script changes and
-  /// local node edits. This derived file is what the kernel actually loads.
-  Future<String> _writeAggregateProviderFile(
-    String profileId,
-    List nodes,
-    String alias,
-  ) async {
-    final nodeNames = {
-      for (final node in nodes)
-        if (node is Map && node['name'] is String) node['name'] as String,
-    };
-    final seenNames = <String>{};
-    final proxies = <Map<String, dynamic>>[];
-    for (final node in nodes.whereType<Map>()) {
-      if (node['name'] == null) continue;
-      final name = node['name'] as String;
-      if (!seenNames.add(name)) {
-        commonPrint.log(
-          'aggregate: drop duplicate node "$name" from $profileId',
-        );
-        continue;
-      }
-      final copy = Map<String, dynamic>.from(node);
-      copy['name'] = '[$alias] $name';
-      final dialer = copy['dialer-proxy'];
-      if (dialer is String && nodeNames.contains(dialer)) {
-        copy['dialer-proxy'] = '[$alias] $dialer';
-      }
-      proxies.add(copy);
-    }
-    if (proxies.isEmpty) {
-      throw StateError('aggregate member has no usable proxies');
-    }
-    final file = File(
-      await appPath.getProvidersDirPath(
-        profileId,
-        children: ['aggregate_nodes.yaml'],
-      ),
-    );
-    await file.parent.create(recursive: true);
-    final content = await encodeYamlTask({'proxies': proxies});
-    await file.writeAsString(content, flush: true);
-    return file.path;
-  }
-
-  /// 把其它勾选了「参与聚合」的订阅注入成 `proxy-providers`。
-  ///
-  /// 用 `type: file` 指向订阅已经下载好的本地缓存，而不是 `type: http` 重新
-  /// 拉一遍：内核本来就要读这个文件，网络和解析都是白付的。
-  ///
-  /// 重名交给内核的 `override.additional-prefix`，我们不自己改名——那等于把
-  /// 内核已经做好的事再做一遍，还得先算出全集冲突。
+  /// Merge evaluated member nodes into a derived configuration. Source
+  /// subscriptions stay independent and aliases keep their node names unique.
   Future<Map<String, Map<String, dynamic>>> _injectAggregateProviders(
     Map<String, dynamic> rawConfig,
     String currentProfileId, {
+    required Map<String, String> labels,
     bool applyMemberTransforms = true,
+    bool forInjectionPicker = false,
+    Config? settings,
+    bool preferCachedProviderNodes = false,
+    Completer<void>? cancellation,
   }) async {
+    final config = settings ?? this.config;
     final activeAggregate = config.currentAggregate;
+    if (activeAggregate == null && config.aggregates.isNotEmpty) {
+      return const {};
+    }
     final memberIds = activeAggregate == null
         ? config.profiles.where((p) => p.joinAggregate).map((p) => p.id).toSet()
         : activeAggregate.memberIds.toSet();
     final others = config.profiles
-        .where((p) => p.id != currentProfileId && memberIds.contains(p.id))
+        .where(
+          (p) =>
+              p.id != currentProfileId &&
+              memberIds.contains(p.id) &&
+              config.aggregateForProfile(p.id) == null,
+        )
         .toList();
     final customNodeMode =
         config.effectiveAggregateMode == AggregateMode.custom &&
         config.effectiveMergeNodes;
-    if (others.isEmpty) return const {};
+    if (others.isEmpty && activeAggregate == null) return const {};
 
-    final providers = <String, dynamic>{};
-    // 供链路挑选跳板用：provider 节点不在 rawConfig['proxies'] 里，但用户能
-    // 在代理页看到它们。直接读订阅文件构造，而不是问内核要 —— 内核要下一次
-    // 重启才会加载刚写进去的 provider。
+    final nodePool = config.effectiveAggregateMode == AggregateMode.nodePool;
+    final baseGroups = [
+      for (final group in rawConfig['proxy-groups'] as List? ?? const [])
+        if (group is Map) Map<String, dynamic>.from(group),
+    ];
+    final expanded = await awaitStartupRead(
+      materializeProviderNodes(
+        rawConfig,
+        (definition) => _readProfileProviderNodes(
+          definition,
+          currentProfileId,
+          preferCache: preferCachedProviderNodes,
+        ),
+        flattenGroups: true,
+      ),
+      cancellation,
+    );
+    if (!identical(expanded, rawConfig)) {
+      rawConfig
+        ..clear()
+        ..addAll(expanded);
+    }
+
     final providerProxies = <String, Map<String, dynamic>>{};
-    final providerNames = <String>[];
+    final originalNodeNames = <String, String>{};
     final aggregateNodeNames = <String>[];
     final memberGroups = <Map<String, dynamic>>[];
     final mergeMembers = <AggregateMemberConfig>[];
     final usedAliases = <String>{};
-    final fullMerge =
-        config.effectiveAggregateMode == AggregateMode.full ||
-        config.effectiveAggregateMode == AggregateMode.custom;
     final healthCheckUrl = config.appSetting.testUrl.trim().isNotEmpty
         ? config.appSetting.testUrl.trim()
         : 'https://www.gstatic.com/generate_204';
@@ -1563,6 +1792,7 @@ class GlobalState {
               .toList()
         : <String>[];
     for (final profile in others) {
+      checkStartupCancellation(cancellation);
       final path = await appPath.getProfilePath(profile.id);
       if (!await File(path).exists()) {
         // 还没下载过就跳过：注入一个指向空文件的 provider 会让内核直接报错。
@@ -1570,31 +1800,14 @@ class GlobalState {
         continue;
       }
 
-      // 成员的脚本覆写和节点本地编辑必须在提取节点前应用；旧实现直接读
-      // getProfileConfig，成员的脚本等于从未存在。
       final stat = await File(path).stat();
-      final applyMemberScripts =
-          applyMemberTransforms &&
-          (config.effectiveAggregateMode != AggregateMode.custom ||
-              config.effectiveMergeMemberScripts);
-      Script? memberScript;
-      if (applyMemberScripts && profile.scriptId != null) {
-        for (final script in config.scriptProps.scripts) {
-          if (script.id == profile.scriptId) {
-            memberScript = script;
-            break;
-          }
-        }
-      }
       final cacheKey = [
         profile.id,
         stat.modified.millisecondsSinceEpoch,
         stat.size,
         applyMemberTransforms,
-        applyMemberScripts,
         config.effectiveApplyNodeOverrides,
         NodeOverrideStore.instance.revision,
-        memberScript?.digest ?? config.scriptProps.currentScript?.digest ?? '',
         profile.overrideData.hashCode,
       ].join('|');
       Map<String, dynamic> evaluated;
@@ -1602,34 +1815,45 @@ class GlobalState {
       if (cached != null) {
         evaluated = Map<String, dynamic>.from(cached);
       } else {
-        Future<Map<String, dynamic>> readMember() => getProfileConfig(
-          profile.id,
-          applyNodeOverrides: config.effectiveApplyNodeOverrides,
+        evaluated = await awaitStartupRead(
+          getProfileConfig(
+            profile.id,
+            applyNodeOverrides: config.effectiveApplyNodeOverrides,
+          ),
+          cancellation,
         );
-        if (!applyMemberScripts) {
-          // Post-merge script mode, or custom mode with member scripts disabled.
-          evaluated = await readMember();
-          if (applyMemberTransforms) {
-            _applyAggregateMemberOverride(evaluated, profile);
-          }
-        } else {
-          try {
-            evaluated = await handleEvaluate(
-              await readMember(),
-              profile: profile,
-              script: memberScript,
-            );
-            _applyAggregateMemberOverride(evaluated, profile);
-          } catch (e) {
-            commonPrint.log('aggregate: evaluate ${profile.id} failed: $e');
-            evaluated = await readMember();
-            _applyAggregateMemberOverride(evaluated, profile);
-          }
+        final hasProviderSource =
+            evaluated['proxy-providers'] is Map &&
+            (evaluated['proxy-providers'] as Map).isNotEmpty;
+        if (applyMemberTransforms) {
+          _applyAggregateMemberOverride(evaluated, profile);
         }
         if (_aggregateMemberCache.length > 16) {
           _aggregateMemberCache.clear();
         }
-        _aggregateMemberCache[cacheKey] = evaluated;
+        if (!hasProviderSource) _aggregateMemberCache[cacheKey] = evaluated;
+      }
+      final hasProviders =
+          evaluated['proxy-providers'] is Map &&
+          (evaluated['proxy-providers'] as Map).isNotEmpty;
+      if (nodePool || hasProviders) {
+        // Provider 内容可独立更新，不能随订阅文件永久命中成员缓存。
+        if (hasProviders) _aggregateMemberCache.remove(cacheKey);
+        evaluated = await awaitStartupRead(
+          materializeProviderNodes(
+            evaluated,
+            (definition) => _readProfileProviderNodes(
+              definition,
+              profile.id,
+              preferCache: preferCachedProviderNodes,
+            ),
+            flattenGroups: true,
+          ),
+          cancellation,
+        );
+        if (config.effectiveApplyNodeOverrides) {
+          NodeOverrideStore.instance.apply(profile.id, evaluated);
+        }
       }
       final nodes = evaluated['proxies'];
       if (nodes is! List || nodes.isEmpty) {
@@ -1639,12 +1863,33 @@ class GlobalState {
         continue;
       }
 
-      final alias = uniqueAggregateAlias(
+      final dialerGroups = nodePool
+          ? aggregateDialerGroups(evaluated)
+          : <Map>[];
+      final dialerGroupNames = {
+        for (final group in dialerGroups) group['name'],
+      };
+      var alias = uniqueAggregateAlias(
         profile.aggregateAlias.isNotEmpty
             ? profile.aggregateAlias
             : (profile.label ?? profile.id),
         usedAliases,
       );
+      final usedNames = {
+        ...baseProxyNames,
+        ...providerProxies.keys,
+        for (final group in baseGroups) group['name'],
+        for (final member in mergeMembers)
+          for (final group
+              in member.config['proxy-groups'] as List? ?? const [])
+            if (group is Map) '[${member.alias}] ${group['name']}',
+      };
+      while ([
+        ...nodes.whereType<Map>(),
+        ...dialerGroups,
+      ].any((node) => usedNames.contains('[$alias] ${node['name']}'))) {
+        alias = uniqueAggregateAlias(alias, usedAliases);
+      }
       final memberNodeNames = {
         for (final node in nodes)
           if (node is Map && node['name'] is String) node['name'] as String,
@@ -1665,100 +1910,84 @@ class GlobalState {
         final copy = Map<String, dynamic>.from(node);
         copy['name'] = prefixed;
         final dialer = copy['dialer-proxy'];
-        if (dialer is String && memberNodeNames.contains(dialer)) {
+        if (dialer is String &&
+            (memberNodeNames.contains(dialer) ||
+                dialerGroupNames.contains(dialer))) {
           copy['dialer-proxy'] = '[$alias] $dialer';
         }
         prefixedNodes.add(copy);
         prefixedNames.add(prefixed);
         providerProxies[prefixed] = copy;
+        originalNodeNames[prefixed] = name;
       }
       if (prefixedNodes.isEmpty) {
         commonPrint.log('aggregate: skip ${profile.id}, no named nodes');
         continue;
       }
 
-      final key = 'agg_${profile.id}';
-      if (fullMerge) {
-        // Full merge owns the node list directly. A provider round-trip is the
-        // source of the "group references a node that the provider did not
-        // load" failure, especially when a script renames nodes.
-        final existingProxies = rawConfig['proxies'];
-        final proxiesList = existingProxies is List
-            ? existingProxies
-            : <dynamic>[];
-        rawConfig['proxies'] = proxiesList;
-        proxiesList.addAll(prefixedNodes);
-        aggregateNodeNames.addAll(prefixedNames);
-      } else {
-        // provider 必须指向脚本/覆写后的节点文件，不能继续指向原始订阅 YAML，
-        // 否则内核加载的仍是旧节点，脚本只改了内存里的预览。
-        var providerPath = path;
-        var derivedProvider = false;
-        try {
-          providerPath = await _writeAggregateProviderFile(
-            profile.id,
-            nodes,
-            alias,
-          );
-          derivedProvider = true;
-        } catch (e) {
-          commonPrint.log(
-            'aggregate: write provider for ${profile.id} failed, using source: $e',
-          );
-        }
-        providers[key] = {
-          'type': 'file',
-          'path': providerPath,
-          // The derived file already contains prefixed names. Only the fallback
-          // source file needs the kernel-side prefix override.
-          if (!derivedProvider) 'override': {'additional-prefix': '[$alias] '},
-          'health-check': {
-            'enable': true,
-            'url': healthCheckUrl,
-            'interval': 300,
-            'lazy': true,
-          },
-        };
-        providerNames.add(key);
-      }
+      final existingProxies = rawConfig['proxies'];
+      rawConfig['proxies'] = [
+        if (existingProxies is List) ...existingProxies,
+        ...prefixedNodes,
+      ];
+      aggregateNodeNames.addAll(prefixedNames);
 
-      if (!customNodeMode) {
+      if (!customNodeMode && !nodePool) {
+        final groupName = appLocalizations.aggregateMemberGroup(alias);
+        labels['$memberSelectorPrefix${profile.id}'] = groupName;
         memberGroups.add(<String, dynamic>{
-          'name': appLocalizations.aggregateMemberGroup(alias),
+          'name': groupName,
           'type': 'select',
-          if (fullMerge) 'proxies': prefixedNames else 'use': [key],
+          'proxies': prefixedNames,
         });
         memberGroups.add(<String, dynamic>{
           'name': appLocalizations.aggregateMemberAuto(alias),
           'type': 'url-test',
           'url': healthCheckUrl,
           'interval': 300,
-          if (fullMerge) 'proxies': prefixedNames else 'use': [key],
+          'proxies': prefixedNames,
         });
       }
       mergeMembers.add(
         AggregateMemberConfig(
-          profile: profile,
-          config: evaluated,
+          profile: nodePool ? profile.copyWith(groupSwitches: {}) : profile,
+          config: nodePool
+              ? {...evaluated, 'proxy-groups': dialerGroups}
+              : evaluated,
           alias: alias,
         ),
       );
     }
-    if (providers.isEmpty && aggregateNodeNames.isEmpty) return const {};
+    if (aggregateNodeNames.isEmpty) return const {};
 
-    if (providers.isNotEmpty) {
-      final existingProviders = rawConfig['proxy-providers'];
-      rawConfig['proxy-providers'] = <String, dynamic>{
-        if (existingProviders is Map)
-          ...Map<String, dynamic>.from(existingProviders),
-        ...providers,
-      };
+    if (nodePool) {
+      extendAggregateNodePool(
+        rawConfig,
+        baseNodeNames: baseProxyNames.toSet(),
+        memberNodes: providerProxies,
+        originalNames: originalNodeNames,
+        baseGroups: baseGroups,
+      );
+      await mergeAggregateMembers(
+        rawConfig,
+        mergeMembers,
+        resolveRuleProviderPath: _resolveAggregateRuleProviderPath,
+        mergeRules: false,
+        mergeRuleProviders: false,
+      );
+      return providerProxies;
     }
 
-    final groups = rawConfig['proxy-groups'];
-    if (groups is! List) return providerProxies;
+    final existingGroups = rawConfig['proxy-groups'];
+    if (existingGroups is! List) return providerProxies;
+    final groups = [
+      for (final group in existingGroups)
+        if (group is Map) Map<String, dynamic>.from(group) else group,
+    ];
+    rawConfig['proxy-groups'] = groups;
     groups.addAll(memberGroups);
     final aggregateGroup = appLocalizations.aggregateGroupNodes;
+    labels[aggregateSelectorKey] = aggregateGroup;
     final aggregateAutoGroup = appLocalizations.aggregateGroupAuto;
     final aggregateGroupProxies = customNodeMode
         ? <String>{...baseProxyNames, ...aggregateNodeNames}.toList()
@@ -1766,7 +1995,7 @@ class GlobalState {
     groups.add(<String, dynamic>{
       'name': aggregateGroup,
       'type': 'select',
-      if (fullMerge) 'proxies': aggregateGroupProxies else 'use': providerNames,
+      'proxies': aggregateGroupProxies,
     });
     if (!customNodeMode) {
       groups.add(<String, dynamic>{
@@ -1774,7 +2003,7 @@ class GlobalState {
         'type': 'url-test',
         'url': healthCheckUrl,
         'interval': 300,
-        if (fullMerge) 'proxies': aggregateNodeNames else 'use': providerNames,
+        'proxies': aggregateNodeNames,
       });
     }
 
@@ -1789,7 +2018,7 @@ class GlobalState {
       final proxies = group['proxies'];
       if (proxies is! List) continue;
       if (!proxies.contains(aggregateGroup)) {
-        proxies.insert(0, aggregateGroup);
+        group['proxies'] = [aggregateGroup, ...proxies];
       }
       mounted = true;
       break;
@@ -1800,7 +2029,7 @@ class GlobalState {
         final proxies = group['proxies'];
         if (proxies is! List) continue;
         if (!proxies.contains(aggregateGroup)) {
-          proxies.insert(0, aggregateGroup);
+          group['proxies'] = [aggregateGroup, ...proxies];
         }
         mounted = true;
         break;
@@ -1811,17 +2040,19 @@ class GlobalState {
         );
       }
     }
-    if (config.effectiveAggregateMode == AggregateMode.full ||
-        config.effectiveAggregateMode == AggregateMode.custom) {
-      lastAggregateMergeReport = await mergeAggregateMembers(
+    if (config.effectiveAggregateMode == AggregateMode.custom) {
+      final report = await mergeAggregateMembers(
         rawConfig,
         mergeMembers,
-        resolveRuleProviderPath: _resolveAggregateRuleProviderPath,
+        resolveRuleProviderPath: forInjectionPicker
+            ? (_, provider) async => provider['path'] as String?
+            : _resolveAggregateRuleProviderPath,
         mergeGroups: config.effectiveMergeGroups,
         mergeRules: config.effectiveMergeRules,
         mergeRuleProviders: config.effectiveMergeRuleProviders,
         log: commonPrint.log,
       );
+      if (!forInjectionPicker) lastAggregateMergeReport = report;
     }
     return providerProxies;
   }
@@ -1835,10 +2066,6 @@ class GlobalState {
   ) {
     final overrideData = profile.overrideData;
     if (!overrideData.enable) return;
-    final scriptActive =
-        this.config.scriptProps.currentScript != null &&
-        profile.useScriptOverride;
-    if (scriptActive) return;
     final current = config['rules'] is List
         ? (config['rules'] as List).whereType<String>().toList()
         : <String>[];
@@ -1854,10 +2081,10 @@ class GlobalState {
   ) async {
     final type = provider['type'];
     if (type == 'http' && provider['url'] is String) {
-      return appPath.getProvidersFilePath(
+      return prepareRuleProviderCache(
         profileId,
-        'rules',
-        provider['url'] as String,
+        provider,
+        userAgent: config.patchClashConfig.globalUa,
       );
     }
     if (type != 'file') return null;
@@ -1877,7 +2104,28 @@ class GlobalState {
     return null;
   }
 
-  /// 供原生卡片读取：内核地址 + 密钥。
+  Future<void> _persistSwitchCardPreferences() async {
+    try {
+      final prefs = await Preferences().sharedPreferencesCompleter.future;
+      // 卡片默认停在用户当前用的分组上，而不是每次都从第一个组开始。
+      final group = config.currentProfile?.currentGroupName;
+      if (group != null && group.isNotEmpty) {
+        await prefs?.setString('core_group', group);
+      }
+      // 卡片测速要用和 App 相同的目标地址，否则同一节点两边数字对不上。
+      await prefs?.setInt(
+        'core_test_timeout',
+        max(config.healthCheckTimeout, delayTestTimeout.inMilliseconds),
+      );
+      final testUrl = config.appSetting.testUrl;
+      if (testUrl.isNotEmpty) {
+        await prefs?.setString('core_test_url', testUrl);
+      }
+    } catch (e) {
+      commonPrint.log('persist switch card preferences failed: $e');
+    }
+  }
+
   Future<void> _persistCoreEndpoint(String? endpoint, String? secret) async {
     try {
       final prefs = await Preferences().sharedPreferencesCompleter.future;
@@ -1885,16 +2133,6 @@ class GlobalState {
         await prefs?.setString('core_endpoint', endpoint);
       }
       await prefs?.setString('core_secret', secret ?? '');
-      // 卡片默认停在用户当前用的分组上，而不是每次都从第一个组开始。
-      final group = config.currentProfile?.currentGroupName;
-      if (group != null && group.isNotEmpty) {
-        await prefs?.setString('core_group', group);
-      }
-      // 卡片测速要用和 App 相同的目标地址，否则同一节点两边数字对不上。
-      final testUrl = config.appSetting.testUrl;
-      if (testUrl.isNotEmpty) {
-        await prefs?.setString('core_test_url', testUrl);
-      }
     } catch (e) {
       commonPrint.log('persist core endpoint failed: $e');
     }
@@ -1918,6 +2156,7 @@ class GlobalState {
     final evaluated = await handleEvaluate(
       raw,
       profile: config.profiles.getProfile(profileId),
+      preferCachedProviderNodes: true,
     );
     return ClashConfigSnippet.fromJson(evaluated).copyWith(rule: original.rule);
   }
@@ -1926,6 +2165,25 @@ class GlobalState {
     String profileId, {
     bool applyNodeOverrides = true,
   }) async {
+    final aggregate = config.aggregateForProfile(profileId);
+    if (aggregate != null) {
+      final baseId = aggregate.baseProfileId;
+      if (baseId == null ||
+          config.profiles.getProfile(baseId) == null ||
+          config.aggregateForProfile(baseId) != null) {
+        throw StateError(
+          'Aggregate "${aggregate.name}" has no source subscription',
+        );
+      }
+      final raw = await getProfileConfig(
+        baseId,
+        applyNodeOverrides: applyNodeOverrides,
+      );
+      if (applyNodeOverrides) {
+        NodeOverrideStore.instance.apply(profileId, raw);
+      }
+      return raw;
+    }
     final profile = config.profiles.getProfile(profileId);
     final ageSecretKey = profile?.ageSecretKey;
     final configMap = await switch (clashLibHandler != null) {
@@ -1943,31 +2201,109 @@ class GlobalState {
     return configMap;
   }
 
+  Future<List<Map<String, dynamic>>> _readProfileProviderNodes(
+    Map definition,
+    String? profileId, {
+    required bool preferCache,
+  }) async {
+    final sourceId =
+        config.aggregateForProfile(profileId)?.baseProfileId ?? profileId;
+    final timer = preferCache ? (Stopwatch()..start()) : null;
+    try {
+      final nodes = await ClashCore.readProfileProviderNodes(
+        definition,
+        sourceId,
+        preferCache: preferCache,
+      );
+      if (timer != null) {
+        commonPrint.log(
+          '[ProviderSnapshot] type=${definition['type']} '
+          'status=ready nodes=${nodes.length} '
+          'elapsed_ms=${timer.elapsedMilliseconds}',
+        );
+      }
+      return nodes;
+    } catch (_) {
+      if (timer != null) {
+        commonPrint.log(
+          '[ProviderSnapshot] type=${definition['type']} status=failed '
+          'elapsed_ms=${timer.elapsedMilliseconds}',
+        );
+      }
+      rethrow;
+    }
+  }
+
   Future<Map<String, dynamic>> handleEvaluate(
     Map<String, dynamic> config, {
     Profile? profile,
     Script? script,
+    bool applyProviderNodeOverrides = true,
+    bool rethrowScriptErrors = false,
+    bool preferCachedProviderNodes = false,
+    Completer<void>? cancellation,
   }) async {
+    final currentScript =
+        script ?? globalState.config.scriptProps.currentScript;
+    if (currentScript == null || profile?.useScriptOverride == false) {
+      return config;
+    }
     return _scriptEvaluateLock.synchronized(() async {
-      final currentScript =
-          script ?? globalState.config.scriptProps.currentScript;
-      if (currentScript == null) return config;
-
-      if (profile != null && !profile.useScriptOverride) return config;
-
+      checkStartupCancellation(cancellation);
       config['proxy-providers'] ??= <String, dynamic>{};
 
       try {
-        return await JavaScriptRuntimeManager.evaluateScript(
-          await currentScript.readContent(),
+        final content = await awaitStartupRead(
+          currentScript.readContent(),
+          cancellation,
+        );
+        if (content.trim().isEmpty) {
+          throw StateError(
+            'Script "${currentScript.label}" has no saved content',
+          );
+        }
+        return await evaluateProviderScript(
           config,
-          customOptions: currentScript.customOptions,
+          (input) {
+            checkStartupCancellation(cancellation);
+            // Keep the script lock until the runtime finishes, even if the
+            // caller cancels; a second invocation cannot overlap this one.
+            return JavaScriptRuntimeManager.evaluateScript(
+              content,
+              input,
+              customOptions: currentScript.customOptions,
+            );
+          },
+          (definition) => awaitStartupRead(
+            _readProfileProviderNodes(
+              definition,
+              profile?.id ?? this.config.currentProfileId,
+              preferCache: preferCachedProviderNodes,
+            ),
+            cancellation,
+          ),
+          applyNodeOverrides: (input) {
+            if (profile != null && applyProviderNodeOverrides) {
+              final baseId = this.config
+                  .aggregateForProfile(profile.id)
+                  ?.baseProfileId;
+              if (baseId != null) {
+                NodeOverrideStore.instance.apply(baseId, input);
+              }
+              NodeOverrideStore.instance.apply(profile.id, input);
+            }
+          },
         );
+      } on StartupCancelled {
+        rethrow;
       } catch (e) {
-        commonPrint.log('Script execution failed: $e');
+        checkStartupCancellation(cancellation);
+        final message = e is StateError ? e.message : e;
+        commonPrint.log('Script execution failed: ${e.runtimeType}');
         globalState.showNotifier(
-          '${appLocalizations.profileParseErrorDesc}: $e',
+          '${appLocalizations.profileParseErrorDesc}: $message',
         );
+        if (rethrowScriptErrors) rethrow;
         return config;
       }
     });
@@ -1977,6 +2313,7 @@ class GlobalState {
 class DashboardRefreshManager {
   Timer? _timer;
   bool _isRunning = false;
+  bool _checkingActive = false;
   int _counter = 0;
   int _tickToken = 0;
 
@@ -1990,7 +2327,7 @@ class DashboardRefreshManager {
   Future<bool> _isActive() async {
     if (system.isDesktop) {
       final isPinned = globalState.config.windowProps.isPinned;
-      if (isPinned) return true;
+      if (isPinned || quickControlWindow.active) return true;
       final visible = await window?.isVisible;
       if (visible == false) {
         return false;
@@ -2010,22 +2347,29 @@ class DashboardRefreshManager {
   }
 
   Future<void> _tryTick(int token) async {
-    if (!await _isActive()) {
-      return;
-    }
-    if (token != _tickToken) return;
-    _counter++;
-    tick1s.value++;
-    if (_counter % 2 == 0) {
-      tick2s.value++;
-    }
-    if (_counter % 5 == 0) {
-      tick5s.value++;
+    if (_checkingActive || globalState.isExiting) return;
+    _checkingActive = true;
+    try {
+      if (!await _isActive() || token != _tickToken || globalState.isExiting) {
+        return;
+      }
+      _counter++;
+      tick1s.value++;
+      if (_counter % 2 == 0) {
+        tick2s.value++;
+      }
+      if (_counter % 5 == 0) {
+        tick5s.value++;
+      }
+    } catch (error) {
+      commonPrint.log('Dashboard visibility check failed: $error');
+    } finally {
+      _checkingActive = false;
     }
   }
 
   void start() {
-    if (_isRunning) return;
+    if (_isRunning || globalState.isExiting) return;
     _isRunning = true;
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       _tryTick(_tickToken);
@@ -2047,85 +2391,189 @@ final globalState = GlobalState();
 
 class DetectionState {
   static DetectionState? _instance;
+  static const _ipPrivacyKey = 'network_detection_hide_ip';
+  static const _foregroundCacheDuration = Duration(minutes: 5);
   bool? _preIsStart;
   int _requestId = 0;
+  int _ipPrivacyRevision = 0;
   CancelToken? _cancelToken;
   bool _isIpMasked = false;
   IpInfo? _rawIpInfo;
+  IpInfo? _ipv4;
+  IpInfo? _ipv6;
+  DateTime? _lastManualRefresh;
+  Future<void> _ipPrivacySave = Future<void>.value();
 
   final state = ValueNotifier<NetworkDetectionState>(
-    const NetworkDetectionState(
-      isLoading: true,
-      ipInfo: null,
-      errorMessage: null,
-    ),
+    const NetworkDetectionState(isLoading: false, ipInfo: null),
   );
 
-  DetectionState._internal();
-
-  factory DetectionState() {
-    _instance ??= DetectionState._internal();
-    return _instance!;
+  DetectionState._internal() {
+    unawaited(_restoreIpPrivacy());
   }
 
-  bool get isIpMasked => _isIpMasked;
-  IpInfo? get rawIpInfo => _rawIpInfo;
+  Future<void> _restoreIpPrivacy() async {
+    final revision = _ipPrivacyRevision;
+    final prefs = await preferences.sharedPreferencesCompleter.future;
+    if (revision != _ipPrivacyRevision) return;
+    _isIpMasked = prefs?.getBool(_ipPrivacyKey) ?? false;
+    _publish();
+  }
 
-  IpInfo? _maskIpInfo(IpInfo? ipInfo) {
-    if (ipInfo == null) return null;
-    return _isIpMasked ? ipInfo.copyWith(ip: '*** *** *** ***') : ipInfo;
+  factory DetectionState() => _instance ??= DetectionState._internal();
+
+  bool get isIpMasked => _isIpMasked;
+  int get requestRevision => _requestId;
+  IpInfo? get rawIpInfo => _ipv6 ?? _rawIpInfo;
+
+  IpInfo? _maskIpInfo(IpInfo? info) => info == null
+      ? null
+      : _isIpMasked
+      ? info.copyWith(ip: '*** *** *** ***')
+      : info;
+
+  void _publish() {
+    state.value = state.value.copyWith(
+      ipInfo: _maskIpInfo(rawIpInfo),
+      ipv4: _maskIpInfo(_ipv4),
+      ipv6: _maskIpInfo(_ipv6),
+      isIpMasked: _isIpMasked,
+    );
   }
 
   void toggleIpPrivacy() {
     _isIpMasked = !_isIpMasked;
-    if (_rawIpInfo != null) {
-      state.value = state.value.copyWith(ipInfo: _maskIpInfo(_rawIpInfo));
-    }
+    final revision = ++_ipPrivacyRevision;
+    final masked = _isIpMasked;
+    _ipPrivacySave = _ipPrivacySave.then((_) async {
+      final prefs = await preferences.sharedPreferencesCompleter.future;
+      if (revision == _ipPrivacyRevision) {
+        await prefs?.setBool(_ipPrivacyKey, masked);
+      }
+    });
+    _publish();
   }
 
-  void manualRefresh() {
-    _rawIpInfo = null;
-    _isIpMasked = false;
-    state.value = state.value.copyWith(
-      isLoading: true,
-      ipInfo: null,
-      errorMessage: null,
+  void _cancelPending() {
+    debouncer.cancel(FunctionTag.checkIp);
+    ++_requestId;
+    _cancelToken?.cancel();
+    _cancelToken = null;
+  }
+
+  /// Invalidate before debouncing so a late result cannot describe a new route.
+  void invalidate({bool clearPrevious = false}) {
+    _cancelPending();
+    if (clearPrevious) {
+      _rawIpInfo = null;
+      _ipv4 = null;
+      _ipv6 = null;
+    }
+    final previous = state.value;
+    state.value = previous.copyWith(
+      isLoading: false,
+      isStale: true,
+      ipInfo: clearPrevious ? null : previous.ipInfo,
+      ipv4: clearPrevious ? null : previous.ipv4,
+      ipv6: clearPrevious ? null : previous.ipv6,
+      checkedAt: clearPrevious ? null : previous.checkedAt,
+      errorMessage: clearPrevious ? null : previous.errorMessage,
     );
+  }
+
+  bool get _hasRecentResult {
+    final snapshot = state.value;
+    final checkedAt = snapshot.checkedAt;
+    if (snapshot.ipInfo == null || checkedAt == null) return false;
+    final age = DateTime.now().difference(checkedAt);
+    return !age.isNegative && age < _foregroundCacheDuration;
+  }
+
+  /// Backgrounding cancels work, but does not itself change the network route.
+  void pause() {
+    _cancelPending();
+    state.value = state.value.copyWith(
+      isLoading: false,
+      isStale: state.value.isStale || !_hasRecentResult,
+    );
+  }
+
+  void cancel() => invalidate();
+
+  void manualRefresh() {
+    final now = DateTime.now();
+    if (state.value.isLoading ||
+        (_lastManualRefresh != null &&
+            now.difference(_lastManualRefresh!) < const Duration(seconds: 1))) {
+      return;
+    }
+    _lastManualRefresh = now;
     startCheck(immediate: true, showLoading: true);
   }
 
   void _onIpProgress(int requestId, IpInfo info) {
     if (requestId != _requestId) return;
+    final type = InternetAddress.tryParse(info.ip)?.type;
+    if (type == null) return;
+    if (info.timezone?.contains('/') == true ||
+        info.timezone == 'UTC' ||
+        info.timezone == 'Etc/UTC') {
+      ensureConnectionTimeZones();
+    }
+    final primaryHost = Uri.tryParse(
+      globalState.config.appSetting.networkDetectionUrl,
+    )?.host;
+    final previous = type == InternetAddressType.IPv6 ? _ipv6 : _ipv4;
+    if (previous != null &&
+        primaryHost != null &&
+        previous.source == primaryHost &&
+        info.source != primaryHost) {
+      info = previous.withCountryCodeFrom(info);
+    }
+    if (type == InternetAddressType.IPv6) {
+      _ipv6 = info;
+    } else {
+      _ipv4 = info;
+    }
     _rawIpInfo = info;
     state.value = state.value.copyWith(
       isLoading: false,
-      ipInfo: _maskIpInfo(_rawIpInfo),
+      isStale: false,
+      checkedAt: info.observedAt ?? DateTime.now(),
       errorMessage: null,
     );
+    _publish();
   }
 
   Future<void> switchToDomesticIp() async {
-    _rawIpInfo = null;
-    _isIpMasked = false;
-
-    _cancelPreviousRequest();
-    _cancelToken = CancelToken();
-    final requestId = ++_requestId;
-
-    state.value = state.value.copyWith(
-      isLoading: true,
-      ipInfo: null,
-      errorMessage: null,
-    );
-
+    if (state.value.isLoading) return;
+    final requestId = _begin(domestic: true);
     final res = await request.checkIpDomestic(
       cancelToken: _cancelToken,
-      onUpdate: (info) => _onIpProgress(requestId, info),
+      direct: state.value.isDirect,
+      onObservation: (info) => _onIpProgress(requestId, info),
     );
+    if (requestId == _requestId) _handleResponse(res, requestId);
+  }
 
-    if (requestId != _requestId) return;
-
-    _handleResponse(res);
+  int _begin({required bool domestic}) {
+    invalidate();
+    _cancelToken = CancelToken();
+    _rawIpInfo = null;
+    _ipv4 = null;
+    _ipv6 = null;
+    state.value = state.value.copyWith(
+      isLoading: true,
+      isStale: state.value.ipInfo != null,
+      errorMessage: null,
+      isDomestic: domestic,
+      isDirect:
+          globalState.appState.runTime == null ||
+          globalState.config.patchClashConfig.mode == Mode.direct ||
+          (globalState.hasAppController &&
+              globalState.appController.desktopLocalProxyOnly),
+    );
+    return _requestId;
   }
 
   void startCheck({
@@ -2133,151 +2581,81 @@ class DetectionState {
     bool showLoading = false,
     bool clearPrevious = false,
   }) {
-    final appState = globalState.appState;
-    if (!appState.isInit) return;
-
-    if (clearPrevious) {
-      _rawIpInfo = null;
-      _cancelPreviousRequest();
-      state.value = state.value.copyWith(
-        isLoading: true,
-        ipInfo: null,
-        errorMessage: null,
-      );
-    } else if (showLoading || state.value.ipInfo == null) {
+    invalidate(clearPrevious: clearPrevious);
+    if (!globalState.appState.isInit) return;
+    if (globalState.backgroundMode.value || globalState.isExiting) return;
+    if (showLoading || clearPrevious || state.value.ipInfo == null) {
       state.value = state.value.copyWith(isLoading: true, errorMessage: null);
     }
-
-    final delay = immediate
-        ? Duration.zero
-        : const Duration(milliseconds: 1000);
-
+    final generation = _requestId;
     debouncer.call(
       FunctionTag.checkIp,
-      () => _checkIp(showLoading: showLoading || clearPrevious),
-      duration: delay,
+      () {
+        if (generation == _requestId) _checkIp();
+      },
+      duration: immediate ? Duration.zero : const Duration(milliseconds: 1000),
     );
   }
 
   void tryStartCheck() {
-    if (!state.value.isLoading &&
-        state.value.ipInfo == null &&
-        (_preIsStart == null || state.value.errorMessage != null)) {
+    if (!state.value.isLoading && (state.value.isStale || !_hasRecentResult)) {
       startCheck();
     }
   }
 
-  void _cancelPreviousRequest() {
-    _cancelToken?.cancel();
-    _cancelToken = null;
-  }
-
-  void _handleResponse(Result<IpInfo?> res) {
-    if (res.isError) {
-      if (res.message == 'cancelled') {
-        state.value = state.value.copyWith(
-          isLoading: false,
-          errorMessage: null,
-        );
-        return;
-      }
-      _rawIpInfo = null;
-      state.value = state.value.copyWith(
-        isLoading: false,
-        ipInfo: null,
-        errorMessage: appLocalizations.tryManualRefresh,
-      );
-      return;
-    }
-
-    if (res.data != null) {
-      _rawIpInfo ??= res.data;
+  void _handleResponse(Result<IpInfo?> res, int requestId) {
+    if (res.data != null && _rawIpInfo == null) {
+      _onIpProgress(requestId, res.data!);
     }
     state.value = state.value.copyWith(
       isLoading: false,
-      ipInfo: _maskIpInfo(_rawIpInfo),
-      errorMessage: _rawIpInfo != null
-          ? null
-          : (state.value.ipInfo == null ? _ipFailureMessage() : null),
+      isStale: _rawIpInfo == null,
+      errorMessage: _rawIpInfo == null ? _ipFailureMessage() : null,
     );
   }
 
-  /// 把失败原因翻译成用户看得懂的提示。
-  ///
-  /// 三种情况对用户来说要采取的动作完全不同：换节点 / 等内核起来 / 重试。
-  /// 统一显示「请尝试手动刷新」等于什么也没说。
-  String _ipFailureMessage() {
-    switch (request.lastIpFailureReason) {
-      case IpFailureReason.timeout:
-        return appLocalizations.ipCheckTimeout;
-      case IpFailureReason.coreNotReady:
-        return appLocalizations.ipCheckCoreNotReady;
-      case null:
-        return appLocalizations.tryManualRefresh;
-    }
-  }
+  String _ipFailureMessage() => switch (request.lastIpFailureReason) {
+    IpFailureReason.timeout => appLocalizations.ipCheckTimeout,
+    IpFailureReason.coreNotReady => appLocalizations.ipCheckCoreNotReady,
+    null => appLocalizations.tryManualRefresh,
+  };
 
-  Future<void> _checkIp({bool showLoading = false}) async {
+  Future<void> _checkIp() async {
     final appState = globalState.appState;
-
-    if (!appState.isInit) return;
-
-    final isStart = appState.runTime != null;
-
-    final isStateChanged = _preIsStart != isStart;
-    _preIsStart = isStart;
-
-    if (!isStart &&
-        _rawIpInfo != null &&
-        !state.value.isLoading &&
-        !isStateChanged) {
+    if (!appState.isInit ||
+        globalState.backgroundMode.value ||
+        globalState.isExiting) {
+      invalidate();
       return;
     }
-
-    _cancelPreviousRequest();
-    _cancelToken = CancelToken();
-    final requestId = ++_requestId;
-
-    final shouldShowLoading =
-        showLoading || state.value.ipInfo == null || isStateChanged;
-    if (shouldShowLoading) {
-      _rawIpInfo = null;
-      state.value = state.value.copyWith(
-        isLoading: true,
-        errorMessage: null,
-        ipInfo: isStateChanged ? null : state.value.ipInfo,
-      );
+    final isStart = appState.runTime != null;
+    if (!isStart &&
+        _rawIpInfo != null &&
+        !state.value.isStale &&
+        !state.value.isLoading &&
+        _preIsStart == isStart) {
+      return;
     }
-
-    final timeout = const Duration(seconds: 12);
-
+    _preIsStart = isStart;
+    final requestId = _begin(domestic: !isStart);
+    const timeout = Duration(seconds: 12);
     final res = isStart
         ? await request.checkIp(
             cancelToken: _cancelToken,
             timeout: timeout,
-            onUpdate: (info) => _onIpProgress(requestId, info),
+            direct: state.value.isDirect,
+            onObservation: (info) => _onIpProgress(requestId, info),
           )
         : await request.checkIpDomestic(
             cancelToken: _cancelToken,
             timeout: timeout,
-            onUpdate: (info) => _onIpProgress(requestId, info),
+            direct: state.value.isDirect,
+            onObservation: (info) => _onIpProgress(requestId, info),
           );
-
     if (requestId != _requestId) return;
-
-    if (isStart && (res.isError || res.data == null)) {
-      _handleResponse(res);
-
-      Future.delayed(const Duration(milliseconds: 1200), () {
-        if (state.value.ipInfo == null &&
-            !state.value.isLoading &&
-            globalState.appState.runTime != null) {
-          startCheck(immediate: true);
-        }
-      });
-    } else {
-      _handleResponse(res);
-    }
+    _handleResponse(res, requestId);
+    // The existing bounded source retries already cover transient failures.
+    // A failed lookup stays visible until a runtime event or a manual retry.
   }
 }
 
@@ -2285,14 +2663,19 @@ final detectionState = DetectionState();
 
 class MediaUnlockStateNotifier {
   static MediaUnlockStateNotifier? _instance;
-  final _checker = MediaUnlockChecker();
+  final MediaUnlockChecker _checker;
   int _requestId = 0;
+  final _pendingPlatforms = <MediaPlatform>{};
+  Future<void>? _checkFuture;
   Timer? _nodeChangeTimer;
   static const _nodeChangeDelay = Duration(milliseconds: 800);
 
   final state = ValueNotifier<MediaUnlockState>(const MediaUnlockState());
 
-  MediaUnlockStateNotifier._internal();
+  MediaUnlockStateNotifier._internal() : _checker = MediaUnlockChecker();
+
+  @visibleForTesting
+  MediaUnlockStateNotifier.withChecker(this._checker);
 
   factory MediaUnlockStateNotifier() {
     _instance ??= MediaUnlockStateNotifier._internal();
@@ -2306,81 +2689,58 @@ class MediaUnlockStateNotifier {
         .toList();
   }
 
-  void checkSingle(MediaPlatform platform) async {
-    if (state.value.testingPlatforms.contains(platform)) return;
-    final requestId = _requestId;
-    final currentTesting = Set<MediaPlatform>.from(state.value.testingPlatforms)
-      ..add(platform);
-    state.value = state.value.copyWith(testingPlatforms: currentTesting);
+  Future<void> checkSingle(MediaPlatform platform) =>
+      checkPlatforms([platform], force: true);
 
-    try {
-      final res = await _checker
-          .checkPlatform(platform)
-          .timeout(
-            const Duration(seconds: 8),
-            onTimeout: () => MediaUnlockResult(
-              platform: platform,
-              status: MediaUnlockStatus.failed,
-            ),
-          );
-      if (requestId != _requestId) return;
-      final finalMap = Map<MediaPlatform, MediaUnlockResult>.from(
-        state.value.results,
-      );
-      finalMap[platform] = res;
-      final nextTesting = Set<MediaPlatform>.from(state.value.testingPlatforms)
-        ..remove(platform);
-      state.value = state.value.copyWith(
-        results: finalMap,
-        testingPlatforms: nextTesting,
-        lastChecked: DateTime.now(),
-      );
-    } catch (_) {
-      if (requestId != _requestId) return;
-      final finalMap = Map<MediaPlatform, MediaUnlockResult>.from(
-        state.value.results,
-      );
-      finalMap.putIfAbsent(
-        platform,
-        () => MediaUnlockResult(
-          platform: platform,
-          status: MediaUnlockStatus.failed,
-        ),
-      );
-      final nextTesting = Set<MediaPlatform>.from(state.value.testingPlatforms)
-        ..remove(platform);
-      state.value = state.value.copyWith(
-        results: finalMap,
-        testingPlatforms: nextTesting,
-        lastChecked: DateTime.now(),
-      );
-    }
-  }
-
-  void checkPlatforms(
+  Future<void> checkPlatforms(
     List<MediaPlatform> platforms, {
     bool force = false,
     bool isFullCheck = false,
-  }) async {
+  }) {
     final isRunning = globalState.appState.runTime != null;
-    if (!isRunning && !force) return;
+    if (!isRunning && !force) return Future<void>.value();
 
     final targetPlatforms = platforms
         .where((p) => !state.value.testingPlatforms.contains(p))
-        .toList();
-    if (targetPlatforms.isEmpty) return;
+        .toSet();
+    if (targetPlatforms.isEmpty) return _checkFuture ?? Future<void>.value();
 
-    final requestId = ++_requestId;
+    _nodeChangeTimer?.cancel();
+    _pendingPlatforms.addAll(targetPlatforms);
     final pendingTesting = Set<MediaPlatform>.from(state.value.testingPlatforms)
       ..addAll(targetPlatforms);
-
     state.value = state.value.copyWith(
-      isLoading: isFullCheck ? true : state.value.isLoading,
+      isLoading: isFullCheck || state.value.isLoading,
       testingPlatforms: pendingTesting,
     );
+    // All entry points share one bounded checker. New work joins its queue;
+    // starting a second batch would cancel the first batch's HTTP requests.
+    return _checkFuture ??= _drainChecks(_requestId);
+  }
 
+  Future<void> _drainChecks(int requestId) async {
+    try {
+      while (requestId == _requestId && _pendingPlatforms.isNotEmpty) {
+        final targets = _pendingPlatforms.toList();
+        _pendingPlatforms.clear();
+        await _checkBatch(targets, requestId);
+      }
+    } finally {
+      if (requestId == _requestId) {
+        _checkFuture = null;
+        state.value = state.value.copyWith(isLoading: false);
+      }
+    }
+  }
+
+  Future<void> _checkBatch(
+    List<MediaPlatform> targetPlatforms,
+    int requestId,
+  ) async {
     Timer? throttleTimer;
     final bufferResults = <MediaPlatform, MediaUnlockResult>{};
+    final completedResults = <MediaPlatform, MediaUnlockResult>{};
+    var accepting = true;
 
     void flushUpdates() {
       throttleTimer?.cancel();
@@ -2392,7 +2752,9 @@ class MediaUnlockStateNotifier {
         state.value.results,
       )..addAll(updates);
       final nextTesting = Set<MediaPlatform>.from(state.value.testingPlatforms)
-        ..removeAll(updates.keys);
+        ..removeWhere(
+          (p) => updates.containsKey(p) && !_pendingPlatforms.contains(p),
+        );
       state.value = state.value.copyWith(
         results: nextResults,
         testingPlatforms: nextTesting,
@@ -2404,7 +2766,8 @@ class MediaUnlockStateNotifier {
           .checkAll(
             platforms: targetPlatforms,
             onProgress: (res) {
-              if (requestId != _requestId) return;
+              if (!accepting || requestId != _requestId) return;
+              completedResults[res.platform] = res;
               bufferResults[res.platform] = res;
               throttleTimer ??= Timer(
                 const Duration(milliseconds: 100),
@@ -2415,56 +2778,38 @@ class MediaUnlockStateNotifier {
           .timeout(
             Duration(seconds: (targetPlatforms.length / 8).ceil() * 8 + 5),
             onTimeout: () {
-              _checker.cancel();
-              final timeoutMap = <MediaPlatform, MediaUnlockResult>{};
-              for (final p in targetPlatforms) {
-                timeoutMap[p] =
-                    bufferResults[p] ??
-                    state.value.results[p] ??
-                    MediaUnlockResult(
-                      platform: p,
-                      status: MediaUnlockStatus.failed,
-                    );
-              }
-              return timeoutMap;
+              if (requestId == _requestId) _checker.cancel();
+              return completedResults;
             },
           );
-      if (requestId != _requestId) return;
-      flushUpdates();
-      final nextResults = Map<MediaPlatform, MediaUnlockResult>.from(
-        state.value.results,
-      )..addAll(results);
-      final nextTesting = Set<MediaPlatform>.from(state.value.testingPlatforms)
-        ..removeAll(targetPlatforms);
-      state.value = state.value.copyWith(
-        isLoading: isFullCheck ? false : state.value.isLoading,
-        results: nextResults,
-        testingPlatforms: nextTesting,
-        lastChecked: DateTime.now(),
-      );
+      completedResults.addAll(results);
     } catch (_) {
+      // Keep this batch's completed probes, never an earlier success for an
+      // unfinished probe. The missing entries become failures below.
+    } finally {
+      accepting = false;
       throttleTimer?.cancel();
-      if (requestId != _requestId) return;
-      flushUpdates();
-      final fallbackResults = Map<MediaPlatform, MediaUnlockResult>.from(
-        state.value.results,
-      );
-      for (final p in targetPlatforms) {
-        fallbackResults.putIfAbsent(
-          p,
-          () =>
-              MediaUnlockResult(platform: p, status: MediaUnlockStatus.failed),
-        );
-      }
-      final nextTesting = Set<MediaPlatform>.from(state.value.testingPlatforms)
-        ..removeAll(targetPlatforms);
-      state.value = state.value.copyWith(
-        isLoading: isFullCheck ? false : state.value.isLoading,
-        results: fallbackResults,
-        testingPlatforms: nextTesting,
-        lastChecked: DateTime.now(),
-      );
     }
+    if (requestId != _requestId) return;
+    final nextResults = Map<MediaPlatform, MediaUnlockResult>.from(
+      state.value.results,
+    );
+    for (final platform in targetPlatforms) {
+      nextResults[platform] =
+          completedResults[platform] ??
+          MediaUnlockResult(
+            platform: platform,
+            status: MediaUnlockStatus.failed,
+          );
+    }
+    state.value = state.value.copyWith(
+      results: nextResults,
+      testingPlatforms: Set<MediaPlatform>.from(state.value.testingPlatforms)
+        ..removeWhere(
+          (p) => targetPlatforms.contains(p) && !_pendingPlatforms.contains(p),
+        ),
+      lastChecked: DateTime.now(),
+    );
   }
 
   void checkPinned({bool force = false, List<MediaPlatform>? platforms}) {
@@ -2477,26 +2822,25 @@ class MediaUnlockStateNotifier {
     checkPlatforms(targets, force: force, isFullCheck: isFull);
   }
 
+  void invalidate() {
+    _requestId++;
+    _checker.cancel();
+    _nodeChangeTimer?.cancel();
+    _pendingPlatforms.clear();
+    _checkFuture = null;
+    state.value = const MediaUnlockState();
+  }
+
   void startCheckOnNodeChange() {
+    invalidate();
     final isRunning = globalState.appState.runTime != null;
     if (!isRunning) return;
     if (!globalState.hasMediaUnlockWidget) return;
     if (!globalState.config.appSetting.mediaUnlockRefreshOnNodeChange) return;
-    _checker.cancel();
-    _nodeChangeTimer?.cancel();
-    final nextResults = Map<MediaPlatform, MediaUnlockResult>.from(
-      state.value.results,
-    );
-    for (final p in pinnedPlatforms) {
-      nextResults.remove(p);
-    }
-    state.value = state.value.copyWith(
-      results: nextResults,
-      testingPlatforms: {},
-      isLoading: false,
-    );
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) return;
     _nodeChangeTimer = Timer(_nodeChangeDelay, () {
-      checkPinned(force: true);
+      checkPinned();
     });
   }
 
@@ -2516,6 +2860,16 @@ class MediaUnlockStateNotifier {
 }
 
 final mediaUnlockState = MediaUnlockStateNotifier();
+
+List<String> buildQuicDisableRules({
+  required bool excludeChina,
+  required bool isRussian,
+}) => [
+  if (excludeChina && !isRussian)
+    'AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((OR,((GEOSITE,geolocation-cn),(GEOIP,CN,no-resolve)))))),REJECT'
+  else
+    'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT',
+];
 
 /// item 6 (Bettbox 1.19.3) — the rules that make up loopback protection.
 ///

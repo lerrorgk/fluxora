@@ -1,16 +1,27 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:fluxora/clash/clash.dart';
 import 'package:fluxora/common/common.dart';
+import 'package:fluxora/common/diagnostic_redaction.dart';
+import 'package:fluxora/common/node_overrides.dart';
+import 'package:fluxora/manager/chain_proxy_manager.dart';
 import 'package:fluxora/manager/fixed_proxy_routes.dart';
+import 'package:fluxora/manager/mesh_manager.dart';
+import 'package:fluxora/manager/profile_chain_manager.dart';
+import 'package:fluxora/manager/warp_manager.dart';
 import 'package:fluxora/models/models.dart';
+import 'package:fluxora/models/node_cleanup.dart';
 import 'package:fluxora/models/node_share_link.dart';
+import 'package:fluxora/providers/providers.dart';
 import 'package:fluxora/state.dart';
 import 'package:fluxora/widgets/widgets.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
 import 'package:yaml/yaml.dart';
 import 'package:fluxora/views/proxies/node_details_dialog.dart';
+import 'package:fluxora/views/mesh/mesh_page.dart';
 
 class ProfileNodesView extends StatefulWidget {
   final Profile profile;
@@ -40,21 +51,40 @@ class ProfileNodesView extends StatefulWidget {
   @visibleForTesting
   static List<Map<String, dynamic>>? proxiesOverrideForTest;
 
+  @visibleForTesting
+  static Map<String, dynamic>? runtimeConfigOverrideForTest;
+
   @override
   State<ProfileNodesView> createState() => _ProfileNodesViewState();
 }
 
 enum _NodeSortMode { original, name, protocol, delay }
 
+typedef _RuntimeProxyIndex = ({
+  Map<String, MapEntry<dynamic, dynamic>> byName,
+  Map<String, List<MapEntry<dynamic, dynamic>>> byEndpoint,
+});
+typedef _SourceNodeIndex = Map<String, List<Map<String, dynamic>>>;
+
 class _ProfileNodesViewState extends State<ProfileNodesView> {
   late Profile _profile;
   List<Map<String, dynamic>> _proxies = [];
+  List<String> _protocols = [];
+  final Map<Map<String, dynamic>, ProfileNode> _sources = Map.identity();
+  Set<String> _ambiguousNames = {};
+  Set<String> _references = {};
+  final _failures = <String, ({String target, String url, int count})>{};
+  String? _loadError;
+  int _loadGeneration = 0;
 
-  /// 批量导出：进入选择模式后按节点名记录勾选项。
+  /// 同名节点按订阅来源分开，导出和测速不会串用另一个 Provider。
   bool _exportMode = false;
-  final Set<String> _selected = {};
+  final Set<(String?, String)> _selected = {};
   bool _isLoading = true;
   final Map<String, int?> _delays = {};
+  Object? _sortedProxiesCacheKey;
+  List<Map<String, dynamic>> _sortedProxiesCache = const [];
+  int _delayRevision = 0;
   _NodeSortMode _sortMode = _NodeSortMode.original;
   bool _batchTesting = false;
   bool _cancelBatch = false;
@@ -65,8 +95,15 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
   String? _protocolFilter;
   bool _onlyFailed = false;
 
+  void _invalidateSortedProxiesCache() {
+    _delayRevision++;
+    _sortedProxiesCacheKey = null;
+  }
+
   @override
   void dispose() {
+    _loadGeneration++;
+    _cancelBatch = true;
     _searchController.dispose();
     super.dispose();
   }
@@ -79,167 +116,208 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
   }
 
   Future<void> _loadProxies() async {
-    setState(() => _isLoading = true);
-    final list = ProfileNodesView.proxiesOverrideForTest ??
-        await ManualProxyHelper.getProfileProxies(_profile);
-    if (mounted) {
-      final names = {
-        for (final proxy in list)
-          if (proxy['name'] is String) proxy['name'] as String,
-      };
+    final generation = ++_loadGeneration;
+    setState(() {
+      _isLoading = true;
+      _loadError = null;
+      _cancelBatch = true;
+      _failures.clear();
+      _delays.removeWhere((_, delay) => delay == 0);
+      _invalidateSortedProxiesCache();
+    });
+    try {
+      final override = ProfileNodesView.proxiesOverrideForTest;
+      var references = <String>{};
+      final nodes = override == null
+          ? await ManualProxyHelper.getProfileNodes(
+              _profile,
+              onReferences: (names) => references = names,
+            )
+          : [for (final config in override) ProfileNode(config)];
+      if (!mounted || generation != _loadGeneration) return;
+      final names = {for (final node in nodes) node.name};
+      final keys = nodes.map((node) => node.key).toSet();
+      final proxies = nodes.map((node) => node.config).toList();
+      final protocols = {
+        for (final proxy in proxies)
+          if (proxy['type'] is String) (proxy['type'] as String).toUpperCase(),
+      }.toList()..sort();
+      final seen = <String>{};
+      final ambiguous = <String>{};
+      for (final node in nodes) {
+        if (node.storedOnly) continue;
+        if (!seen.add(node.name)) ambiguous.add(node.name);
+      }
       setState(() {
-        _proxies = list;
-        _delays.removeWhere((name, _) => !names.contains(name));
+        _proxies = proxies;
+        _protocols = protocols;
+        _sources
+          ..clear()
+          ..addEntries(nodes.map((node) => MapEntry(node.config, node)));
+        _delays.removeWhere(
+          (name, _) => !names.contains(name) || ambiguous.contains(name),
+        );
+        _invalidateSortedProxiesCache();
+        _ambiguousNames = ambiguous;
+        _references = references;
+        _selected.removeWhere((key) => !keys.contains(key));
+        _isLoading = false;
+      });
+    } catch (error) {
+      if (!mounted || generation != _loadGeneration) return;
+      setState(() {
+        _loadError = redactDiagnosticText(error.formatError);
         _isLoading = false;
       });
     }
   }
 
-  Future<void> _handleDeleteProxy(String proxyName) async {
+  ProfileNode _source(Map<String, dynamic> proxy) =>
+      _sources[proxy] ?? ProfileNode(proxy);
+
+  Future<void> _handleDeleteProxy(ProfileNode node) async {
+    final generation = _loadGeneration;
     final confirm = await globalState.showMessage(
       title: appLocalizations.confirmDelete,
-      message: TextSpan(
-        text: appLocalizations.confirmDeleteNodeMsg(proxyName),
-      ),
+      message: TextSpan(text: appLocalizations.confirmDeleteNodeMsg(node.name)),
     );
-    if (confirm != true) return;
-
-    final updated = await globalState.appController.safeRun(
-      () => ManualProxyHelper.deleteProxyFromProfile(_profile, proxyName),
-    );
-    if (!mounted || updated == null) return;
-    setState(() => _profile = updated);
-    await _loadProxies();
-    if (mounted) {
-      context.showNotifier(appLocalizations.nodeDeleted(proxyName));
-    }
-    // Reload core if active
-    if (globalState.config.currentProfileId == _profile.id ||
-        fixedProxyRoutes.usesSource(_profile.id)) {
-      globalState.appController.applyProfileDebounce(silence: true);
-    }
+    if (confirm != true || !mounted || generation != _loadGeneration) return;
+    await _deleteNames({node.name}, source: node);
   }
 
-  void _showBatchImportDialog() {
+  Future<void> _showBatchImportDialog() async {
     final controller = TextEditingController();
-    showDialog(
-      context: context,
-      builder: (ctx) {
-        return GlassAlertDialog(
-          title: Row(
-            children: [
-              const Icon(Icons.link_rounded, color: Colors.blueAccent),
-              const SizedBox(width: FluxoraSpacing.sm),
-              // item 4 — unwrapped this dialog title overflowed by 32 px at
-              // 320 dp and 72 px at 280 dp under the 1.4x text scale.
-              Flexible(
-                child: Text(
-                  appLocalizations.batchImportShareLinks,
-                  overflow: TextOverflow.ellipsis,
+    ModalRoute<dynamic>? dialogRoute;
+    try {
+      await showDialog(
+        context: context,
+        builder: (ctx) {
+          dialogRoute = ModalRoute.of(ctx);
+          return GlassAlertDialog(
+            title: Row(
+              children: [
+                const Icon(Icons.link_rounded, color: Colors.blueAccent),
+                const SizedBox(width: FluxoraSpacing.sm),
+                // item 4 — unwrapped this dialog title overflowed by 32 px at
+                // 320 dp and 72 px at 280 dp under the 1.4x text scale.
+                Flexible(
+                  child: Text(
+                    appLocalizations.batchImportShareLinks,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+            content: SizedBox(
+              width: 480,
+              // RC.7: this content is taller than a small window (the protocol
+              // list plus an 8-line input) and `AlertDialog` does not scroll its
+              // content, so it used to overflow by up to 497 px. Same treatment as
+              // `_ManualNodeFormDialog` below.
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${appLocalizations.batchImportSupportHint}\n'
+                      // 只列内核真正支持的协议：trojan-go / awg / juicity / naive
+                      // 是 sing-box 的东西，导入进来也加载不了。
+                      'vmess://, vless://, ss://, ssr://, trojan://, hy2://, hysteria://, tuic://, '
+                      'wireguard://, snell://, mierus://, anytls://, ssh://, shadow-tls://, socks5://, http://, direct://',
+                      style: TextStyle(
+                        fontSize: 12,
+                        // Secondary hint copy: the theme's muted foreground rather
+                        // than a fixed grey that ignores both brightnesses.
+                        color: ctx.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: FluxoraSpacing.md),
+                    TextField(
+                      controller: controller,
+                      maxLines: 8,
+                      decoration: InputDecoration(
+                        hintText: appLocalizations.batchImportPasteHint,
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: FluxoraSpacing.sm),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton.icon(
+                        icon: const Icon(Icons.paste_rounded, size: 16),
+                        label: Text(appLocalizations.pasteFromClipboard),
+                        onPressed: () async {
+                          final data = await Clipboard.getData(
+                            Clipboard.kTextPlain,
+                          );
+                          if (ctx.mounted && data?.text != null) {
+                            controller.text = data!.text!;
+                          }
+                        },
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ],
-          ),
-          content: SizedBox(
-            width: 480,
-            // RC.7: this content is taller than a small window (the protocol
-            // list plus an 8-line input) and `AlertDialog` does not scroll its
-            // content, so it used to overflow by up to 497 px. Same treatment as
-            // `_ManualNodeFormDialog` below.
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '${appLocalizations.batchImportSupportHint}\n'
-                    // 只列内核真正支持的协议：trojan-go / awg / juicity / naive
-                    // 是 sing-box 的东西，导入进来也加载不了。
-                    'vmess://, vless://, ss://, ssr://, trojan://, hy2://, hysteria://, tuic://, '
-                    'wireguard://, snell://, anytls://, ssh://, shadow-tls://, socks5://, http://, direct://',
-                    style: TextStyle(
-                      fontSize: 12,
-                      // Secondary hint copy: the theme's muted foreground rather
-                      // than a fixed grey that ignores both brightnesses.
-                      color: ctx.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: FluxoraSpacing.md),
-                  TextField(
-                    controller: controller,
-                    maxLines: 8,
-                    decoration: InputDecoration(
-                      hintText: appLocalizations.batchImportPasteHint,
-                      border: const OutlineInputBorder(),
-                    ),
-                  ),
-                  const SizedBox(height: FluxoraSpacing.sm),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton.icon(
-                      icon: const Icon(Icons.paste_rounded, size: 16),
-                      label: Text(appLocalizations.pasteFromClipboard),
-                      onPressed: () async {
-                        final data = await Clipboard.getData(
-                          Clipboard.kTextPlain,
-                        );
-                        if (data?.text != null) {
-                          controller.text = data!.text!;
-                        }
-                      },
-                    ),
-                  ),
-                ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: Text(appLocalizations.cancel),
               ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: Text(appLocalizations.cancel),
-            ),
-            FilledButton(
-              onPressed: () async {
-                final text = controller.text.trim();
-                if (text.isEmpty) return;
-                final parsedList = ManualProxyHelper.parseMultipleLinks(text);
-                if (parsedList.isEmpty) {
-                  if (ctx.mounted) {
-                    ctx.showSnackBar(appLocalizations.batchImportParseFailed);
+              FilledButton(
+                onPressed: () async {
+                  if (_isLoading) return;
+                  final text = controller.text.trim();
+                  if (text.isEmpty) return;
+                  final parsedList = ManualProxyHelper.parseMultipleLinks(text);
+                  if (parsedList.isEmpty) {
+                    if (ctx.mounted) {
+                      ctx.showSnackBar(appLocalizations.batchImportParseFailed);
+                    }
+                    return;
                   }
-                  return;
-                }
-                Navigator.of(ctx).pop();
-                setState(() => _isLoading = true);
-                final updated = await globalState.appController.safeRun(
-                  () => ManualProxyHelper.addOrUpdateProxiesToProfile(
-                    _profile,
-                    parsedList,
-                  ),
-                );
-                if (!mounted) return;
-                if (updated == null) {
-                  setState(() => _isLoading = false);
-                  return;
-                }
-                setState(() => _profile = updated);
-                await _loadProxies();
-                if (mounted) {
-                  context.showNotifier(
-                    appLocalizations.batchImportSuccess(parsedList.length),
-                  );
-                }
-                if (globalState.config.currentProfileId == _profile.id ||
-                    fixedProxyRoutes.usesSource(_profile.id)) {
-                  globalState.appController.applyProfileDebounce(silence: true);
-                }
-              },
-              child: Text(appLocalizations.confirmImport),
-            ),
-          ],
-        );
-      },
-    );
+                  setState(() => _isLoading = true);
+                  try {
+                    final updated =
+                        await ManualProxyHelper.addOrUpdateProxiesToProfile(
+                          _profile,
+                          parsedList,
+                        );
+                    if (!mounted) return;
+                    if (ctx.mounted) Navigator.of(ctx).pop();
+                    setState(() => _profile = updated);
+                    await _loadProxies();
+                    if (mounted) {
+                      context.showNotifier(
+                        appLocalizations.batchImportSuccess(parsedList.length),
+                      );
+                    }
+                    if (globalState.config.currentProfileId == _profile.id ||
+                        fixedProxyRoutes.usesSource(_profile.id)) {
+                      globalState.appController.applyProfileDebounce(
+                        silence: true,
+                      );
+                    }
+                  } catch (error) {
+                    if (ctx.mounted) {
+                      ctx.showSnackBar(redactDiagnosticText(error.formatError));
+                    }
+                  } finally {
+                    if (mounted) setState(() => _isLoading = false);
+                  }
+                },
+                child: Text(appLocalizations.confirmImport),
+              ),
+            ],
+          );
+        },
+      );
+    } finally {
+      await dialogRoute?.completed;
+      controller.dispose();
+    }
   }
 
   void _showAddManualNodeDialog() {
@@ -248,6 +326,7 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
       builder: (ctx) => _ManualNodeFormDialog(
         profile: _profile,
         onSaved: (updatedProfile) async {
+          if (!mounted) return;
           setState(() => _profile = updatedProfile);
           await _loadProxies();
           if (globalState.config.currentProfileId == _profile.id ||
@@ -301,33 +380,364 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
     }
   }
 
-  bool get _isActiveProfile =>
-      globalState.config.currentProfileId == _profile.id;
+  bool get _isActiveProfile {
+    final config = globalState.config;
+    if (config.currentProfileId == _profile.id) return true;
+
+    // A subscription can be active through the selected aggregate profile.
+    // Its source page should still be able to test the nodes that aggregate
+    // exposes through the running Core.
+    final aggregate = config.currentAggregate;
+    return aggregate != null &&
+        (aggregate.baseProfileId == _profile.id ||
+            aggregate.memberIds.contains(_profile.id));
+  }
 
   String get _testUrl {
     final configured = globalState.config.appSetting.testUrl.trim();
     return configured.isEmpty ? defaultTestUrl : configured;
   }
 
-  Future<void> _testProxy(String name) async {
+  String _testUrlForNode(String name) {
+    final container = ProviderScope.containerOf(context, listen: false);
+    final groups = container.read(groupsProvider);
+    Group? matchingGroup;
+    for (final group in groups) {
+      if (!group.all.any((proxy) => proxy.name == name)) continue;
+      if (group.name == _profile.currentGroupName) {
+        matchingGroup = group;
+        break;
+      }
+      matchingGroup ??= group;
+    }
+
+    final proxyState = container.read(getProxyCardStateProvider(name));
+    final fallbackUrl =
+        matchingGroup?.testUrl.getSafeValue(_testUrl) ?? _testUrl;
+    final configuredUrl = proxyState.testUrl.getSafeValue(fallbackUrl);
+    return container.read(getRealTestUrlProvider(configuredUrl));
+  }
+
+  bool get _usesScriptOverride =>
+      _profile.useScriptOverride &&
+      globalState.config.scriptProps.currentScript != null;
+
+  Future<Map<dynamic, dynamic>> _readRuntimeProxyConfigs({
+    Iterable<String> sourceNames = const [],
+  }) async {
+    final proxies = Map<dynamic, dynamic>.from(
+      await clashCore.clashInterface.getProxies(),
+    );
+    final providers = await clashCore.getExternalProviders();
+    for (final provider in providers) {
+      for (final proxy in provider.proxies ?? const []) {
+        if (proxy is! Map || proxy['name'] is! String) continue;
+        proxies.putIfAbsent(proxy['name'], () => proxy);
+      }
+    }
+    final runtimeNames = _indexRuntimeProxyConfigs(proxies).byName;
+    if (sourceNames.any((name) => !runtimeNames.containsKey(name))) {
+      await _mergeAppliedProxyConfigs(proxies);
+    }
+    return proxies;
+  }
+
+  Future<void> _mergeAppliedProxyConfigs(Map<dynamic, dynamic> proxies) async {
+    Map<String, dynamic>? config =
+        ProfileNodesView.runtimeConfigOverrideForTest;
+    if (config == null) {
+      try {
+        final file = File(await appPath.configFilePath);
+        if (await file.exists()) {
+          final parsed = loadYaml(await file.readAsString());
+          if (parsed is Map) {
+            config = ManualProxyHelper.deepConvertYamlMap(parsed);
+          }
+        }
+      } catch (_) {
+        // Keep name-based tests available when the local config snapshot
+        // cannot be read; it is only needed to map nodes renamed by a script.
+      }
+    }
+    final entries = config?['proxies'];
+    if (entries is! List) return;
+    for (final raw in entries) {
+      if (raw is! Map || raw['name'] is! String) continue;
+      final name = raw['name'] as String;
+      final live = proxies[name];
+      if (live is! Map || live['all'] is List) continue;
+      final applied = Map<dynamic, dynamic>.from(raw);
+      applied.putIfAbsent('provider-name', () => live['provider-name']);
+      proxies[name] = applied;
+    }
+  }
+
+  String? _nodeEndpointKey(Map node) {
+    final type = node['type']?.toString().toLowerCase();
+    final server = node['server']?.toString();
+    final port = node['port']?.toString();
+    if (type == null ||
+        type.isEmpty ||
+        server == null ||
+        server.isEmpty ||
+        port == null ||
+        port.isEmpty) {
+      return null;
+    }
+    return jsonEncode([type, server, port]);
+  }
+
+  _RuntimeProxyIndex _indexRuntimeProxyConfigs(Map proxies) {
+    final byName = <String, MapEntry<dynamic, dynamic>>{};
+    final byEndpoint = <String, List<MapEntry<dynamic, dynamic>>>{};
+    for (final entry in proxies.entries) {
+      final proxy = entry.value;
+      if (proxy is! Map || proxy['all'] is List) continue;
+      byName[entry.key.toString()] = entry;
+      final key = _nodeEndpointKey(proxy);
+      if (key == null) continue;
+      byEndpoint.putIfAbsent(key, () => []).add(entry);
+    }
+    return (byName: byName, byEndpoint: byEndpoint);
+  }
+
+  _SourceNodeIndex _indexSourceNodes() {
+    final index = <String, List<Map<String, dynamic>>>{};
+    for (final proxy in _proxies) {
+      final key = _nodeEndpointKey(proxy);
+      if (key == null) continue;
+      index.putIfAbsent(key, () => []).add(proxy);
+    }
+    return index;
+  }
+
+  String? _runtimeNodeName(
+    String name,
+    Map<String, dynamic> source,
+    _RuntimeProxyIndex runtimeProxies,
+    _SourceNodeIndex sourceNodes,
+  ) {
+    // The Core's live `/proxies` snapshot intentionally exposes proxy names
+    // and status, not connection credentials or endpoint details. If the
+    // source name is present as a leaf proxy, use that exact runtime target;
+    // requiring server/port here makes every script-enabled test disappear
+    // against the real IPC response shape.
+    final exact = runtimeProxies.byName[name];
+    if (exact?.value is Map &&
+        _matchesRuntimeProvider(source, exact!.value as Map)) {
+      return name;
+    }
+
+    final key = _nodeEndpointKey(source);
+    if (key == null) return null;
+    final candidates = runtimeProxies.byEndpoint[key] ?? const [];
+    final matches = <String>[];
+    for (final entry in candidates) {
+      final runtime = entry.value;
+      if (runtime is! Map) continue;
+      if (_sameNodeIdentity(source, runtime) &&
+          _matchesRuntimeProvider(source, runtime)) {
+        matches.add(entry.key.toString());
+      }
+    }
+    if (matches.length != 1) return null;
+    final matchedRuntime =
+        candidates
+                .firstWhere((entry) => entry.key.toString() == matches.single)
+                .value
+            as Map;
+    final matchingSources = (sourceNodes[key] ?? const [])
+        .where(
+          (candidate) =>
+              _sameNodeIdentity(candidate, matchedRuntime) &&
+              _matchesRuntimeProvider(candidate, matchedRuntime),
+        )
+        .length;
+    return matchingSources == 1 ? matches.single : null;
+  }
+
+  bool _matchesRuntimeProvider(Map<String, dynamic> source, Map runtime) {
+    final sourceProvider = _source(source).provider;
+    final runtimeProvider = runtime['provider-name']?.toString();
+    if (sourceProvider == null) {
+      return runtimeProvider == null || runtimeProvider.isEmpty;
+    }
+    return runtimeProvider == sourceProvider;
+  }
+
+  bool _sameNodeIdentity(Map<String, dynamic> source, Map runtime) {
+    if (source['type']?.toString().toLowerCase() !=
+            runtime['type']?.toString().toLowerCase() ||
+        source['server'] == null ||
+        source['port'] == null ||
+        source['server'] != runtime['server'] ||
+        source['port'].toString() != runtime['port']?.toString()) {
+      return false;
+    }
+
+    // A script may rename a node. Match only when the runtime adapter retains
+    // the source endpoint and every supplied credential/transport identity
+    // field, and the result is unique. Never infer a mapping from a similar
+    // name or server alone.
+    const identityFields = {
+      'uuid',
+      'password',
+      'cipher',
+      'username',
+      'token',
+      'auth',
+      'alterId',
+      'client-fingerprint',
+      'servername',
+      'sni',
+      'flow',
+      'network',
+      'ws-opts',
+      'grpc-opts',
+      'reality-opts',
+      'tls',
+      'plugin',
+      'plugin-opts',
+      'obfs',
+      'private-key',
+      'public-key',
+      'pre-shared-key',
+      'ip',
+      'ipv6',
+      'mtu',
+      'up',
+      'down',
+      'dialer-proxy',
+      'skip-cert-verify',
+      'alpn',
+      'socks5',
+    };
+    for (final key in identityFields) {
+      if (!source.containsKey(key) || source[key] == null) continue;
+      if (!runtime.containsKey(key) ||
+          jsonEncode(_canonicalValue(source[key])) !=
+              jsonEncode(_canonicalValue(runtime[key]))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  Object? _canonicalValue(Object? value) {
+    if (value is Map) {
+      final keys = value.keys.map((key) => key.toString()).toList()..sort();
+      return {
+        for (final key in keys)
+          key: _canonicalValue(
+            value.entries
+                .firstWhere((entry) => entry.key.toString() == key)
+                .value,
+          ),
+      };
+    }
+    if (value is List) {
+      return value.map(_canonicalValue).toList();
+    }
+    return value;
+  }
+
+  Future<void> _testProxy(
+    String name, {
+    Map<String, dynamic>? source,
+    _RuntimeProxyIndex? runtimeProxyIndex,
+    _SourceNodeIndex? sourceNodeIndex,
+  }) async {
+    final generation = _loadGeneration;
     if (_delays[name] == 0) return;
+    if (_ambiguousNames.contains(name)) {
+      context.showSnackBar(appLocalizations.uiProviderNodeAmbiguous(name));
+      return;
+    }
     if (!_isActiveProfile) {
       if (mounted) {
         context.showSnackBar(appLocalizations.nodeTestUnavailable);
       }
       return;
     }
-    setState(() => _delays[name] = 0);
+    final sourceConfig =
+        source ??
+        _proxies.firstWhere(
+          (proxy) => proxy['name']?.toString() == name,
+          orElse: () => <String, dynamic>{'name': name},
+        );
+    var runtimeName = name;
+    if (_usesScriptOverride) {
+      _RuntimeProxyIndex liveProxies;
+      try {
+        liveProxies =
+            runtimeProxyIndex ??
+            _indexRuntimeProxyConfigs(
+              await _readRuntimeProxyConfigs(sourceNames: [name]),
+            );
+      } catch (_) {
+        if (mounted && generation == _loadGeneration) {
+          context.showSnackBar(appLocalizations.networkErrorRetryLater);
+        }
+        return;
+      }
+      runtimeName =
+          _runtimeNodeName(
+            name,
+            sourceConfig,
+            liveProxies,
+            sourceNodeIndex ?? _indexSourceNodes(),
+          ) ??
+          '';
+      if (runtimeName.isEmpty) {
+        // Script-filtered or ambiguously transformed source nodes are not
+        // running targets. Leave them unmeasured instead of showing a false
+        // timeout for a name that the Core cannot resolve.
+        if (mounted && generation == _loadGeneration) {
+          setState(() {
+            _delays.remove(name);
+            _failures.remove(name);
+            _invalidateSortedProxiesCache();
+          });
+        }
+        return;
+      }
+    }
+    if (!mounted || generation != _loadGeneration || _delays[name] == 0) return;
+    final testUrl = _testUrlForNode(runtimeName);
+    setState(() {
+      _delays[name] = 0;
+      _invalidateSortedProxiesCache();
+    });
     try {
-      final result = await clashCore.getDelay(_testUrl, name);
+      final result = await clashCore.getDelay(testUrl, runtimeName);
       final value = result.value;
-      if (!mounted) return;
+      if (!mounted || generation != _loadGeneration) return;
       setState(() {
+        if (value != null &&
+            value < 0 &&
+            result.name == runtimeName &&
+            result.url == testUrl &&
+            _isActiveProfile) {
+          final last = _failures[name];
+          final repeated = last?.target == runtimeName && last?.url == testUrl;
+          _failures[name] = (
+            target: runtimeName,
+            url: testUrl,
+            count: repeated ? 2 : 1,
+          );
+        } else {
+          _failures.remove(name);
+        }
         _delays[name] = value == null || value <= 0 ? -1 : value;
+        _invalidateSortedProxiesCache();
       });
     } catch (_) {
-      if (!mounted) return;
-      setState(() => _delays[name] = -1);
+      if (!mounted || generation != _loadGeneration) return;
+      setState(() {
+        _failures.remove(name);
+        _delays[name] = -1;
+        _invalidateSortedProxiesCache();
+      });
     }
   }
 
@@ -340,38 +750,79 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
       context.showSnackBar(appLocalizations.nodeTestUnavailable);
       return;
     }
-    final names = _sortedProxies
-        .map((proxy) => proxy['name']?.toString())
-        .whereType<String>()
+    final nodes = _sortedProxies
+        .where((proxy) => proxy['name'] is String)
+        .where((proxy) => !_source(proxy).retired)
+        .where((proxy) => !_ambiguousNames.contains(proxy['name']?.toString()))
         .toList();
-    if (names.isEmpty) return;
+    if (nodes.isEmpty) return;
+    _RuntimeProxyIndex? runtimeProxyIndex;
+    _SourceNodeIndex? sourceNodeIndex;
+    if (_usesScriptOverride) {
+      try {
+        runtimeProxyIndex = _indexRuntimeProxyConfigs(
+          await _readRuntimeProxyConfigs(
+            sourceNames: nodes.map((proxy) => proxy['name'].toString()),
+          ),
+        );
+        sourceNodeIndex = _indexSourceNodes();
+      } catch (_) {
+        if (mounted) {
+          context.showSnackBar(appLocalizations.networkErrorRetryLater);
+        }
+        return;
+      }
+    }
+    if (!mounted) return;
     setState(() {
       _batchTesting = true;
       _cancelBatch = false;
       _batchDone = 0;
-      _batchTotal = names.length;
+      _batchTotal = nodes.length;
     });
     var next = 0;
     Future<void> worker() async {
       while (true) {
         if (_cancelBatch) return;
         final index = next++;
-        if (index >= names.length) return;
-        await _testProxy(names[index]);
+        if (index >= nodes.length) return;
+        final node = nodes[index];
+        await _testProxy(
+          node['name'].toString(),
+          source: node,
+          runtimeProxyIndex: runtimeProxyIndex,
+          sourceNodeIndex: sourceNodeIndex,
+        );
         if (!mounted) return;
         setState(() => _batchDone++);
       }
     }
 
-    await Future.wait(List.generate(4, (_) => worker()));
+    final concurrencyLimit = globalState.config.proxiesStyle.concurrencyLimit
+        .clamp(1, maxConcurrentDelayTests);
+    await Future.wait(List.generate(concurrencyLimit, (_) => worker()));
     if (!mounted) return;
     setState(() => _batchTesting = false);
   }
 
   List<Map<String, dynamic>> get _sortedProxies {
-    final delays = ProfileNodesView.delaysOverrideForTest ?? _delays;
     final query = _query.trim().toLowerCase();
+    final delayOverride = ProfileNodesView.delaysOverrideForTest;
+    final delays = delayOverride ?? _delays;
+    final cacheKey = (
+      _proxies,
+      _exportMode,
+      query,
+      _protocolFilter,
+      _onlyFailed,
+      _sortMode,
+      _sortMode == _NodeSortMode.delay || _onlyFailed ? _delayRevision : null,
+      delayOverride,
+    );
+    if (_sortedProxiesCacheKey == cacheKey) return _sortedProxiesCache;
+
     final list = _proxies.where((proxy) {
+      if (_exportMode && _source(proxy).retired) return false;
       final name = (proxy['name']?.toString() ?? '').toLowerCase();
       final server = (proxy['server']?.toString() ?? '').toLowerCase();
       final type = (proxy['type']?.toString() ?? '').toLowerCase();
@@ -390,8 +841,16 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
     }).toList();
     switch (_sortMode) {
       case _NodeSortMode.original:
-        return list;
+        break;
       case _NodeSortMode.name:
+        // A rebuild can happen for each batch-test result. Cache the page
+        // projection above and compute each node's pinyin key only once per
+        // sort, rather than from every O(n log n) comparator call.
+        final pinyinByName = <String, String>{};
+        for (final proxy in list) {
+          final name = proxy['name']?.toString() ?? '';
+          pinyinByName.putIfAbsent(name, () => utils.getPinyin(name));
+        }
         list.sort((a, b) {
           final aName = a['name']?.toString() ?? '';
           final bName = b['name']?.toString() ?? '';
@@ -399,8 +858,8 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
           // first-character pinyin compared case-insensitively, then the whole
           // name by code point. Both pages must agree on one order.
           final byPinyin = utils.sortByChar(
-            utils.getPinyin(aName),
-            utils.getPinyin(bName),
+            pinyinByName[aName] ?? '',
+            pinyinByName[bName] ?? '',
           );
           if (byPinyin != 0) return byPinyin;
           return aName.compareTo(bName);
@@ -427,12 +886,14 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
         });
         break;
     }
-    return list;
+    _sortedProxiesCacheKey = cacheKey;
+    _sortedProxiesCache = list;
+    return _sortedProxiesCache;
   }
 
-  void _toggleSelected(String name) {
+  void _toggleSelected((String?, String) key) {
     setState(() {
-      if (!_selected.remove(name)) _selected.add(name);
+      if (!_selected.remove(key)) _selected.add(key);
     });
   }
 
@@ -441,7 +902,7 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
   /// 复制而不是只展示：这些链接的用途就是粘到导入框里，剪贴板是最近的一步。
   Future<void> _exportSelected() async {
     final chosen = _proxies
-        .where((p) => _selected.contains(p['name']?.toString() ?? ''))
+        .where((p) => !_source(p).retired && _selected.contains(_source(p).key))
         .toList();
     if (chosen.isEmpty) {
       context.showSnackBar(appLocalizations.nodeExportEmpty);
@@ -462,143 +923,272 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
     context.showSnackBar(appLocalizations.nodeExportDone);
   }
 
-  List<String> get _protocols {
-    final values = {
-      for (final proxy in _proxies)
-        if (proxy['type'] is String)
-          (proxy['type'] as String).toUpperCase(),
-    }.toList()..sort();
-    return values;
-  }
-
   void _clearResults() {
-    setState(_delays.clear);
-  }
-
-  String _fingerprint(Map<String, dynamic> proxy) {
-    const keys = [
-      'type',
-      'server',
-      'port',
-      'uuid',
-      'password',
-      'cipher',
-      'network',
-      'servername',
-      'sni',
-      'flow',
-      'auth',
-      'username',
-      'ws-opts',
-      'grpc-opts',
-      'reality-opts',
-    ];
-    return keys
-        .map((key) => '$key=${jsonEncode(proxy[key])}')
-        .join('|');
-  }
-
-  List<List<Map<String, dynamic>>> get _duplicateGroups {
-    final groups = <String, List<Map<String, dynamic>>>{};
-    for (final proxy in _proxies) {
-      groups.putIfAbsent(_fingerprint(proxy), () => []).add(proxy);
-    }
-    return groups.values.where((group) => group.length > 1).toList();
-  }
-
-  Future<void> _deleteNames(Set<String> names) async {
-    if (names.isEmpty) return;
-    final result = await globalState.appController.safeRun(
-      () => ManualProxyHelper.deleteProxiesFromProfile(_profile, names),
-    );
-    if (!mounted || result == null) return;
     setState(() {
-      _profile = result.profile;
-      _delays.removeWhere((name, _) => names.contains(name));
-      _selected.removeWhere(names.contains);
+      _delays.clear();
+      _failures.clear();
+      _invalidateSortedProxiesCache();
     });
-    await _loadProxies();
-    if (result.removed == 0) {
-      // 文件没变（YAML 解析失败 / `proxies` 不是列表 / 文件还没落盘）。以前这里
-      // 照样报"已删除 N 个"，用户看到的就是点了没反应、提示却说删了。
-      if (mounted) {
-        context.showNotifier(appLocalizations.nodeDeleteNoChange);
-      }
-      return;
-    }
-    if (globalState.config.currentProfileId == _profile.id ||
-        fixedProxyRoutes.usesSource(_profile.id)) {
-      globalState.appController.applyProfileDebounce(silence: true);
-    }
-    if (mounted) {
-      context.showNotifier(appLocalizations.nodeDeletedCount(result.removed));
-    }
   }
 
-  Future<void> _deleteDuplicates() async {
-    final groups = _duplicateGroups;
-    if (groups.isEmpty) {
-      context.showSnackBar(appLocalizations.nodeDuplicatesNone);
-      return;
-    }
+  Set<String> _bindingNames() {
+    final config = globalState.config;
+    final profile = config.profiles.getProfile(_profile.id) ?? _profile;
+    final local = profileChainManager.getChain(profile.id);
+    final chain = chainProxyManager.config;
+    final overrides = NodeOverrideStore.instance;
     final names = <String>{
-      for (final group in groups)
-        for (final proxy in group.skip(1))
-          if (proxy['name'] is String) proxy['name'] as String,
+      ...profile.selectedMap.values,
+      ...nodeReferences({'dns': config.patchClashConfig.dns.toJson()}),
+      ?local.preProxy,
+      ?local.landingProxy,
+      chain.defaultDialerProxy,
+      ...chain.frontHops,
+      chain.hop1Node,
+      chain.hop2Node,
+      chain.hop3Node,
+      for (final landing in chain.landingProxies) ?landing.dialerProxy,
+      for (final route in fixedProxyRoutes.routes)
+        for (final hop in route.hops)
+          if (hop.source == profile.id) hop.node,
+      warpManager.config.defaultDialerProxy,
     };
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => GlassAlertDialog(
-        title: Text(appLocalizations.nodeDeleteDuplicates),
-        content: Text(
-          '${appLocalizations.nodeDuplicatesFound(groups.length)}\n'
-          '${appLocalizations.nodeDuplicatesDelete(names.length)}',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: Text(appLocalizations.cancel),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: Text(appLocalizations.delete),
-          ),
-        ],
-      ),
-    );
-    if (confirmed == true) await _deleteNames(names);
+    for (final node in _sources.values) {
+      final fields = overrides.overridesFor(profile.id, node.name);
+      if (fields != null && fields.isNotEmpty) {
+        names.add(node.name);
+        names.addAll(nodeReferences(fields));
+      }
+      final rename = overrides.renameFor(profile.id, node.name);
+      if (rename != null) names.addAll([node.name, rename]);
+    }
+    for (final data in [
+      profile.overrideData,
+      config.aggregateOverrideData,
+      for (final aggregate in config.aggregates) ?aggregate.overrideData,
+    ]) {
+      for (final rule in [
+        ...data.rule.overrideRules,
+        ...data.rule.addedRules,
+      ]) {
+        final target = ParsedRule.parseString(rule.value).ruleTarget;
+        if (target != null) names.add(target);
+      }
+    }
+    // Aggregates disambiguate members with a generated "[alias] " prefix.
+    for (final member in config.profiles) {
+      names.addAll(
+        member.selectedMap.values.where((value) => value.startsWith('[')),
+      );
+    }
+    return {
+      ...names,
+      for (final name in names)
+        if (name.startsWith('[') && name.contains('] '))
+          name.substring(name.indexOf('] ') + 2),
+    };
   }
 
-  Future<void> _cleanUnavailable() async {
-    final names = <String>{
+  NodeCleanupPlan _plan(
+    Iterable<ProfileNode> nodes,
+    Set<String> references,
+    bool failed,
+  ) => NodeCleanupPlan(
+    nodes,
+    references: {...references, ..._bindingNames()},
+    failed: failed
+        ? {
+            for (final entry in _failures.entries)
+              if (_isActiveProfile &&
+                  entry.value.count >= 2 &&
+                  _delays[entry.key] == -1)
+                entry.key,
+          }
+        : null,
+  );
+
+  Future<void> _deleteNames(
+    Set<String> names, {
+    ProfileNode? source,
+    Future<bool> Function()? stillCurrent,
+  }) async {
+    names = names.intersection({
       for (final proxy in _proxies)
-        if ((_delays[proxy['name']?.toString() ?? ''] ?? 0) < 0)
-          proxy['name']?.toString() ?? '',
-    }..removeWhere((name) => name.isEmpty);
-    if (names.isEmpty) {
-      context.showSnackBar(appLocalizations.nodeCleanUnavailableNone);
+        if (_source(proxy).isEditable) _source(proxy).name,
+    });
+    if (names.isEmpty) return;
+    try {
+      final result = source != null && source.storedOnly
+          ? (
+              profile: _profile,
+              removed: await ManualProxyHelper.deleteStoredLegacyNode(
+                _profile,
+                source,
+              ),
+            )
+          : await ManualProxyHelper.deleteProxiesFromProfile(
+              _profile,
+              names,
+              expectedType: source?.config['type']?.toString(),
+              stillCurrent: stillCurrent,
+            );
+      if (!mounted) return;
+      setState(() {
+        _profile = result.profile;
+        if (source?.storedOnly == true || result.removed == 0) return;
+        _delays.removeWhere((name, _) => names.contains(name));
+        _invalidateSortedProxiesCache();
+        _selected.removeWhere(
+          (key) => key.$1 == null && names.contains(key.$2),
+        );
+      });
+      await _loadProxies();
+      if (result.removed == 0) {
+        // 文件没变（YAML 解析失败 / `proxies` 不是列表 / 文件还没落盘）。以前这里
+        // 照样报"已删除 N 个"，用户看到的就是点了没反应、提示却说删了。
+        if (mounted) {
+          context.showNotifier(appLocalizations.nodeDeleteNoChange);
+        }
+        return;
+      }
+      if ((globalState.config.currentProfileId == _profile.id ||
+              fixedProxyRoutes.usesSource(_profile.id)) &&
+          source?.storedOnly != true &&
+          !_sources.values.any(
+            (n) => n.retired && !n.storedOnly && n.isEditable,
+          )) {
+        globalState.appController.applyProfileDebounce(silence: true);
+      }
+      if (mounted) {
+        context.showNotifier(appLocalizations.nodeDeletedCount(result.removed));
+      }
+    } catch (error) {
+      if (mounted) {
+        context.showNotifier(
+          stillCurrent == null
+              ? redactDiagnosticText(error.formatError)
+              : appLocalizations.nodeDeleteNoChange,
+        );
+      }
+    }
+  }
+
+  Future<void> _deleteDuplicates() => _confirmCleanup(failed: false);
+
+  Future<void> _cleanUnavailable() => _confirmCleanup(failed: true);
+
+  Future<void> _confirmCleanup({required bool failed}) async {
+    final generation = _loadGeneration;
+    final meshGeneration = meshManager.generation;
+    final Set<String> fronts;
+    try {
+      await NodeOverrideStore.instance.ensureLoaded();
+      fronts = await meshManager.frontReferences(_profile.id);
+    } catch (_) {
+      if (mounted) context.showNotifier(appLocalizations.nodeDeleteNoChange);
       return;
     }
+    if (!mounted || generation != _loadGeneration) return;
+    if (meshManager.busy || meshManager.generation != meshGeneration) {
+      context.showNotifier(appLocalizations.nodeDeleteNoChange);
+      return;
+    }
+    final version = globalState.config.profiles
+        .getProfile(_profile.id)
+        ?.lastUpdateDate;
+    final nodes = _proxies.map(_source).toList();
+    final plan = _plan(nodes, {..._references, ...fronts}, failed);
+    final l = appLocalizations;
+    if (plan.remove.isEmpty &&
+        plan.protected.isEmpty &&
+        plan.different.isEmpty) {
+      context.showSnackBar(
+        failed ? l.nodeCleanupFailures : l.nodeDuplicatesNone,
+      );
+      return;
+    }
+    final rows = [
+      for (final name in plan.keep) (l.nodeCleanupKeep, name),
+      for (final name in plan.remove) (l.delete, name),
+      for (final name in plan.protected) (l.nodeCleanupProtected, name),
+      for (final name in plan.different) (l.nodeCleanupDifferent, name),
+    ];
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => GlassAlertDialog(
-        title: Text(appLocalizations.nodeCleanUnavailable),
-        content: Text(
-          appLocalizations.nodeCleanUnavailableConfirm(names.length),
+        title: Text(failed ? l.nodeCleanUnavailable : l.nodeDeleteDuplicates),
+        content: SizedBox(
+          width: 400,
+          child: ListView.builder(
+            shrinkWrap: true,
+            itemCount: rows.length + 1,
+            itemBuilder: (_, index) {
+              if (index == 0) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      failed
+                          ? l.nodeCleanupFailures
+                          : plan.keep.isEmpty
+                          ? l.nodeDuplicatesNone
+                          : l.nodeCleanupIdentical,
+                    ),
+                    if (_profile.url.isNotEmpty && plan.remove.isNotEmpty)
+                      Text(l.nodeCleanupRenewal),
+                  ],
+                );
+              }
+              final (action, name) = rows[index - 1];
+              return Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text('$action · ${redactDiagnosticText(name)}'),
+              );
+            },
+          ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: Text(appLocalizations.cancel),
+            child: Text(l.cancel),
           ),
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: Text(appLocalizations.delete),
-          ),
+          if (plan.remove.isNotEmpty)
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: Text('${l.delete} (${plan.remove.length})'),
+            ),
         ],
       ),
     );
-    if (confirmed == true) await _deleteNames(names);
+    if (confirmed != true || !mounted || generation != _loadGeneration) return;
+    await _deleteNames(
+      plan.remove,
+      stillCurrent: () async {
+        var references = <String>{};
+        final latest = await ManualProxyHelper.getProfileNodes(
+          _profile,
+          onReferences: (names) => references = names,
+        );
+        references.addAll(await meshManager.frontReferences(_profile.id));
+        if (!mounted || generation != _loadGeneration) return false;
+        final current = globalState.config.profiles.getProfile(_profile.id);
+        if (current == null ||
+            meshManager.busy ||
+            meshManager.generation != meshGeneration ||
+            current.isUpdating ||
+            current.lastUpdateDate != version ||
+            current.url != _profile.url ||
+            current.ageSecretKey != _profile.ageSecretKey) {
+          return false;
+        }
+        if (!sameNodeSnapshot(nodes, latest)) return false;
+        return _plan(
+          latest,
+          references,
+          failed,
+        ).remove.containsAll(plan.remove);
+      },
+    );
   }
 
   Future<void> _updateSubscription() async {
@@ -646,8 +1236,7 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
                 FilterChip(
                   label: Text(appLocalizations.nodeAllProtocols),
                   selected: _protocolFilter == null,
-                  onSelected: (_) =>
-                      setState(() => _protocolFilter = null),
+                  onSelected: (_) => setState(() => _protocolFilter = null),
                 ),
                 for (final protocol in _protocols) ...[
                   const SizedBox(width: 6),
@@ -680,16 +1269,16 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
   }) {
     final colorScheme = context.colorScheme;
     final name = proxy['name']?.toString() ?? appLocalizations.unnamedNode;
-    final type = proxy['type']?.toString().toUpperCase() ?? 'PROXY';
+    final type =
+        proxy['type']?.toString().toUpperCase() ?? appLocalizations.proxies;
     final server = proxy['server']?.toString() ?? '';
     final port = proxy['port']?.toString() ?? '';
     final protoColor = _getProtocolColor(type);
-    final selected = _selected.contains(name);
+    final source = _source(proxy);
+    final selected = _selected.contains(source.key);
 
     return Card(
-      margin: grid
-          ? EdgeInsets.zero
-          : const EdgeInsets.only(bottom: 10),
+      margin: grid ? EdgeInsets.zero : const EdgeInsets.only(bottom: 10),
       elevation: 0,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(FluxoraRadius.card),
@@ -701,16 +1290,18 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
       ),
       child: InkWell(
         borderRadius: BorderRadius.circular(FluxoraRadius.card),
-        onTap: _exportMode ? () => _toggleSelected(name) : null,
+        onTap: _exportMode ? () => _toggleSelected(source.key) : null,
         onLongPress: () {
+          if (source.retired) return;
           if (_exportMode) {
-            _toggleSelected(name);
+            _toggleSelected(source.key);
             return;
           }
           showNodeDetailsDialog(
             context,
             proxyName: name,
             profileId: _profile.id,
+            sourceConfig: source.isEditable ? null : proxy,
           );
         },
         child: Padding(
@@ -751,7 +1342,7 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
                       style: const TextStyle(fontWeight: FontWeight.w600),
                     ),
                   ),
-                  if (!_exportMode)
+                  if (!_exportMode && source.isEditable)
                     IconButton(
                       visualDensity: VisualDensity.compact,
                       icon: Icon(
@@ -763,7 +1354,16 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
                         size: 20,
                       ),
                       tooltip: appLocalizations.deleteNode,
-                      onPressed: () => _handleDeleteProxy(name),
+                      onPressed: () => _handleDeleteProxy(source),
+                    ),
+                  if (!_exportMode && !source.isEditable)
+                    Tooltip(
+                      message: context.l10n.nodeProviderReadOnly,
+                      child: Icon(
+                        Icons.cloud_outlined,
+                        size: 20,
+                        color: colorScheme.onSurfaceVariant,
+                      ),
                     ),
                 ],
               ),
@@ -777,24 +1377,50 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
                 style: TextStyle(
                   color: colorScheme.onSurfaceVariant,
                   fontSize: 12,
-                  fontFamily: 'monospace',
+                  fontFamily: server.isNotEmpty ? 'monospace' : null,
                 ),
               ),
               const SizedBox(height: FluxoraSpacing.sm),
               Row(
                 children: [
-                  if (!_exportMode)
+                  if (source.retired)
+                    Expanded(
+                      child: Tooltip(
+                        message: context.l10n.meshUnsupported,
+                        child: Text(
+                          context.l10n.meshUnsupported,
+                          maxLines: grid ? 1 : null,
+                          overflow: grid ? TextOverflow.ellipsis : null,
+                          style: context.textTheme.labelMedium,
+                        ),
+                      ),
+                    )
+                  else if (!_exportMode)
                     FluxoraLatencyBadge(
                       delay: _delays[name],
                       dense: true,
                       timeoutLabel: appLocalizations.timeoutLabel,
                       onTap: () => _testProxy(name),
                     ),
-                  const Spacer(),
+                  const SizedBox(width: FluxoraSpacing.sm),
+                  if (!source.retired || source.provider != null)
+                    Expanded(
+                      child: source.provider == null
+                          ? const SizedBox.shrink()
+                          : Text(
+                              source.provider!,
+                              textAlign: TextAlign.end,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: context.textTheme.labelSmall?.copyWith(
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                    ),
                   if (_exportMode)
                     Checkbox(
                       value: selected,
-                      onChanged: (_) => _toggleSelected(name),
+                      onChanged: (_) => _toggleSelected(source.key),
                     ),
                 ],
               ),
@@ -856,131 +1482,176 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
   @override
   Widget build(BuildContext context) {
     final visibleProxies = _sortedProxies;
+    final hasNodes = !_isLoading && _loadError == null && _proxies.isNotEmpty;
+    final width = MediaQuery.sizeOf(context).width;
+    final nodeListBottomReserve =
+        64 + MediaQuery.textScalerOf(context).scale(16);
+    final compact = width < 380;
+    final name = _profile.label ?? _profile.id;
+    final title = context.l10n.nodeManagement(name);
     return CommonScaffold(
-      titleWidget: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
+      actionsInCapsule: true,
+      titleWidget: Tooltip(
+        message: title,
         child: EmojiText(
-          appLocalizations.nodeManagement(_profile.label ?? _profile.id),
+          _exportMode
+              ? context.l10n.selectedCountTitle('${_selected.length}')
+              : width < 600
+              ? name
+              : title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
         ),
       ),
       actions: [
-        IconButton(
-          icon: const Icon(Icons.link_rounded),
-          tooltip: appLocalizations.batchImportLinks,
-          onPressed: _showBatchImportDialog,
-        ),
-        IconButton(
-          icon: const Icon(Icons.refresh_rounded),
-          tooltip: appLocalizations.refresh,
-          onPressed: _loadProxies,
-        ),
-        PopupMenuButton<Object>(
-          icon: const Icon(Icons.more_vert),
-          tooltip: appLocalizations.more,
-          onSelected: (value) {
-            if (value is _NodeSortMode) {
-              setState(() => _sortMode = value);
-            } else if (value == 'test') {
-              _testAll();
-            } else if (value == 'clear') {
-              _clearResults();
-            } else if (value == 'update') {
-              _updateSubscription();
-            } else if (value == 'duplicates') {
-              _deleteDuplicates();
-            } else if (value == 'clean') {
-              _cleanUnavailable();
-            }
-          },
-          itemBuilder: (_) => [
-            PopupMenuItem(
-              value: 'update',
-              enabled: _profile.url.isNotEmpty,
-              child: Text(appLocalizations.nodeUpdateSubscription),
+        if (!_exportMode) ...[
+          IconButton(
+            icon: const Icon(Icons.link_rounded),
+            tooltip: context.l10n.batchImportLinks,
+            onPressed: _showBatchImportDialog,
+          ),
+          IconButton(
+            icon: const Icon(Icons.refresh_rounded),
+            tooltip: context.l10n.refresh,
+            onPressed: _isLoading ? null : _loadProxies,
+          ),
+          CommonPopupBox(
+            popup: CommonPopupMenu(
+              minWidth: 224,
+              minItemVerticalPadding: 8,
+              fontSize: 14,
+              items: [
+                PopupMenuItemData(
+                  section: context.l10n.tools,
+                  icon: Icons.system_update_alt_rounded,
+                  label: context.l10n.nodeUpdateSubscription,
+                  onPressed: _profile.url.isEmpty ? null : _updateSubscription,
+                ),
+                PopupMenuItemData(
+                  icon: Icons.hub_outlined,
+                  label: context.l10n.meshTitle,
+                  onPressed: () =>
+                      MeshPage.open(context, profileId: _profile.id),
+                ),
+                if (compact)
+                  PopupMenuItemData(
+                    icon: Icons.ios_share_rounded,
+                    label: context.l10n.nodeExport,
+                    onPressed: hasNodes
+                        ? () => setState(() => _exportMode = true)
+                        : null,
+                  ),
+                PopupMenuItemData(
+                  icon: Icons.copy_all_rounded,
+                  label: context.l10n.nodeDeleteDuplicates,
+                  onPressed: hasNodes ? _deleteDuplicates : null,
+                ),
+                PopupMenuItemData(
+                  icon: Icons.cleaning_services_rounded,
+                  label: context.l10n.nodeCleanUnavailable,
+                  onPressed: hasNodes ? _cleanUnavailable : null,
+                ),
+                PopupMenuItemData(
+                  icon: _batchTesting
+                      ? Icons.stop_circle_outlined
+                      : Icons.network_ping_rounded,
+                  label: _batchTesting
+                      ? context.l10n.nodeTestCancel
+                      : context.l10n.nodeTestAll,
+                  onPressed: hasNodes || _batchTesting ? _testAll : null,
+                ),
+                PopupMenuItemData(
+                  icon: Icons.clear_all_rounded,
+                  label: context.l10n.nodeClearResults,
+                  onPressed: _delays.isNotEmpty ? _clearResults : null,
+                ),
+                PopupMenuItemData(
+                  section: context.l10n.uiDisplayFilters,
+                  icon: _sortMode == _NodeSortMode.original
+                      ? Icons.check_circle_rounded
+                      : Icons.sort_rounded,
+                  label: context.l10n.nodeSortDefault,
+                  onPressed: () =>
+                      setState(() => _sortMode = _NodeSortMode.original),
+                ),
+                PopupMenuItemData(
+                  icon: _sortMode == _NodeSortMode.name
+                      ? Icons.check_circle_rounded
+                      : Icons.sort_by_alpha_rounded,
+                  label: context.l10n.nodeSortName,
+                  onPressed: () =>
+                      setState(() => _sortMode = _NodeSortMode.name),
+                ),
+                PopupMenuItemData(
+                  icon: _sortMode == _NodeSortMode.protocol
+                      ? Icons.check_circle_rounded
+                      : Icons.category_outlined,
+                  label: context.l10n.nodeSortProtocol,
+                  onPressed: () =>
+                      setState(() => _sortMode = _NodeSortMode.protocol),
+                ),
+                PopupMenuItemData(
+                  icon: _sortMode == _NodeSortMode.delay
+                      ? Icons.check_circle_rounded
+                      : Icons.speed_rounded,
+                  label: context.l10n.nodeSortDelay,
+                  onPressed: () =>
+                      setState(() => _sortMode = _NodeSortMode.delay),
+                ),
+              ],
             ),
-            PopupMenuItem(
-              value: 'duplicates',
-              child: Text(appLocalizations.nodeDeleteDuplicates),
+            targetBuilder: (open) => IconButton(
+              icon: const Icon(Icons.more_vert),
+              tooltip: context.l10n.more,
+              onPressed: () => open(offset: const Offset(0, 20)),
             ),
-            PopupMenuItem(
-              value: 'clean',
-              child: Text(appLocalizations.nodeCleanUnavailable),
-            ),
-            const PopupMenuDivider(),
-            PopupMenuItem(
-              value: 'test',
-              child: Text(
-                _batchTesting
-                    ? appLocalizations.nodeTestCancel
-                    : appLocalizations.nodeTestAll,
-              ),
-            ),
-            const PopupMenuDivider(),
-            CheckedPopupMenuItem(
-              value: _NodeSortMode.original,
-              checked: _sortMode == _NodeSortMode.original,
-              child: Text(appLocalizations.nodeSortDefault),
-            ),
-            CheckedPopupMenuItem(
-              value: _NodeSortMode.name,
-              checked: _sortMode == _NodeSortMode.name,
-              child: Text(appLocalizations.nodeSortName),
-            ),
-            CheckedPopupMenuItem(
-              value: _NodeSortMode.protocol,
-              checked: _sortMode == _NodeSortMode.protocol,
-              child: Text(appLocalizations.nodeSortProtocol),
-            ),
-            CheckedPopupMenuItem(
-              value: _NodeSortMode.delay,
-              checked: _sortMode == _NodeSortMode.delay,
-              child: Text(appLocalizations.nodeSortDelay),
-            ),
-            const PopupMenuDivider(),
-            PopupMenuItem(
-              value: 'clear',
-              enabled: _delays.isNotEmpty,
-              child: Text(appLocalizations.nodeClearResults),
-            ),
-          ],
-        ),
+          ),
+        ],
         if (_exportMode) ...[
           IconButton(
             icon: const Icon(Icons.select_all_rounded),
-            tooltip: appLocalizations.nodeSelectAll,
-            onPressed: () {
-              setState(() {
-                _selected
-                  ..clear()
-                  ..addAll(_proxies.map((p) => p['name']?.toString() ?? ''));
-              });
-            },
+            tooltip: context.l10n.nodeSelectAll,
+            onPressed: !hasNodes
+                ? null
+                : () {
+                    setState(() {
+                      _selected
+                        ..clear()
+                        ..addAll(
+                          _sources.values
+                              .where((n) => !n.retired)
+                              .map((n) => n.key),
+                        );
+                    });
+                  },
           ),
           IconButton(
             icon: const Icon(Icons.check_rounded),
-            tooltip: appLocalizations.nodeExport,
-            onPressed: _exportSelected,
+            tooltip: context.l10n.nodeExport,
+            onPressed: hasNodes ? _exportSelected : null,
           ),
           IconButton(
             icon: const Icon(Icons.close_rounded),
-            tooltip: appLocalizations.cancel,
+            tooltip: context.l10n.cancel,
             onPressed: () => setState(() {
               _exportMode = false;
               _selected.clear();
             }),
           ),
-        ] else
+        ] else if (!compact)
           IconButton(
             icon: const Icon(Icons.ios_share_rounded),
-            tooltip: appLocalizations.nodeExport,
-            onPressed: () => setState(() => _exportMode = true),
+            tooltip: context.l10n.nodeExport,
+            onPressed: hasNodes
+                ? () => setState(() => _exportMode = true)
+                : null,
           ),
       ],
       floatingActionButton: FloatingActionButton.extended(
         heroTag: null,
         onPressed: _showAddManualNodeDialog,
         icon: const Icon(Icons.add_rounded),
-        label: Text(appLocalizations.manualAddNode),
+        label: Text(context.l10n.manualAddNode),
       ),
       body: Column(
         children: [
@@ -989,20 +1660,38 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
           Expanded(
             child: _isLoading
                 ? const Center(child: CircularProgressIndicator())
+                : _loadError != null
+                ? Center(
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.all(FluxoraSpacing.lg),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(_loadError!, textAlign: TextAlign.center),
+                          const SizedBox(height: FluxoraSpacing.md),
+                          FilledButton.tonalIcon(
+                            onPressed: _loadProxies,
+                            icon: const Icon(Icons.refresh_rounded),
+                            label: Text(context.l10n.retry),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
                 : _proxies.isEmpty
                 ? _emptyState(context)
                 : LayoutBuilder(
                     builder: (ctx, constraints) {
                       if (visibleProxies.isEmpty) {
-                        return Center(
-                          child: Text(appLocalizations.nodeNoMatches),
-                        );
+                        return Center(child: Text(context.l10n.nodeNoMatches));
                       }
                       if (constraints.maxWidth < 700) {
                         return ListView.builder(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: FluxoraSpacing.lg,
-                            vertical: FluxoraSpacing.sm,
+                          padding: EdgeInsets.fromLTRB(
+                            FluxoraSpacing.lg,
+                            FluxoraSpacing.sm,
+                            FluxoraSpacing.lg,
+                            nodeListBottomReserve,
                           ),
                           itemCount: visibleProxies.length,
                           itemBuilder: (_, index) =>
@@ -1010,17 +1699,22 @@ class _ProfileNodesViewState extends State<ProfileNodesView> {
                         );
                       }
                       return GridView.builder(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: FluxoraSpacing.lg,
-                          vertical: FluxoraSpacing.sm,
+                        padding: EdgeInsets.fromLTRB(
+                          FluxoraSpacing.lg,
+                          FluxoraSpacing.sm,
+                          FluxoraSpacing.lg,
+                          nodeListBottomReserve,
                         ),
-                        gridDelegate:
-                            const SliverGridDelegateWithFixedCrossAxisCount(
-                              crossAxisCount: 2,
-                              mainAxisSpacing: 10,
-                              crossAxisSpacing: 10,
-                              mainAxisExtent: 132,
-                            ),
+                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 2,
+                          mainAxisSpacing: 10,
+                          crossAxisSpacing: 10,
+                          mainAxisExtent:
+                              132 +
+                              (MediaQuery.textScalerOf(context).scale(14) - 14)
+                                      .clamp(0, double.infinity) *
+                                  5,
+                        ),
                         itemCount: visibleProxies.length,
                         itemBuilder: (_, index) => _nodeCard(
                           context,
@@ -1103,7 +1797,12 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
   String _network = 'tcp'; // tcp, ws, grpc, httpupgrade
   String _security = 'reality'; // none, tls, reality
   bool _udp = true;
-  bool _skipCertVerify = true;
+  bool _skipCertVerify = false;
+  bool _saving = false;
+  int _snellVersion = 4;
+  String _snellMode = 'default';
+  bool _snellReuse = false;
+  String _mieruTransport = 'TCP';
 
   @override
   void dispose() {
@@ -1191,8 +1890,10 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
           break;
         case ManualProtocol.snell:
           _portCtrl.text = '443';
-          _flowCtrl.text = '4'; // version 4
           _security = 'tls';
+          break;
+        case ManualProtocol.mieru:
+          _portCtrl.text = '2090';
           break;
         case ManualProtocol.ssh:
           _portCtrl.text = '22';
@@ -1225,19 +1926,19 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
     });
   }
 
-  Map<String, dynamic> _buildProxyMap() {
+  Map<String, dynamic>? _buildProxyMap() {
     if (_protocol == ManualProtocol.custom) {
-      final loaded = loadYaml(_customConfigCtrl.text);
-      if (loaded is! Map) {
-        throw FormatException(appLocalizations.parseNoValidNode);
-      }
-      for (final key in ['name', 'type']) {
-        final value = loaded[key];
-        if (value is! String || value.trim().isEmpty) {
-          throw FormatException('${appLocalizations.formatError} ($key)');
+      try {
+        final loaded = loadYaml(_customConfigCtrl.text.trim());
+        if (loaded is Map &&
+            loaded['name'] is String &&
+            loaded['type'] is String &&
+            (loaded['name'] as String).trim().isNotEmpty &&
+            (loaded['type'] as String).trim().isNotEmpty) {
+          return ManualProxyHelper.deepConvertYamlMap(loaded);
         }
-      }
-      return ManualProxyHelper.deepConvertYamlMap(loaded);
+      } catch (_) {}
+      return null;
     }
 
     if (_protocol == ManualProtocol.direct) {
@@ -1430,13 +2131,30 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
 
       case ManualProtocol.snell:
         map['psk'] = secret;
-        map['version'] = int.tryParse(_flowCtrl.text.trim()) ?? 4;
-        if (_security != 'none') {
+        map['version'] = _snellVersion;
+        map['udp'] = _snellVersion >= 3 && _udp;
+        if (_snellVersion >= 4) {
+          map['reuse'] = _snellReuse;
+        }
+        if (_snellVersion == 6) {
+          map['mode'] = _snellMode;
+        } else if (_security != 'none') {
           map['obfs-opts'] = {
             'mode': _security,
             if (sni.isNotEmpty) 'host': sni,
           };
         }
+        break;
+
+      case ManualProtocol.mieru:
+        final binding = _portCtrl.text.trim();
+        if (binding.contains('-')) {
+          map.remove('port');
+          map['port-range'] = binding;
+        }
+        map['transport'] = _mieruTransport;
+        map['username'] = host;
+        map['password'] = secret;
         break;
 
       case ManualProtocol.ssh:
@@ -1497,7 +2215,7 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
           // under the 1.4x text scale.
           Flexible(
             child: Text(
-              appLocalizations.manualAddNode,
+              context.l10n.manualAddNode,
               overflow: TextOverflow.ellipsis,
             ),
           ),
@@ -1522,16 +2240,16 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                 isExpanded: true,
                 initialValue: _protocol,
                 decoration: InputDecoration(
-                  labelText: appLocalizations.nodeProtocol,
+                  labelText: context.l10n.nodeProtocol,
                   border: const OutlineInputBorder(),
                   contentPadding: const EdgeInsets.symmetric(
                     horizontal: FluxoraSpacing.md,
                     vertical: FluxoraSpacing.sm,
                   ),
                 ),
-                items: ManualProtocol.values
-                    .where((p) => p.kernelSupported)
-                    .map((p) {
+                items: ManualProtocol.values.where((p) => p.kernelSupported).map((
+                  p,
+                ) {
                   return DropdownMenuItem(
                     value: p,
                     child: Row(
@@ -1566,7 +2284,7 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
 
               if (_protocol == ManualProtocol.custom) ...[
                 Text(
-                  appLocalizations.customConfigHintText,
+                  context.l10n.customConfigHintText,
                   style: TextStyle(
                     fontSize: 12,
                     color: context.colorScheme.onSurfaceVariant,
@@ -1582,7 +2300,7 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                     }
                   },
                   decoration: InputDecoration(
-                    labelText: appLocalizations.customConfigLabel,
+                    labelText: context.l10n.customConfigLabel,
                     errorText: _customConfigError,
                     errorMaxLines: 3,
                     hintText:
@@ -1594,7 +2312,7 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                 TextField(
                   controller: _nameCtrl,
                   decoration: InputDecoration(
-                    labelText: appLocalizations.nodeNameLabel,
+                    labelText: context.l10n.nodeNameLabel,
                     hintText: 'DIRECT_NODE',
                     border: const OutlineInputBorder(),
                   ),
@@ -1604,42 +2322,57 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                 TextField(
                   controller: _nameCtrl,
                   decoration: InputDecoration(
-                    labelText: appLocalizations.nodeNameLabel,
-                    hintText: appLocalizations.nodeNameHint(
-                      _protocol.displayName,
-                    ),
+                    labelText: context.l10n.nodeNameLabel,
+                    hintText: context.l10n.nodeNameHint(_protocol.displayName),
                     border: const OutlineInputBorder(),
                   ),
                 ),
                 const SizedBox(height: FluxoraSpacing.md),
 
-                // Server & Port
-                Row(
-                  children: [
-                    Expanded(
-                      flex: 3,
-                      child: TextField(
-                        controller: _serverCtrl,
-                        decoration: InputDecoration(
-                          labelText: appLocalizations.serverAddressLabel,
-                          hintText: appLocalizations.serverAddressHint,
-                          border: const OutlineInputBorder(),
-                        ),
+                // Keep the port field wide enough for localized labels and
+                // large text on phones; retain the compact row on desktop.
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final serverField = TextField(
+                      controller: _serverCtrl,
+                      decoration: InputDecoration(
+                        labelText: context.l10n.serverAddressLabel,
+                        hintText: context.l10n.serverAddressHint,
+                        border: const OutlineInputBorder(),
                       ),
-                    ),
-                    const SizedBox(width: FluxoraSpacing.sm),
-                    Expanded(
-                      flex: 1,
-                      child: TextField(
-                        controller: _portCtrl,
-                        keyboardType: TextInputType.number,
-                        decoration: InputDecoration(
-                          labelText: appLocalizations.portLabel,
-                          border: const OutlineInputBorder(),
-                        ),
+                    );
+                    final portField = TextField(
+                      controller: _portCtrl,
+                      keyboardType: _protocol == ManualProtocol.mieru
+                          ? TextInputType.text
+                          : TextInputType.number,
+                      decoration: InputDecoration(
+                        labelText: context.l10n.portLabel,
+                        hintText: _protocol == ManualProtocol.mieru
+                            ? '2090-2099'
+                            : null,
+                        border: const OutlineInputBorder(),
                       ),
-                    ),
-                  ],
+                    );
+                    if (MediaQuery.sizeOf(context).width < 600 ||
+                        constraints.maxWidth < 400) {
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          serverField,
+                          const SizedBox(height: FluxoraSpacing.md),
+                          portField,
+                        ],
+                      );
+                    }
+                    return Row(
+                      children: [
+                        Expanded(flex: 3, child: serverField),
+                        const SizedBox(width: FluxoraSpacing.sm),
+                        Expanded(flex: 1, child: portField),
+                      ],
+                    );
+                  },
                 ),
                 const SizedBox(height: FluxoraSpacing.md),
 
@@ -1651,9 +2384,9 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                       labelText: switch (_protocol) {
                         ManualProtocol.vless || ManualProtocol.vmess => 'UUID',
                         ManualProtocol.wireguard ||
-                        ManualProtocol.amneziaWg => appLocalizations.privateKey,
-                        ManualProtocol.snell => appLocalizations.pskKey,
-                        _ => appLocalizations.passwordAuth,
+                        ManualProtocol.amneziaWg => context.l10n.privateKey,
+                        ManualProtocol.snell => context.l10n.pskKey,
+                        _ => context.l10n.passwordAuth,
                       },
                       border: const OutlineInputBorder(),
                     ),
@@ -1663,6 +2396,7 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
 
                 // SSH or Juicity or Naive Username / Password
                 if (_protocol == ManualProtocol.ssh ||
+                    _protocol == ManualProtocol.mieru ||
                     _protocol == ManualProtocol.juicity ||
                     _protocol == ManualProtocol.naive ||
                     _protocol == ManualProtocol.socks5 ||
@@ -1671,15 +2405,30 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                     controller: _hostCtrl,
                     decoration: InputDecoration(
                       labelText: switch (_protocol) {
-                        ManualProtocol.juicity =>
-                          appLocalizations.juicityPassword,
-                        _ => appLocalizations.usernameOptional,
+                        ManualProtocol.juicity => context.l10n.juicityPassword,
+                        ManualProtocol.mieru => context.l10n.username,
+                        _ => context.l10n.usernameOptional,
                       },
                       border: const OutlineInputBorder(),
                     ),
                   ),
                   const SizedBox(height: FluxoraSpacing.md),
                 ],
+
+                if (_protocol == ManualProtocol.mieru)
+                  DropdownButtonFormField<String>(
+                    initialValue: _mieruTransport,
+                    decoration: InputDecoration(
+                      labelText: context.l10n.networkLabel,
+                      border: const OutlineInputBorder(),
+                    ),
+                    items: const [
+                      DropdownMenuItem(value: 'TCP', child: Text('TCP')),
+                      DropdownMenuItem(value: 'UDP', child: Text('UDP')),
+                    ],
+                    onChanged: (value) =>
+                        setState(() => _mieruTransport = value ?? 'TCP'),
+                  ),
 
                 // Protocol-specific fields
                 if (_protocol == ManualProtocol.vless ||
@@ -1694,7 +2443,7 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                           isExpanded: true,
                           initialValue: _network,
                           decoration: InputDecoration(
-                            labelText: appLocalizations.networkLabel,
+                            labelText: context.l10n.networkLabel,
                             border: const OutlineInputBorder(),
                           ),
                           items: const [
@@ -1724,15 +2473,13 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                           isExpanded: true,
                           initialValue: _security,
                           decoration: InputDecoration(
-                            labelText: appLocalizations.securityLabel,
+                            labelText: context.l10n.securityLabel,
                             border: const OutlineInputBorder(),
                           ),
                           items: [
                             DropdownMenuItem(
                               value: 'none',
-                              child: Text(
-                                appLocalizations.securityNonePlain,
-                              ),
+                              child: Text(context.l10n.securityNonePlain),
                             ),
                             const DropdownMenuItem(
                               value: 'tls',
@@ -1757,42 +2504,90 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                 if (_protocol == ManualProtocol.snell) ...[
                   Row(
                     children: [
+                      if (_snellVersion != 6)
+                        Expanded(
+                          child: DropdownButtonFormField<String>(
+                            key: ValueKey('snell_obfs_$_security'),
+                            isExpanded: true,
+                            initialValue: _security,
+                            decoration: InputDecoration(
+                              labelText: context.l10n.obfsModeLabel,
+                              border: const OutlineInputBorder(),
+                            ),
+                            items: [
+                              DropdownMenuItem(
+                                value: 'none',
+                                child: Text(context.l10n.obfsNoneOff),
+                              ),
+                              DropdownMenuItem(
+                                value: 'http',
+                                child: Text('HTTP'),
+                              ),
+                              DropdownMenuItem(
+                                value: 'tls',
+                                child: Text('TLS'),
+                              ),
+                            ],
+                            onChanged: (val) =>
+                                setState(() => _security = val ?? 'none'),
+                          ),
+                        ),
+                      if (_snellVersion != 6)
+                        const SizedBox(width: FluxoraSpacing.sm),
                       Expanded(
-                        child: DropdownButtonFormField<String>(
-                          key: ValueKey('snell_obfs_$_security'),
-                          initialValue: _security,
+                        child: DropdownButtonFormField<int>(
+                          isExpanded: true,
+                          initialValue: _snellVersion,
                           decoration: InputDecoration(
-                            labelText: appLocalizations.obfsModeLabel,
+                            labelText: context.l10n.snellVersion,
                             border: const OutlineInputBorder(),
                           ),
                           items: [
-                            DropdownMenuItem(
-                              value: 'none',
-                              child: Text(appLocalizations.obfsNoneOff),
-                            ),
-                            DropdownMenuItem(
-                              value: 'http',
-                              child: Text('HTTP'),
-                            ),
-                            DropdownMenuItem(value: 'tls', child: Text('TLS')),
+                            for (var version = 1; version <= 6; version++)
+                              DropdownMenuItem(
+                                value: version,
+                                child: Text('$version'),
+                              ),
                           ],
-                          onChanged: (val) =>
-                              setState(() => _security = val ?? 'none'),
-                        ),
-                      ),
-                      const SizedBox(width: FluxoraSpacing.sm),
-                      Expanded(
-                        child: TextField(
-                          controller: _flowCtrl,
-                          decoration: InputDecoration(
-                            labelText: appLocalizations.snellVersion,
-                            hintText: '4',
-                            border: const OutlineInputBorder(),
-                          ),
+                          onChanged: (version) {
+                            if (version != null) {
+                              setState(() => _snellVersion = version);
+                            }
+                          },
                         ),
                       ),
                     ],
                   ),
+                  if (_snellVersion == 6) ...[
+                    const SizedBox(height: FluxoraSpacing.sm),
+                    DropdownButtonFormField<String>(
+                      initialValue: _snellMode,
+                      decoration: InputDecoration(
+                        labelText: context.l10n.uiSnellV6Mode,
+                        border: const OutlineInputBorder(),
+                      ),
+                      items: [
+                        DropdownMenuItem(
+                          value: 'default',
+                          child: Text(context.l10n.defaultText),
+                        ),
+                        DropdownMenuItem(
+                          value: 'unshaped',
+                          child: Text(context.l10n.uiUnshaped),
+                        ),
+                      ],
+                      onChanged: (mode) {
+                        if (mode != null) setState(() => _snellMode = mode);
+                      },
+                    ),
+                  ],
+                  if (_snellVersion >= 4)
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(context.l10n.uiReuseConnections),
+                      value: _snellReuse,
+                      onChanged: (value) => setState(() => _snellReuse = value),
+                    ),
                   const SizedBox(height: FluxoraSpacing.md),
                 ],
 
@@ -1802,7 +2597,7 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                   TextField(
                     controller: _pbkCtrl,
                     decoration: InputDecoration(
-                      labelText: appLocalizations.realityPublicKey,
+                      labelText: context.l10n.realityPublicKey,
                       border: const OutlineInputBorder(),
                     ),
                   ),
@@ -1847,12 +2642,13 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                     _protocol == ManualProtocol.juicity ||
                     _protocol == ManualProtocol.naive ||
                     (_protocol == ManualProtocol.snell &&
+                        _snellVersion != 6 &&
                         _security != 'none')) ...[
                   TextField(
                     controller: _sniCtrl,
                     decoration: InputDecoration(
-                      labelText: appLocalizations.sniLabel,
-                      hintText: appLocalizations.sniHint,
+                      labelText: context.l10n.sniLabel,
+                      hintText: context.l10n.sniHint,
                       border: const OutlineInputBorder(),
                     ),
                   ),
@@ -1868,10 +2664,10 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                       Expanded(
                         child: TextField(
                           controller: _pathCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'Path',
+                          decoration: InputDecoration(
+                            labelText: context.l10n.uiNodePath,
                             hintText: '/ws',
-                            border: OutlineInputBorder(),
+                            border: const OutlineInputBorder(),
                           ),
                         ),
                       ),
@@ -1879,9 +2675,9 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                       Expanded(
                         child: TextField(
                           controller: _hostCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'Host',
-                            border: OutlineInputBorder(),
+                          decoration: InputDecoration(
+                            labelText: context.l10n.host,
+                            border: const OutlineInputBorder(),
                           ),
                         ),
                       ),
@@ -1896,7 +2692,7 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                   TextField(
                     controller: _cipherCtrl,
                     decoration: InputDecoration(
-                      labelText: appLocalizations.cipherLabel,
+                      labelText: context.l10n.cipherLabel,
                       hintText: 'aes-256-gcm / chacha20-poly1305',
                       border: const OutlineInputBorder(),
                     ),
@@ -1912,7 +2708,7 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                         child: TextField(
                           controller: _flowCtrl,
                           decoration: InputDecoration(
-                            labelText: appLocalizations.upLabel,
+                            labelText: context.l10n.upLabel,
                             hintText: '30 Mbps',
                             border: const OutlineInputBorder(),
                           ),
@@ -1923,7 +2719,7 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                         child: TextField(
                           controller: _cipherCtrl,
                           decoration: InputDecoration(
-                            labelText: appLocalizations.downLabel,
+                            labelText: context.l10n.downLabel,
                             hintText: '100 Mbps',
                             border: const OutlineInputBorder(),
                           ),
@@ -1940,7 +2736,7 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                   TextField(
                     controller: _pbkCtrl,
                     decoration: InputDecoration(
-                      labelText: appLocalizations.peerPublicKey,
+                      labelText: context.l10n.peerPublicKey,
                       border: const OutlineInputBorder(),
                     ),
                   ),
@@ -1948,7 +2744,7 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                   TextField(
                     controller: _pathCtrl,
                     decoration: InputDecoration(
-                      labelText: appLocalizations.localIpLabel,
+                      labelText: context.l10n.localIpLabel,
                       hintText: '10.0.0.2',
                       border: const OutlineInputBorder(),
                     ),
@@ -1959,7 +2755,7 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                 // AmneziaWG 2/3 Obfuscation Parameters
                 if (_protocol == ManualProtocol.amneziaWg) ...[
                   Text(
-                    appLocalizations.amneziaObfsParams,
+                    context.l10n.amneziaObfsParams,
                     style: const TextStyle(
                       fontWeight: FontWeight.bold,
                       fontSize: FluxoraFontSize.compact,
@@ -1972,7 +2768,7 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                         child: TextField(
                           controller: _jcCtrl,
                           decoration: InputDecoration(
-                            labelText: appLocalizations.jcLabel,
+                            labelText: context.l10n.jcLabel,
                             hintText: '4',
                             border: const OutlineInputBorder(),
                           ),
@@ -2080,22 +2876,25 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
                 ],
 
                 // Options
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(appLocalizations.enableUdpForwarding),
-                  value: _udp,
-                  onChanged: (v) => setState(() => _udp = v),
-                ),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(appLocalizations.skipCertVerify),
-                  subtitle: Text(
-                    appLocalizations.skipCertVerifyDesc,
-                    style: const TextStyle(fontSize: 11),
+                if (_protocol != ManualProtocol.snell || _snellVersion >= 3)
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(context.l10n.enableUdpForwarding),
+                    value: _udp,
+                    onChanged: (v) => setState(() => _udp = v),
                   ),
-                  value: _skipCertVerify,
-                  onChanged: (v) => setState(() => _skipCertVerify = v),
-                ),
+                if (_protocol != ManualProtocol.snell &&
+                    _protocol != ManualProtocol.mieru)
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(context.l10n.skipCertVerify),
+                    subtitle: Text(
+                      context.l10n.skipCertVerifyDesc,
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                    value: _skipCertVerify,
+                    onChanged: (v) => setState(() => _skipCertVerify = v),
+                  ),
               ],
             ],
           ),
@@ -2104,35 +2903,85 @@ class _ManualNodeFormDialogState extends State<_ManualNodeFormDialog> {
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
-          child: Text(appLocalizations.cancel),
+          child: Text(context.l10n.cancel),
         ),
         FilledButton(
-          onPressed: () async {
-            if (_protocol != ManualProtocol.custom &&
-                _protocol != ManualProtocol.direct &&
-                _serverCtrl.text.trim().isEmpty) {
-              context.showSnackBar(appLocalizations.serverAddressRequired);
-              return;
-            }
-            final Map<String, dynamic> proxyMap;
-            try {
-              proxyMap = _buildProxyMap();
-            } on FormatException catch (error) {
-              setState(() => _customConfigError = error.message);
-              return;
-            }
-            final updated = await globalState.appController.safeRun(
-              () => ManualProxyHelper.addOrUpdateProxiesToProfile(
-                widget.profile,
-                [proxyMap],
-              ),
-            );
-            if (!context.mounted || updated == null) return;
-            widget.onSaved(updated);
-            context.showNotifier(appLocalizations.nodeAdded(proxyMap['name']));
-            Navigator.of(context).pop();
-          },
-          child: Text(appLocalizations.saveNode),
+          onPressed: _saving
+              ? null
+              : () async {
+                  if (_protocol != ManualProtocol.custom &&
+                      _protocol != ManualProtocol.direct &&
+                      _serverCtrl.text.trim().isEmpty) {
+                    context.showSnackBar(context.l10n.serverAddressRequired);
+                    return;
+                  }
+                  if (_protocol == ManualProtocol.snell) {
+                    final length = utf8
+                        .encode(_uuidPasswordCtrl.text.trim())
+                        .length;
+                    if (length == 0 ||
+                        (_snellVersion == 6 && (length < 12 || length > 255))) {
+                      context.showSnackBar(
+                        _snellVersion == 6
+                            ? (context.l10n.uiSnellV6PSKMustBeBytes)
+                            : context.l10n.emptyTip(context.l10n.pskKey),
+                      );
+                      return;
+                    }
+                  }
+                  if (_protocol == ManualProtocol.mieru) {
+                    if (!ManualProxyHelper.validMieruPort(
+                      _portCtrl.text.trim(),
+                    )) {
+                      context.showSnackBar(
+                        context.l10n.uiEnterAValidPortOrPortRange,
+                      );
+                      return;
+                    }
+                    if (_hostCtrl.text.trim().isEmpty ||
+                        _uuidPasswordCtrl.text.trim().isEmpty) {
+                      context.showSnackBar(
+                        context.l10n.emptyTip(
+                          _hostCtrl.text.trim().isEmpty
+                              ? context.l10n.username
+                              : context.l10n.password,
+                        ),
+                      );
+                      return;
+                    }
+                  }
+                  final proxyMap = _buildProxyMap();
+                  if (proxyMap == null) {
+                    if (_protocol == ManualProtocol.custom) {
+                      setState(() {
+                        _customConfigError = context.l10n.formatError;
+                      });
+                    } else {
+                      context.showSnackBar(context.l10n.formatError);
+                    }
+                    return;
+                  }
+                  setState(() => _saving = true);
+                  try {
+                    final updated =
+                        await ManualProxyHelper.addOrUpdateProxiesToProfile(
+                          widget.profile,
+                          [proxyMap],
+                        );
+                    if (!mounted || !context.mounted) return;
+                    widget.onSaved(updated);
+                    Navigator.of(context).pop();
+                  } catch (error) {
+                    if (context.mounted) {
+                      context.showSnackBar(
+                        redactDiagnosticText(error.formatError),
+                      );
+                    }
+                  } finally {
+                    if (mounted) setState(() => _saving = false);
+                  }
+                },
+          child: Text(context.l10n.saveNode),
         ),
       ],
     );

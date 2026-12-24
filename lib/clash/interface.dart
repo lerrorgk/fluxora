@@ -1,15 +1,13 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:isolate';
-import 'package:crypto/crypto.dart';
-import 'package:path/path.dart' as p;
 
 import 'package:fluxora/clash/message.dart';
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/enum/enum.dart';
 import 'package:fluxora/models/models.dart';
+import 'package:fluxora/state.dart';
 
 mixin ClashInterface {
   Future<bool> init(InitParams params);
@@ -40,11 +38,16 @@ mixin ClashInterface {
 
   Future<String> asyncTestDelay(String url, String proxyName);
 
+  Future<String> asyncTestDelays(String params, Duration timeout);
+
   Future<bool> checkDefaultRoute(String url);
 
   Future<Map<String, String>> getFixedListenerStatus();
 
-  FutureOr<String> updateConfig(UpdateParams updateParams, {String? controllerAddress});
+  FutureOr<String> updateConfig(
+    UpdateParams updateParams, {
+    String? externalController,
+  });
 
   FutureOr<String> setupConfig(SetupParams setupParams);
 
@@ -64,7 +67,7 @@ mixin ClashInterface {
 
   Future<String> sideLoadExternalProvider({
     required String providerName,
-    required List<int> data,
+    required String data,
   });
 
   Future<String> updateExternalProvider(String providerName);
@@ -96,6 +99,8 @@ mixin ClashInterface {
   Future<bool> crash();
 
   FutureOr<String> getConnections();
+
+  FutureOr<Object?> getConnectionCount();
 
   FutureOr<bool> closeConnection(String id);
 
@@ -135,10 +140,29 @@ void clashInvokeAndForget(FutureOr<Object?> result, String name) {
 abstract class ClashHandlerInterface with ClashInterface {
   Map<String, Completer> callbackCompleterMap = {};
   int _activeDelayTests = 0;
+  int _delayEpoch = 0;
+  int _delaySequence = 0;
   final _delayWaiters = Queue<Completer<void>>();
+
+  void _retireDelayTests() {
+    _delayEpoch++;
+    _activeDelayTests = 0;
+    while (_delayWaiters.isNotEmpty) {
+      _delayWaiters.removeFirst().complete();
+    }
+    // Finish only delay RPCs, leaving configuration and lifecycle acknowledgements intact.
+    for (final entry in callbackCompleterMap.entries.toList()) {
+      if ((entry.key.startsWith('${ActionMethod.asyncTestDelay.name}#') ||
+              entry.key.startsWith('${ActionMethod.asyncTestDelays.name}#')) &&
+          !entry.value.isCompleted) {
+        entry.value.complete('');
+      }
+    }
+  }
 
   Future<void> handleResult(ActionResult result) async {
     final completer = callbackCompleterMap[result.id];
+    if (completer?.isCompleted == true) return;
     try {
       switch (result.method) {
         case ActionMethod.message:
@@ -146,6 +170,7 @@ abstract class ClashHandlerInterface with ClashInterface {
           completer?.complete(true);
           return;
         case ActionMethod.getConfig:
+        case ActionMethod.readProviderNodes:
         case ActionMethod.convertAgeSecretKeyToPublicKey:
           completer?.complete(result.toResult);
           return;
@@ -163,6 +188,11 @@ abstract class ClashHandlerInterface with ClashInterface {
 
   FutureOr<void> sendMessage(String message);
 
+  /// Transports can associate an RPC with the connection that actually sent it.
+  FutureOr<void> sendRequest(String id, String message) => sendMessage(message);
+
+  void onRequestFinished(String id) {}
+
   FutureOr<void> reStart();
 
   FutureOr<bool> destroy();
@@ -173,6 +203,22 @@ abstract class ClashHandlerInterface with ClashInterface {
     Duration? timeout,
     FutureOr<T> Function()? onTimeout,
     T? defaultValue,
+  }) => _invoke<T>(
+    method: method,
+    data: data,
+    timeout: timeout,
+    onTimeout: onTimeout,
+    defaultValue: defaultValue,
+  );
+
+  Future<T> _invoke<T>({
+    required ActionMethod method,
+    dynamic data,
+    Duration? timeout,
+    FutureOr<T> Function()? onTimeout,
+    T? defaultValue,
+    bool timeoutAfterSend = false,
+    void Function(Duration elapsed)? onRequestSent,
   }) async {
     final id = '${method.name}#${utils.id}';
 
@@ -190,19 +236,52 @@ abstract class ClashHandlerInterface with ClashInterface {
       }
     }
 
+    final completer = callbackCompleterMap[id] as Completer<T>;
+    final sendTimer = onRequestSent == null ? null : (Stopwatch()..start());
+    final sendFuture =
+        Future<void>.sync(
+              () => sendRequest(
+                id,
+                json.encode(Action(id: id, method: method, data: data)),
+              ),
+            )
+            .then<void>((_) {
+              if (sendTimer != null) {
+                onRequestSent?.call(sendTimer.elapsed);
+              }
+            })
+            .catchError((Object error, StackTrace stack) {
+              if (!completer.isCompleted) {
+                completer.completeError(error, stack);
+              }
+            });
     try {
-      final sent = sendMessage(json.encode(Action(id: id, method: method, data: data)));
-      if (sent is Future<void>) {
-        unawaited(sent.catchError((Object error, StackTrace stack) {
-          if (!reply.isCompleted) reply.completeError(error, stack);
-        }));
+      if (timeoutAfterSend) {
+        // Readiness/reconnect time is not part of the network probe budget.
+        // Retiring the RPC during a restart also releases this wait immediately.
+        await Future.any<void>([
+          sendFuture,
+          completer.future.then<void>(
+            (_) {},
+            onError: (Object _, StackTrace _) {},
+          ),
+        ]).timeout(const Duration(seconds: 30));
+      } else {
+        unawaited(sendFuture);
       }
-      return await reply.future.timeout(
-        timeout ?? const Duration(seconds: 30),
-        onTimeout: onTimeout ?? () => mDefaultValue,
+
+      return await completer.safeFuture(
+        timeout: timeout,
+        onTimeout:
+            onTimeout ??
+            () {
+              return mDefaultValue;
+            },
+        functionName: id,
       );
     } finally {
       callbackCompleterMap.remove(id);
+      onRequestFinished(id);
     }
   }
 
@@ -224,6 +303,7 @@ abstract class ClashHandlerInterface with ClashInterface {
 
   @override
   shutdown() async {
+    _retireDelayTests();
     return await invoke<bool>(
       method: ActionMethod.shutdown,
       timeout: Duration(seconds: 1),
@@ -249,7 +329,6 @@ abstract class ClashHandlerInterface with ClashInterface {
     return invoke<String>(
       method: ActionMethod.validateConfig,
       data: json.encode(params),
-      onTimeout: () => throw TimeoutException('Core did not validate the configuration'),
     );
   }
 
@@ -263,15 +342,20 @@ abstract class ClashHandlerInterface with ClashInterface {
   }
 
   @override
-  Future<String> updateConfig(UpdateParams updateParams, {String? controllerAddress}) async {
+  Future<String> updateConfig(
+    UpdateParams updateParams, {
+    String? externalController,
+  }) async {
     return await invoke<String>(
       method: ActionMethod.updateConfig,
       data: json.encode({
         ...updateParams.toJson(),
-        'external-controller': ?controllerAddress,
+        'external-controller': ?externalController,
       }),
       timeout: const Duration(seconds: 60),
-      onTimeout: () => throw TimeoutException('Core did not acknowledge settings update'),
+      onTimeout: () => throw TimeoutException(
+        'Core did not acknowledge configuration update',
+      ),
     );
   }
 
@@ -281,7 +365,7 @@ abstract class ClashHandlerInterface with ClashInterface {
     final res = await invoke<Result>(
       method: ActionMethod.getConfig,
       data: json.encode(params),
-      timeout: const Duration(seconds: 60),
+      timeout: const Duration(seconds: 15),
       onTimeout: () => throw TimeoutException(
         'Core did not return subscription configuration',
       ),
@@ -291,6 +375,7 @@ abstract class ClashHandlerInterface with ClashInterface {
 
   @override
   Future<String> setupConfig(SetupParams setupParams) async {
+    _retireDelayTests();
     final data = await Isolate.run(() => json.encode(setupParams));
     return await invoke<String>(
       method: ActionMethod.setupConfig,
@@ -351,24 +436,12 @@ abstract class ClashHandlerInterface with ClashInterface {
   @override
   Future<String> sideLoadExternalProvider({
     required String providerName,
-    required List<int> data,
-  }) async {
-    final filename = '.provider-import-${utils.uuidV4}';
-    final file = File(p.join(await appPath.homeDirPath, filename));
-    try {
-      await file.writeAsBytes(data, flush: true);
-      return await invoke<String>(
-        method: ActionMethod.sideLoadExternalProvider,
-        data: json.encode({
-          'providerName': providerName,
-          'file': filename,
-          'sha256': sha256.convert(data).toString(),
-        }),
-        onTimeout: () => throw TimeoutException('Core did not acknowledge the provider import'),
-      );
-    } finally {
-      if (await file.exists()) await file.delete();
-    }
+    required String data,
+  }) {
+    return invoke<String>(
+      method: ActionMethod.sideLoadExternalProvider,
+      data: json.encode({'providerName': providerName, 'data': data}),
+    );
   }
 
   @override
@@ -391,6 +464,14 @@ abstract class ClashHandlerInterface with ClashInterface {
   @override
   FutureOr<String> getConnections() {
     return invoke<String>(method: ActionMethod.getConnections);
+  }
+
+  @override
+  FutureOr<Object?> getConnectionCount() {
+    return invoke<Object?>(
+      method: ActionMethod.getConnections,
+      data: const {'countOnly': true},
+    );
   }
 
   @override
@@ -453,6 +534,7 @@ abstract class ClashHandlerInterface with ClashInterface {
 
   @override
   stopListener() {
+    _retireDelayTests();
     return invoke<bool>(method: ActionMethod.stopListener);
   }
 
@@ -474,33 +556,120 @@ abstract class ClashHandlerInterface with ClashInterface {
   }
 
   @override
-  Future<String> asyncTestDelay(String url, String proxyName) async {
+  Future<String> asyncTestDelay(String url, String proxyName) =>
+      _testDelay(url, proxyName);
+
+  @override
+  Future<String> asyncTestDelays(String params, Duration timeout) =>
+      _invoke<String>(
+        method: ActionMethod.asyncTestDelays,
+        data: params,
+        timeout: timeout,
+        timeoutAfterSend: true,
+        onTimeout: () => '',
+      );
+
+  Future<String> asyncTestHopDelay(
+    String url,
+    String name,
+    String provider, {
+    required bool Function() isCurrent,
+  }) => _testDelay(url, name, provider: provider, isCurrent: isCurrent);
+
+  Future<String> _testDelay(
+    String url,
+    String proxyName, {
+    String? provider,
+    bool Function()? isCurrent,
+  }) async {
+    final epoch = _delayEpoch;
+    final requestId = '$epoch.${++_delaySequence}';
+    final requestTimer = Stopwatch()..start();
+    var queueMs = 0;
     if (_activeDelayTests >= maxConcurrentDelayTests) {
+      final queueTimer = Stopwatch()..start();
       final ready = Completer<void>();
       _delayWaiters.add(ready);
       await ready.future;
+      queueMs = queueTimer.elapsedMilliseconds;
+      if (epoch != _delayEpoch) return '';
     } else {
       _activeDelayTests++;
     }
+    final configuredTimeout = globalState.config.healthCheckTimeout;
+    final timeout = configuredTimeout > delayTestTimeout.inMilliseconds
+        ? Duration(milliseconds: configuredTimeout)
+        : delayTestTimeout;
+    final rpcDeadline = timeout + const Duration(seconds: 2);
     final delayParams = {
-      'proxy-name': proxyName,
-      'timeout': httpTimeoutDuration.inMilliseconds,
+      // An older Core must not silently test the first same-named proxy.
+      if (provider == null)
+        'proxy-name': proxyName
+      else
+        'hop': {'name': proxyName, 'provider': provider},
+      'timeout': timeout.inMilliseconds,
       'test-url': url,
     };
+    final rpcTimer = Stopwatch()..start();
+    int? dispatchMs;
+    var rpcTimedOut = false;
     try {
-      return await invoke<String>(
+      // The picker or its active profile may have changed in the shared queue.
+      if (isCurrent != null && !isCurrent()) return '';
+      final result = await _invoke<String>(
         method: ActionMethod.asyncTestDelay,
         data: json.encode(delayParams),
-        timeout: Duration(milliseconds: 6000),
+        timeout: rpcDeadline,
+        timeoutAfterSend: true,
+        onRequestSent: (elapsed) => dispatchMs = elapsed.inMilliseconds,
         onTimeout: () {
+          rpcTimedOut = true;
           return json.encode(Delay(name: proxyName, value: -1, url: url));
         },
       );
+      if (result.isNotEmpty) {
+        final delay = Delay.fromJson(
+          json.decode(result) as Map<String, Object?>,
+        );
+        if ((delay.value ?? -1) < 0) {
+          final outcome = rpcTimedOut
+              ? 'rpc_timeout'
+              : delay.timedOut == true
+              ? 'core_probe_timeout'
+              : 'core_failure_unclassified';
+          final rpcElapsedMs = rpcTimer.elapsedMilliseconds;
+          final responseWaitMs = dispatchMs == null
+              ? -1
+              : (rpcElapsedMs - dispatchMs!).clamp(0, rpcElapsedMs);
+          commonPrint.log(
+            '[DelayProbe] request=$requestId outcome=$outcome queue_ms=$queueMs '
+            'dispatch_ms=${dispatchMs ?? -1} response_wait_ms=$responseWaitMs '
+            'rpc_elapsed_ms=$rpcElapsedMs total_ms=${requestTimer.elapsedMilliseconds} '
+            'timeout_ms=${timeout.inMilliseconds}',
+          );
+        }
+      }
+      return result;
+    } catch (error) {
+      final outcome = dispatchMs == null
+          ? error is TimeoutException
+                ? 'transport_ready_timeout'
+                : 'transport_error'
+          : 'response_decode_error';
+      commonPrint.log(
+        '[DelayProbe] request=$requestId outcome=$outcome '
+        'error_type=${error.runtimeType} queue_ms=$queueMs '
+        'dispatch_ms=${dispatchMs ?? -1} rpc_elapsed_ms=${rpcTimer.elapsedMilliseconds} '
+        'total_ms=${requestTimer.elapsedMilliseconds}',
+      );
+      rethrow;
     } finally {
-      if (_delayWaiters.isEmpty) {
-        _activeDelayTests--;
-      } else {
-        _delayWaiters.removeFirst().complete();
+      if (epoch == _delayEpoch) {
+        if (_delayWaiters.isEmpty) {
+          _activeDelayTests--;
+        } else {
+          _delayWaiters.removeFirst().complete();
+        }
       }
     }
   }

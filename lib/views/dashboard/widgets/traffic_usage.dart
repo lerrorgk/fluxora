@@ -1,7 +1,7 @@
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/models/models.dart';
+import 'package:fluxora/models/traffic_insights.dart';
 import 'package:fluxora/providers/providers.dart';
-import 'package:fluxora/state.dart';
 import 'package:fluxora/widgets/widgets.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -18,45 +18,50 @@ class TrafficUsage extends ConsumerWidget {
     TrafficValue value,
   ) {
     return Expanded(
-      child: Row(
-        children: [
-          Icon(icon, size: 18, color: context.colorScheme.primary),
-          const SizedBox(width: FluxoraSpacing.sm),
-          Expanded(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  label,
-                  style: context.textTheme.bodySmall?.copyWith(
-                    color: context.colorScheme.onSurfaceVariant,
-                  ),
+      child: Tooltip(
+        message: '$label · ${value.value} B',
+        child: FittedBox(
+          alignment: AlignmentDirectional.centerStart,
+          fit: BoxFit.scaleDown,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 18, color: context.colorScheme.primary),
+              const SizedBox(width: FluxoraSpacing.xs),
+              Text(
+                formatTrafficBytes(value.value),
+                semanticsLabel: '$label: ${formatTrafficBytes(value.value)}',
+                style: FluxoraTypography.numericBody.copyWith(
+                  color: context.colorScheme.onSurface,
+                  fontWeight: FontWeight.w600,
                 ),
-                const SizedBox(height: FluxoraSpacing.xs),
-                Text(
-                  '${value.showValue} ${value.showUnit}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: FluxoraTypography.numericBody.copyWith(
-                    color: context.colorScheme.onSurface,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ],
-            ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final traffic = ref.watch(totalTrafficProvider);
+    final fallback = ref.watch(totalTrafficProvider);
+    return ValueListenableBuilder<TrafficBytes?>(
+      valueListenable: trafficSessionCounter,
+      builder: (context, session, _) => _card(
+        context,
+        session == null
+            ? fallback
+            : Traffic(up: session.up, down: session.down),
+      ),
+    );
+  }
+
+  Widget _card(BuildContext context, Traffic traffic) {
     return SizedBox(
       height: getWidgetHeight(2),
       child: CommonCard(
+        tint: context.colorScheme.tertiary,
         info: Info(
           label: appLocalizations.trafficUsage,
           iconData: Icons.data_usage_rounded,
@@ -64,28 +69,71 @@ class TrafficUsage extends ConsumerWidget {
         onPressed: showTrafficDetailDialog,
         child: Padding(
           padding: baseInfoEdgeInsets.copyWith(top: 0),
-          child: ValueListenableBuilder<int>(
-            valueListenable: TickerMode.valuesOf(context).enabled
-                ? dashboardRefreshManager.tick1s
-                : dashboardRefreshManager.paused,
-            builder: (_, _, _) => Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _total(
-                  context,
-                  appLocalizations.download,
-                  Icons.arrow_downward_rounded,
-                  traffic.down,
+          child: LayoutBuilder(
+            builder: (context, box) {
+              final compact = box.maxHeight < 115;
+              final total = Tooltip(
+                message: '${traffic.up.value + traffic.down.value} B',
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Text(
+                    formatTrafficBytes(traffic.up.value + traffic.down.value),
+                    style: context.textTheme.headlineSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
                 ),
-                Divider(height: 1, color: context.colorScheme.outlineVariant),
+              );
+              final directions = [
                 _total(
                   context,
                   appLocalizations.upload,
                   Icons.arrow_upward_rounded,
                   traffic.up,
                 ),
-              ],
-            ),
+                const SizedBox(width: 12),
+                _total(
+                  context,
+                  appLocalizations.download,
+                  Icons.arrow_downward_rounded,
+                  traffic.down,
+                ),
+              ];
+              // A one-row dashboard tile cannot fit two vertical metric rows.
+              if (box.maxHeight < 72) {
+                return Row(
+                  children: [
+                    Expanded(child: total),
+                    const SizedBox(width: 12),
+                    ...directions,
+                  ],
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    flex: 5,
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (!compact)
+                          Text(
+                            context.l10n.uiSessionTotal,
+                            style: context.textTheme.bodySmall?.copyWith(
+                              color: context.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        Flexible(child: total),
+                      ],
+                    ),
+                  ),
+                  Expanded(flex: 4, child: Row(children: directions)),
+                ],
+              );
+            },
           ),
         ),
       ),

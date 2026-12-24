@@ -5,6 +5,8 @@ import 'package:archive/archive_io.dart';
 import 'package:path/path.dart';
 import 'package:synchronized/synchronized.dart';
 
+import 'backup_archive.dart';
+import 'backup_transaction.dart';
 import 'data_path.dart';
 
 final profileFilesLock = Lock(reentrant: true);
@@ -30,7 +32,8 @@ extension ArchiveExt on Archive {
 
   void add<T>(String name, T raw) {
     final data = json.encode(raw);
-    addFile(ArchiveFile(name, data.length, utf8.encode(data)));
+    final bytes = utf8.encode(data);
+    addFile(ArchiveFile(name, bytes.length, bytes));
   }
 }
 
@@ -193,21 +196,30 @@ class FluxoraBackupFiles {
 Future<void> restoreBackupFiles(
   Iterable<ArchiveFile> profiles,
   String homeDirPath,
-) => profileFilesLock.synchronized(
-  () => replaceDataFiles(
-    homeDirPath,
-    profiles.where((entry) => entry.isFile && !entry.name.endsWith('/')).map((
-      entry,
-    ) {
-      var name = entry.name.replaceAll('\\', '/');
-      if (posix.dirname(name) == 'profiles' &&
-          posix.extension(name) == '.yml') {
-        name = posix.setExtension(name, '.yaml');
-      }
-      return MapEntry(name, entry.content);
-    }),
-  ),
-);
+) => profileFilesLock.synchronized(() async {
+  final entries = profiles.toList();
+  final targets = <String, String>{};
+  final files = <MapEntry<String, List<int>>>[];
+  for (final profile in entries) {
+    if (profile.isSymbolicLink) {
+      throw const BackupValidationException(
+        'Symbolic links cannot be restored.',
+      );
+    }
+    if (!profile.isFile || profile.name.endsWith('/')) continue;
+    var name = safeBackupPath(profile.name);
+    if (posix.dirname(name) == 'profiles' && posix.extension(name) == '.yml') {
+      name = posix.setExtension(name, '.yaml');
+    }
+    final key = name.toLowerCase();
+    if (targets.containsKey(key)) {
+      throw const BackupValidationException('Duplicate restore destination.');
+    }
+    targets[key] = await backupTargetPath(homeDirPath, name);
+    files.add(MapEntry(name, profile.content));
+  }
+  await replaceDataFiles(homeDirPath, files);
+});
 
 /// Stage all related files before replacing any of them, and restore the
 /// original contents if a later replacement fails.

@@ -10,13 +10,54 @@ import '../common/tokens/tokens.dart';
 import 'glass_surface.dart';
 import 'text.dart';
 
+class DialogSectionTitle extends StatelessWidget {
+  const DialogSectionTitle(
+    this.title, {
+    super.key,
+    this.padding = const EdgeInsets.only(top: 14, bottom: 8),
+  });
+
+  final String title;
+  final EdgeInsetsGeometry padding;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: padding,
+    child: Semantics(
+      header: true,
+      label: title,
+      excludeSemantics: true,
+      child: DefaultTextStyle(
+        style:
+            Theme.of(context).textTheme.labelMedium?.copyWith(
+              color: Theme.of(context).colorScheme.primary,
+              fontWeight: FontWeight.bold,
+              letterSpacing: .5,
+            ) ??
+            const TextStyle(),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('[ '),
+            Flexible(child: Text(title)),
+            const Text(' ]'),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
 class GlassAlertDialog extends AlertDialog {
   const GlassAlertDialog({
     super.key,
     super.title,
     super.content,
     super.actions,
+    super.titlePadding,
     super.contentPadding,
+    super.actionsPadding,
+    super.insetPadding,
     super.backgroundColor,
     super.scrollable,
   });
@@ -63,6 +104,7 @@ class CommonDialog extends ConsumerWidget {
   final bool overrideScroll;
   final Color? backgroundColor;
   final double maxWidth;
+  final bool embedded;
 
   const CommonDialog({
     super.key,
@@ -74,11 +116,63 @@ class CommonDialog extends ConsumerWidget {
     this.overrideScroll = false,
     this.backgroundColor,
     this.maxWidth = 300,
+    this.embedded = false,
   });
 
   @override
   Widget build(BuildContext context, ref) {
     final size = ref.watch(viewSizeProvider);
+    final media = MediaQuery.of(context);
+    final availableHeight = max(
+      0.0,
+      min(size.height, media.size.height) -
+          media.viewInsets.vertical -
+          media.padding.vertical,
+    );
+    final compactHeight = availableHeight < 400;
+    if (embedded) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+        child: GlassSurface(
+          floating: true,
+          child: Material(
+            type: MaterialType.transparency,
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: EmojiText(
+                          title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.titleLarge,
+                        ),
+                      ),
+                      ?titleTrailing,
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Expanded(
+                    child: overrideScroll
+                        ? child ?? const SizedBox()
+                        : SingleChildScrollView(child: child),
+                  ),
+                  if (actions?.isNotEmpty ?? false)
+                    OverflowBar(
+                      alignment: MainAxisAlignment.end,
+                      children: actions!,
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
     final isTv = globalState.isAndroidTV;
     return PopScope(
       canPop: !isTv,
@@ -91,6 +185,16 @@ class CommonDialog extends ConsumerWidget {
               Navigator.of(context).pop();
             },
       child: GlassAlertDialog(
+        insetPadding: EdgeInsets.symmetric(
+          horizontal: size.width < 360 ? 16 : 40,
+          vertical: compactHeight ? 8 : 24,
+        ),
+        titlePadding: compactHeight
+            ? const EdgeInsets.fromLTRB(16, 12, 16, 8)
+            : null,
+        actionsPadding: compactHeight
+            ? const EdgeInsets.fromLTRB(12, 4, 12, 8)
+            : null,
         title: titleTrailing == null
             ? EmojiText(title)
             : Row(
@@ -109,11 +213,15 @@ class CommonDialog extends ConsumerWidget {
                 ],
               ),
         actions: actions,
-        contentPadding: padding,
+        contentPadding:
+            padding ??
+            (compactHeight
+                ? const EdgeInsets.symmetric(horizontal: 16, vertical: 4)
+                : null),
         backgroundColor: backgroundColor,
         content: Container(
           constraints: BoxConstraints(
-            maxHeight: min(size.height - 40, 500),
+            maxHeight: min(max(0.0, availableHeight - 40), 500),
             maxWidth: maxWidth,
           ),
           width: size.width - 40,

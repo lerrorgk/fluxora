@@ -12,12 +12,51 @@ class NodeShareLink {
   /// 和 config.yaml 里 `proxies:` 下的结构一致。
   static String? fromProxy(Map proxy) {
     final type = proxy['type']?.toString().toLowerCase() ?? '';
-    final server = proxy['server']?.toString() ?? '';
+    final rawServer = proxy['server']?.toString() ?? '';
+    // URI authorities require brackets around IPv6 literals; VMess stores JSON.
+    final server =
+        type != 'vmess' &&
+            type != 'ssr' &&
+            type != 'mieru' &&
+            rawServer.contains(':') &&
+            !rawServer.startsWith('[')
+        ? '[$rawServer]'
+        : rawServer;
     final port = proxy['port']?.toString() ?? '';
     final name = proxy['name']?.toString() ?? '$server:$port';
     // `direct` has no address at all, so it has to be answered before the
     // server/port guard that every other protocol needs.
     if (type == 'direct') return 'direct://#${Uri.encodeComponent(name)}';
+    if (type == 'mieru' && server.isNotEmpty) {
+      final binding = proxy['port-range']?.toString() ?? port;
+      final user = proxy['username']?.toString() ?? '';
+      final password = proxy['password']?.toString() ?? '';
+      final transport = proxy['transport']?.toString() ?? '';
+      if (binding.isEmpty ||
+          user.isEmpty ||
+          password.isEmpty ||
+          transport.isEmpty) {
+        return null;
+      }
+      return Uri(
+        scheme: 'mierus',
+        userInfo:
+            '${Uri.encodeComponent(user)}:${Uri.encodeComponent(password)}',
+        host: server,
+        queryParameters: {
+          'profile': name,
+          'port': binding,
+          'protocol': transport,
+          if (proxy['udp'] == false) 'udp': 'false',
+          for (final key in [
+            'multiplexing',
+            'handshake-mode',
+            'traffic-pattern',
+          ])
+            if (proxy[key] case final String value) key: value,
+        },
+      ).toString();
+    }
     if (server.isEmpty || port.isEmpty) return null;
 
     switch (type) {
@@ -76,12 +115,7 @@ class NodeShareLink {
 
   // ── 各协议 ──────────────────────────────────────────────────────────
 
-  static String _vmess(
-    Map proxy,
-    String server,
-    String port,
-    String name,
-  ) {
+  static String _vmess(Map proxy, String server, String port, String name) {
     final obj = <String, dynamic>{
       'v': '2',
       'ps': name,
@@ -95,18 +129,14 @@ class NodeShareLink {
       'host': proxy['ws-opts']?['headers']?['Host']?.toString() ?? '',
       'path': proxy['ws-opts']?['path']?.toString() ?? '',
       'tls': _isTrue(proxy['tls']) ? 'tls' : '',
+      if (_isTrue(proxy['skip-cert-verify'])) 'allowInsecure': true,
       'sni': proxy['servername']?.toString() ?? '',
       'alpn': '',
     };
     return 'vmess://${base64Encode(utf8.encode(jsonEncode(obj)))}';
   }
 
-  static String _vless(
-    Map proxy,
-    String server,
-    String port,
-    String name,
-  ) {
+  static String _vless(Map proxy, String server, String port, String name) {
     final params = <String, String>{
       'encryption': proxy['encryption']?.toString() ?? 'none',
       'type': proxy['network']?.toString() ?? 'tcp',
@@ -116,8 +146,7 @@ class NodeShareLink {
         'flow': proxy['flow'].toString(),
       if (proxy['client-fingerprint']?.toString().isNotEmpty == true)
         'fp': proxy['client-fingerprint'].toString(),
-      if (_realityPublicKey(proxy).isNotEmpty)
-        'pbk': _realityPublicKey(proxy),
+      if (_realityPublicKey(proxy).isNotEmpty) 'pbk': _realityPublicKey(proxy),
       if (_realityShortId(proxy).isNotEmpty) 'sid': _realityShortId(proxy),
       if (_isTrue(proxy['skip-cert-verify'])) 'allowInsecure': '1',
     };
@@ -151,24 +180,21 @@ class NodeShareLink {
     final query = params.isEmpty
         ? ''
         : '?${params.entries.map((e) => '${e.key}=${Uri.encodeComponent(e.value)}').join('&')}';
-    return 'trojan://$password@$server:$port$query#${Uri.encodeComponent(name)}';
+    return 'trojan://${Uri.encodeComponent(password)}@$server:$port$query#${Uri.encodeComponent(name)}';
   }
 
   /// hysteria v1。注意它和 hysteria2 不是一个协议：认证字段是 `auth`/`auth_str`，
   /// 带宽用 `up`/`down` 描述，obfs 也没有单独的 password。
-  static String _hysteria(
-    Map proxy,
-    String server,
-    String port,
-    String name,
-  ) {
-    final auth = proxy['auth_str']?.toString() ??
+  static String _hysteria(Map proxy, String server, String port, String name) {
+    final auth =
+        proxy['auth_str']?.toString() ??
         proxy['auth-str']?.toString() ??
         proxy['auth']?.toString() ??
         proxy['password']?.toString() ??
         '';
     final params = <String, String>{
       if (auth.isNotEmpty) 'auth': auth,
+      if (_isTrue(proxy['skip-cert-verify'])) 'insecure': '1',
       if (_sni(proxy).isNotEmpty) 'sni': _sni(proxy),
       if (_bandwidth(proxy['up']).isNotEmpty) 'up': _bandwidth(proxy['up']),
       if (_bandwidth(proxy['down']).isNotEmpty)
@@ -190,6 +216,7 @@ class NodeShareLink {
     final password = proxy['password']?.toString() ?? '';
     if (uuid.isEmpty) return '';
     final params = <String, String>{
+      if (_isTrue(proxy['skip-cert-verify'])) 'allowInsecure': '1',
       if (_sni(proxy).isNotEmpty) 'sni': _sni(proxy),
       if (proxy['congestion-controller']?.toString().isNotEmpty == true)
         'congestion_control': proxy['congestion-controller'].toString(),
@@ -200,7 +227,7 @@ class NodeShareLink {
     final query = params.isEmpty
         ? ''
         : '?${params.entries.map((e) => '${e.key}=${Uri.encodeComponent(e.value)}').join('&')}';
-    return 'tuic://$uuid:$password@$server:$port$query'
+    return 'tuic://${Uri.encodeComponent(uuid)}:${Uri.encodeComponent(password)}@$server:$port$query'
         '#${Uri.encodeComponent(name)}';
   }
 
@@ -214,7 +241,7 @@ class NodeShareLink {
     final query = params.isEmpty
         ? ''
         : '?${params.entries.map((e) => '${e.key}=${Uri.encodeComponent(e.value)}').join('&')}';
-    return 'anytls://$password@$server:$port$query'
+    return 'anytls://${Uri.encodeComponent(password)}@$server:$port$query'
         '#${Uri.encodeComponent(name)}';
   }
 
@@ -222,18 +249,42 @@ class NodeShareLink {
     final psk = proxy['psk']?.toString() ?? '';
     if (psk.isEmpty) return '';
     final obfs = proxy['obfs-opts'];
+    const uriFields = {
+      'name',
+      'type',
+      'server',
+      'port',
+      'psk',
+      'version',
+      'mode',
+      'udp',
+      'reuse',
+      'obfs-opts',
+    };
+    if (proxy.keys.any((key) => !uriFields.contains(key)) ||
+        (obfs is Map &&
+            obfs.keys.any((key) => key != 'mode' && key != 'host'))) {
+      return jsonEncode(proxy);
+    }
     final obfsMode = obfs is Map ? (obfs['mode']?.toString() ?? '') : '';
     final obfsHost = obfs is Map ? (obfs['host']?.toString() ?? '') : '';
     final params = <String, String>{
       if (proxy['version']?.toString().isNotEmpty == true)
         'version': proxy['version'].toString(),
+      if (proxy['version']?.toString() == '6' && proxy['mode'] is String)
+        'mode': proxy['mode'] as String,
+      if (proxy['udp'] is bool) 'udp': proxy['udp'].toString(),
+      if (proxy['reuse'] is bool) 'reuse': proxy['reuse'].toString(),
       if (obfsMode.isNotEmpty && obfsMode != 'off') 'obfs': obfsMode,
       if (obfsHost.isNotEmpty) 'host': obfsHost,
     };
     final query = params.isEmpty
         ? ''
         : '?${params.entries.map((e) => '${e.key}=${Uri.encodeComponent(e.value)}').join('&')}';
-    return 'snell://$psk@$server:$port$query#${Uri.encodeComponent(name)}';
+    final host = server.contains(':') && !server.startsWith('[')
+        ? '[$server]'
+        : server;
+    return 'snell://${Uri.encodeComponent(psk)}@$host:$port$query#${Uri.encodeComponent(name)}';
   }
 
   static String _ssh(Map proxy, String server, String port, String name) {
@@ -247,12 +298,7 @@ class NodeShareLink {
     return 'ssh://$auth$server:$port#${Uri.encodeComponent(name)}';
   }
 
-  static String _shadowTls(
-    Map proxy,
-    String server,
-    String port,
-    String name,
-  ) {
+  static String _shadowTls(Map proxy, String server, String port, String name) {
     final password = proxy['password']?.toString() ?? '';
     if (password.isEmpty) return '';
     final params = <String, String>{
@@ -263,16 +309,11 @@ class NodeShareLink {
     final query = params.isEmpty
         ? ''
         : '?${params.entries.map((e) => '${e.key}=${Uri.encodeComponent(e.value)}').join('&')}';
-    return 'shadow-tls://$password@$server:$port$query'
+    return 'shadow-tls://${Uri.encodeComponent(password)}@$server:$port$query'
         '#${Uri.encodeComponent(name)}';
   }
 
-  static String _wireguard(
-    Map proxy,
-    String server,
-    String port,
-    String name,
-  ) {
+  static String _wireguard(Map proxy, String server, String port, String name) {
     final privateKey = proxy['private-key']?.toString() ?? '';
     if (privateKey.isEmpty) return '';
     final params = <String, String>{
@@ -287,7 +328,7 @@ class NodeShareLink {
     final query = params.isEmpty
         ? ''
         : '?${params.entries.map((e) => '${e.key}=${Uri.encodeComponent(e.value)}').join('&')}';
-    return 'wireguard://$privateKey@$server:$port$query'
+    return 'wireguard://${Uri.encodeComponent(privateKey)}@$server:$port$query'
         '#${Uri.encodeComponent(name)}';
   }
 
@@ -312,13 +353,9 @@ class NodeShareLink {
     return 'ssr://${base64Encode(utf8.encode(body))}';
   }
 
-  static String _hysteria2(
-    Map proxy,
-    String server,
-    String port,
-    String name,
-  ) {
-    final auth = proxy['password']?.toString() ??
+  static String _hysteria2(Map proxy, String server, String port, String name) {
+    final auth =
+        proxy['password']?.toString() ??
         proxy['auth']?.toString() ??
         proxy['auth-str']?.toString() ??
         '';
@@ -333,7 +370,7 @@ class NodeShareLink {
     final query = params.isEmpty
         ? ''
         : '?${params.entries.map((e) => '${e.key}=${Uri.encodeComponent(e.value)}').join('&')}';
-    return 'hysteria2://$auth@$server:$port$query#${Uri.encodeComponent(name)}';
+    return 'hysteria2://${Uri.encodeComponent(auth)}@$server:$port$query#${Uri.encodeComponent(name)}';
   }
 
   static String _userPassUri(
@@ -357,9 +394,7 @@ class NodeShareLink {
       value == true || value?.toString().toLowerCase() == 'true';
 
   static String _sni(Map proxy) =>
-      proxy['servername']?.toString() ??
-      proxy['sni']?.toString() ??
-      '';
+      proxy['servername']?.toString() ?? proxy['sni']?.toString() ?? '';
 
   static String _securityOf(Map proxy) =>
       _realityPublicKey(proxy).isNotEmpty ? 'reality' : 'tls';

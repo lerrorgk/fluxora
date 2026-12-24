@@ -9,8 +9,10 @@ import 'package:fluxora/pages/editor.dart';
 import 'package:fluxora/providers/providers.dart';
 import 'package:fluxora/state.dart';
 import 'package:fluxora/widgets/widgets.dart';
+import 'package:fluxora/views/profiles/config_review.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'profile_export.dart';
 
 class EditProfileView extends StatefulWidget {
   final Profile profile;
@@ -38,8 +40,8 @@ class EditProfileViewState extends State<EditProfileView> {
   late TextEditingController autoUpdateDurationController;
   late bool autoUpdate;
   late TextEditingController ageSecretKeyController;
-  late TextEditingController aggregateAliasController;
-  late bool _joinAggregate;
+  late TextEditingController userAgentController;
+  late bool skipCertVerify;
   late ProfilePortalSource _portalSource;
   FocusNode? urlFocusNode;
   FocusNode? portalFocusNode;
@@ -56,9 +58,7 @@ class EditProfileViewState extends State<EditProfileView> {
     super.initState();
     labelController = TextEditingController(text: widget.profile.label);
     urlController = TextEditingController(text: widget.profile.url);
-    portalUrlController = TextEditingController(
-      text: widget.profile.portalUrl,
-    );
+    portalUrlController = TextEditingController(text: widget.profile.portalUrl);
     portalLabelController = TextEditingController(
       text: widget.profile.portalLabel,
     );
@@ -71,10 +71,8 @@ class EditProfileViewState extends State<EditProfileView> {
     ageSecretKeyController = TextEditingController(
       text: widget.profile.ageSecretKey,
     );
-    aggregateAliasController = TextEditingController(
-      text: widget.profile.aggregateAlias,
-    );
-    _joinAggregate = widget.profile.joinAggregate;
+    userAgentController = TextEditingController(text: widget.profile.userAgent);
+    skipCertVerify = widget.profile.skipCertVerify;
     if (widget.isNew) {
       urlFocusNode = FocusNode();
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -96,7 +94,8 @@ class EditProfileViewState extends State<EditProfileView> {
       });
     }
     appPath.getProfilePath(widget.profile.id).then((path) async {
-      fileInfoNotifier.value = await _getFileInfo(path);
+      final info = await _getFileInfo(path);
+      if (mounted) fileInfoNotifier.value = info;
     });
   }
 
@@ -109,7 +108,8 @@ class EditProfileViewState extends State<EditProfileView> {
     portalLabelController.dispose();
     autoUpdateDurationController.dispose();
     ageSecretKeyController.dispose();
-    aggregateAliasController.dispose();
+    userAgentController.dispose();
+    fileInfoNotifier.dispose();
     urlFocusNode?.dispose();
     portalFocusNode?.dispose();
     super.dispose();
@@ -143,12 +143,11 @@ class EditProfileViewState extends State<EditProfileView> {
     final url = urlController.text;
     final label = labelController.text.trim();
     final secret = ageSecretKeyController.text.trim();
+    final userAgent = userAgentController.text.trim();
     final interval = Duration(
       minutes: int.parse(autoUpdateDurationController.text),
     );
     var enableUpdates = autoUpdate;
-    final aggregate = _joinAggregate;
-    final alias = aggregateAliasController.text.trim();
     Profile applyEdits(Profile current) => current.copyWith(
       url: url == initial.url ? current.url : url,
       label: label == (initial.label ?? '')
@@ -168,12 +167,12 @@ class EditProfileViewState extends State<EditProfileView> {
       autoUpdateDuration: interval == initial.autoUpdateDuration
           ? current.autoUpdateDuration
           : interval,
-      joinAggregate: aggregate == initial.joinAggregate
-          ? current.joinAggregate
-          : aggregate,
-      aggregateAlias: alias == initial.aggregateAlias
-          ? current.aggregateAlias
-          : alias,
+      skipCertVerify: skipCertVerify == initial.skipCertVerify
+          ? current.skipCertVerify
+          : skipCertVerify,
+      userAgent: userAgent == (initial.userAgent ?? '')
+          ? current.userAgent
+          : (userAgent.isEmpty ? null : userAgent),
     );
     final profile = applyEdits(initial);
     if (widget.isNew) {
@@ -219,7 +218,7 @@ class EditProfileViewState extends State<EditProfileView> {
           if (mounted) {
             await globalState.showMessage(
               title: appLocalizations.tip,
-              message: TextSpan(text: e.toString()),
+              message: TextSpan(text: e.formatError),
               cancelable: false,
             );
           }
@@ -247,11 +246,6 @@ class EditProfileViewState extends State<EditProfileView> {
         Navigator.of(widget.context).pop();
       }
     }
-  }
-
-  void _setJoinAggregate(bool value) {
-    if (_joinAggregate == value) return;
-    setState(() => _joinAggregate = value);
   }
 
   void _setAutoUpdate(bool value) {
@@ -312,6 +306,11 @@ class EditProfileViewState extends State<EditProfileView> {
     final editorPage = EditorPage(
       title: title,
       content: rawText ?? '',
+      onReview: (context, content) => showProfileConfigReview(
+        context,
+        widget.profile,
+        candidateText: content,
+      ),
       onSave: (context, _, content) {
         _handleSaveEdit(context, content);
       },
@@ -332,7 +331,7 @@ class EditProfileViewState extends State<EditProfileView> {
       },
     );
     final data = await BaseNavigator.push<String>(context, editorPage);
-    if (data == null) {
+    if (data == null || !mounted) {
       return;
     }
     rawText = data;
@@ -347,7 +346,7 @@ class EditProfileViewState extends State<EditProfileView> {
     final platformFile = await globalState.appController.safeRun(
       picker.pickerFile,
     );
-    if (platformFile?.bytes == null) return;
+    if (platformFile?.bytes == null || !mounted) return;
     fileData = platformFile?.bytes;
     fileInfoNotifier.value = fileInfoNotifier.value?.copyWith(
       size: fileData?.length ?? 0,
@@ -478,11 +477,11 @@ class EditProfileViewState extends State<EditProfileView> {
           controller: labelController,
           decoration: InputDecoration(
             border: const OutlineInputBorder(),
-            labelText: appLocalizations.name,
+            labelText: context.l10n.name,
           ),
           validator: (String? value) {
             if (!widget.isNew && (value == null || value.isEmpty)) {
-              return appLocalizations.profileNameNullValidationDesc;
+              return context.l10n.profileNameNullValidationDesc;
             }
             return null;
           },
@@ -499,20 +498,58 @@ class EditProfileViewState extends State<EditProfileView> {
             minLines: 1,
             decoration: InputDecoration(
               border: const OutlineInputBorder(),
-              labelText: appLocalizations.url,
+              labelText: context.l10n.url,
             ),
             onEditingComplete: widget.isNew
                 ? () => FocusManager.instance.primaryFocus?.unfocus()
                 : null,
             validator: (String? value) {
               if (value == null || value.isEmpty) {
-                return appLocalizations.profileUrlNullValidationDesc;
+                return context.l10n.profileUrlNullValidationDesc;
               }
               if (!value.isUrl) {
-                return appLocalizations.profileUrlInvalidValidationDesc;
+                return context.l10n.profileUrlInvalidValidationDesc;
               }
               return null;
             },
+          ),
+        ),
+        ListItem(
+          title: TextFormField(
+            key: const ValueKey('profile-user-agent'),
+            controller: userAgentController,
+            autocorrect: false,
+            enableSuggestions: false,
+            decoration: InputDecoration(
+              border: const OutlineInputBorder(),
+              labelText: context.l10n.profileUserAgent,
+              hintText: context.l10n.profileUserAgentHint,
+              suffixIcon: PopupMenuButton<String>(
+                tooltip: context.l10n.profileUserAgent,
+                icon: const Icon(Icons.expand_more_rounded),
+                onSelected: (value) => userAgentController.text = value,
+                itemBuilder: (_) => [
+                  PopupMenuItem(
+                    value: '',
+                    child: Text(context.l10n.profileUserAgentHint),
+                  ),
+                  const PopupMenuItem(value: 'Clash', child: Text('Clash')),
+                  const PopupMenuItem(value: 'mihomo', child: Text('Mihomo')),
+                  PopupMenuItem(value: browserUa, child: const Text('Chrome')),
+                ],
+              ),
+            ),
+            validator: (value) => Request.isValidUserAgent(value ?? '')
+                ? null
+                : context.l10n.profileUserAgentInvalid,
+          ),
+        ),
+        ListItem.switchItem(
+          title: Text(context.l10n.skipCertVerify),
+          subtitle: Text(context.l10n.profileSkipCertVerifyHint),
+          delegate: SwitchDelegate<bool>(
+            value: skipCertVerify,
+            onChanged: (value) => setState(() => skipCertVerify = value),
           ),
         ),
         _buildPortalItem(context),
@@ -525,7 +562,7 @@ class EditProfileViewState extends State<EditProfileView> {
             minLines: 1,
             decoration: InputDecoration(
               border: const OutlineInputBorder(),
-              labelText: appLocalizations.ageSecretKeyOptional,
+              labelText: context.l10n.ageSecretKeyOptional,
               hintText: 'AGE-SECRET-KEY-...',
               suffixIcon: IconButton(
                 icon: Icon(
@@ -543,7 +580,7 @@ class EditProfileViewState extends State<EditProfileView> {
             validator: (String? value) {
               if (value != null && value.isNotEmpty) {
                 if (!value.startsWith('AGE-SECRET-KEY-')) {
-                  return appLocalizations.ageSecretKeyInvalidValidationDesc;
+                  return context.l10n.ageSecretKeyInvalidValidationDesc;
                 }
               }
               return null;
@@ -551,31 +588,12 @@ class EditProfileViewState extends State<EditProfileView> {
           ),
         ),
         ListItem.switchItem(
-          title: Text(appLocalizations.autoUpdate),
+          title: Text(context.l10n.autoUpdate),
           delegate: SwitchDelegate<bool>(
             value: autoUpdate,
             onChanged: _setAutoUpdate,
           ),
         ),
-        ListItem.switchItem(
-          title: Text(appLocalizations.aggregateJoin),
-          subtitle: Text(appLocalizations.aggregateJoinDesc),
-          delegate: SwitchDelegate<bool>(
-            value: _joinAggregate,
-            onChanged: _setJoinAggregate,
-          ),
-        ),
-        if (_joinAggregate)
-          ListItem(
-            title: TextFormField(
-              textInputAction: TextInputAction.next,
-              controller: aggregateAliasController,
-              decoration: InputDecoration(
-                border: OutlineInputBorder(),
-                labelText: appLocalizations.aggregatePrefix,
-              ),
-            ),
-          ),
         if (autoUpdate)
           ListItem(
             title: TextFormField(
@@ -583,17 +601,19 @@ class EditProfileViewState extends State<EditProfileView> {
               controller: autoUpdateDurationController,
               decoration: InputDecoration(
                 border: const OutlineInputBorder(),
-                labelText: appLocalizations.autoUpdateInterval,
+                labelText: context.l10n.autoUpdateInterval,
               ),
               validator: (String? value) {
                 if (value == null || value.isEmpty) {
-                  return appLocalizations
+                  return context
+                      .l10n
                       .profileAutoUpdateIntervalNullValidationDesc;
                 }
                 try {
                   int.parse(value);
                 } catch (_) {
-                  return appLocalizations
+                  return context
+                      .l10n
                       .profileAutoUpdateIntervalInvalidValidationDesc;
                 }
                 return null;
@@ -609,7 +629,7 @@ class EditProfileViewState extends State<EditProfileView> {
               child: fileInfo == null
                   ? Container()
                   : ListItem(
-                      title: Text(appLocalizations.profile),
+                      title: Text(context.l10n.profile),
                       subtitle: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -622,13 +642,22 @@ class EditProfileViewState extends State<EditProfileView> {
                             children: [
                               CommonChip(
                                 avatar: const Icon(Icons.edit),
-                                label: appLocalizations.edit,
+                                label: context.l10n.edit,
                                 onPressed: _editProfileFile,
                               ),
                               CommonChip(
                                 avatar: const Icon(Icons.upload),
-                                label: appLocalizations.upload,
+                                label: context.l10n.upload,
                                 onPressed: _uploadProfileFile,
+                              ),
+                              CommonChip(
+                                avatar: const Icon(Icons.ios_share_rounded),
+                                label: context.l10n.export,
+                                onPressed: () => exportProfileFile(
+                                  context,
+                                  profile.copyWith(label: labelController.text),
+                                  draft: fileData,
+                                ),
                               ),
                             ],
                           ),
@@ -655,7 +684,7 @@ class EditProfileViewState extends State<EditProfileView> {
           child: FloatingActionButton.extended(
             heroTag: null,
             onPressed: _handleConfirm,
-            label: Text(appLocalizations.save),
+            label: Text(context.l10n.save),
             icon: const Icon(Icons.save),
           ),
         ),
@@ -680,6 +709,8 @@ class EditProfileViewState extends State<EditProfileView> {
   }
 }
 
+enum _AgeKeyFeedback { invalidKey, generated, failed }
+
 class _AgeKeyGeneratorDialog extends StatefulWidget {
   const _AgeKeyGeneratorDialog();
 
@@ -691,7 +722,18 @@ class _AgeKeyGeneratorDialogState extends State<_AgeKeyGeneratorDialog> {
   late TextEditingController _privateKeyController;
   late TextEditingController _publicKeyController;
   bool _generateFromPrivateKey = false;
-  String? _helperText;
+  _AgeKeyFeedback? _feedback;
+  Object? _generationError;
+
+  String? get _helperText => switch (_feedback) {
+    _AgeKeyFeedback.invalidKey => context.l10n.agePrivateKeyRequired,
+    _AgeKeyFeedback.generated => context.l10n.ageKeyPairGeneratedSuccess,
+    _AgeKeyFeedback.failed => [
+      context.l10n.uiErrorAgeKeyGeneration,
+      if (_generationError != null) _generationError!.formatError,
+    ].join('\n'),
+    null => null,
+  };
   bool _isGenerating = false;
 
   @override
@@ -710,7 +752,7 @@ class _AgeKeyGeneratorDialogState extends State<_AgeKeyGeneratorDialog> {
 
   Future<void> _handleGenerate() async {
     setState(() {
-      _helperText = null;
+      _feedback = null;
     });
 
     final privateKey = _privateKeyController.text.trim();
@@ -718,7 +760,7 @@ class _AgeKeyGeneratorDialogState extends State<_AgeKeyGeneratorDialog> {
     if (_generateFromPrivateKey) {
       if (privateKey.isEmpty || !privateKey.startsWith('AGE-SECRET-KEY-')) {
         setState(() {
-          _helperText = appLocalizations.agePrivateKeyRequired;
+          _feedback = _AgeKeyFeedback.invalidKey;
         });
         return;
       }
@@ -731,26 +773,26 @@ class _AgeKeyGeneratorDialogState extends State<_AgeKeyGeneratorDialog> {
         final result = await clashCore.convertAgeSecretKeyToPublicKey(
           privateKey,
         );
+        if (!mounted) return;
         if (result.isSuccess &&
             result.data != null &&
             result.data!.isNotEmpty) {
           setState(() {
             _publicKeyController.text = result.data!;
-            _helperText = null;
+            _feedback = null;
           });
         } else {
           setState(() {
-            _helperText = appLocalizations.agePrivateKeyRequired;
+            _feedback = _AgeKeyFeedback.invalidKey;
           });
         }
       } catch (e) {
+        if (!mounted) return;
         setState(() {
-          _helperText = appLocalizations.agePrivateKeyRequired;
+          _feedback = _AgeKeyFeedback.invalidKey;
         });
       } finally {
-        setState(() {
-          _isGenerating = false;
-        });
+        if (mounted) setState(() => _isGenerating = false);
       }
     } else {
       setState(() {
@@ -759,6 +801,7 @@ class _AgeKeyGeneratorDialogState extends State<_AgeKeyGeneratorDialog> {
 
       try {
         final keyPair = await clashCore.generateAgeKeyPair();
+        if (!mounted) return;
         final secKey = keyPair['secret-key'] ?? '';
         final pubKey = keyPair['public-key'] ?? '';
 
@@ -766,17 +809,17 @@ class _AgeKeyGeneratorDialogState extends State<_AgeKeyGeneratorDialog> {
           setState(() {
             _privateKeyController.text = secKey;
             _publicKeyController.text = pubKey;
-            _helperText = appLocalizations.ageKeyPairGeneratedSuccess;
+            _feedback = _AgeKeyFeedback.generated;
           });
         }
       } catch (e) {
+        if (!mounted) return;
         setState(() {
-          _helperText = e.toString();
+          _feedback = _AgeKeyFeedback.failed;
+          _generationError = e;
         });
       } finally {
-        setState(() {
-          _isGenerating = false;
-        });
+        if (mounted) setState(() => _isGenerating = false);
       }
     }
   }
@@ -792,15 +835,15 @@ class _AgeKeyGeneratorDialogState extends State<_AgeKeyGeneratorDialog> {
   @override
   Widget build(BuildContext context) {
     return CommonDialog(
-      title: appLocalizations.ageKeyGenerateTitle,
+      title: context.l10n.ageKeyGenerateTitle,
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
-          child: Text(appLocalizations.cancel),
+          child: Text(context.l10n.cancel),
         ),
         TextButton(
           onPressed: _isGenerating ? null : _handleGenerate,
-          child: Text(appLocalizations.generateSecret),
+          child: Text(context.l10n.generateSecret),
         ),
       ],
       child: Column(
@@ -813,7 +856,7 @@ class _AgeKeyGeneratorDialogState extends State<_AgeKeyGeneratorDialog> {
             decoration: InputDecoration(
               border: const OutlineInputBorder(),
               floatingLabelBehavior: FloatingLabelBehavior.always,
-              labelText: appLocalizations.agePrivateKeyLabel,
+              labelText: context.l10n.agePrivateKeyLabel,
               suffixIcon: IconButton(
                 icon: const Icon(Icons.copy),
                 onPressed: () => _copyToClipboard(_privateKeyController.text),
@@ -822,7 +865,7 @@ class _AgeKeyGeneratorDialogState extends State<_AgeKeyGeneratorDialog> {
             onChanged: (_) {
               if (_helperText != null) {
                 setState(() {
-                  _helperText = null;
+                  _feedback = null;
                 });
               }
             },
@@ -834,12 +877,12 @@ class _AgeKeyGeneratorDialogState extends State<_AgeKeyGeneratorDialog> {
             decoration: InputDecoration(
               border: const OutlineInputBorder(),
               floatingLabelBehavior: FloatingLabelBehavior.always,
-              labelText: appLocalizations.agePublicKeyLabel,
+              labelText: context.l10n.agePublicKeyLabel,
               helperText: _helperText,
               helperMaxLines: 2,
-              helperStyle: _helperText == appLocalizations.agePrivateKeyRequired
+              helperStyle: _feedback == _AgeKeyFeedback.invalidKey
                   ? TextStyle(color: context.colorScheme.error)
-                  : (_helperText == appLocalizations.ageKeyPairGeneratedSuccess
+                  : (_feedback == _AgeKeyFeedback.generated
                         ? TextStyle(color: context.colorScheme.primary)
                         : null),
               suffixIcon: IconButton(
@@ -852,13 +895,13 @@ class _AgeKeyGeneratorDialogState extends State<_AgeKeyGeneratorDialog> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(appLocalizations.generateFromPrivateKey),
+              Expanded(child: Text(context.l10n.generateFromPrivateKey)),
               Switch(
                 value: _generateFromPrivateKey,
                 onChanged: (value) {
                   setState(() {
                     _generateFromPrivateKey = value;
-                    _helperText = null;
+                    _feedback = null;
                   });
                 },
               ),

@@ -17,8 +17,11 @@ class SuperGrid extends StatefulWidget {
   final List<GridItem> children;
   final double mainAxisSpacing;
   final double crossAxisSpacing;
+  final double? mainAxisExtent;
   final int crossAxisCount;
   final VoidCallback? onUpdate;
+  final bool reorderEnabled;
+  final bool longPressToDrag;
 
   /// item 6 — when set, each item gets a drag handle at its top-right corner and
   /// the card itself no longer starts a drag.
@@ -33,14 +36,21 @@ class SuperGrid extends StatefulWidget {
   /// dashboard relies on — its cards have no gestures of their own.
   final Widget Function(int index)? dragHandleBuilder;
 
+  /// Editor controls outside the absorbed card, without changing its identity.
+  final Widget Function(int index)? itemActionsBuilder;
+
   const SuperGrid({
     super.key,
     required this.children,
     this.crossAxisCount = 1,
     this.mainAxisSpacing = 0,
     this.crossAxisSpacing = 0,
+    this.mainAxisExtent,
     this.onUpdate,
+    this.reorderEnabled = true,
+    this.longPressToDrag = false,
     this.dragHandleBuilder,
+    this.itemActionsBuilder,
   });
 
   @override
@@ -164,6 +174,7 @@ class SuperGridState extends State<SuperGrid> with TickerProviderStateMixin {
   @override
   void didUpdateWidget(SuperGrid oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!widget.reorderEnabled) _shakeController.stop();
     // The grid owns an internal copy of the children (it mutates it while
     // dragging). Without this sync a new list from the parent — an added,
     // edited or deleted subscription — was ignored until the whole State was
@@ -217,6 +228,14 @@ class SuperGridState extends State<SuperGrid> with TickerProviderStateMixin {
 
   void handleAdd(GridItem gridItem) {
     _childrenNotifier.value = List.from(_childrenNotifier.value)..add(gridItem);
+  }
+
+  void updateItem(int index, GridItem gridItem) {
+    if (index < 0 || index >= length || _dragIndexNotifier.value != -1) return;
+    final next = List<GridItem>.of(_childrenNotifier.value);
+    next[index] = gridItem;
+    _childrenNotifier.value = next;
+    _initState();
   }
 
   @override
@@ -528,6 +547,7 @@ class SuperGridState extends State<SuperGrid> with TickerProviderStateMixin {
     required int index,
     bool isDeletable = true,
   }) {
+    if (!widget.reorderEnabled) return item;
     final target = DragTarget<int>(
       builder: (_, _, _) {
         // With a handle the card stays live: the handle is the only drag
@@ -577,11 +597,19 @@ class SuperGridState extends State<SuperGrid> with TickerProviderStateMixin {
       ),
     );
     if (widget.dragHandleBuilder == null) {
-      return _draggableSource(
+      final draggable = _draggableSource(
         index: index,
         child: shakeTarget,
         feedback: feedback,
         childWhenDragging: childWhenDragging,
+      );
+      if (widget.itemActionsBuilder == null) return draggable;
+      return Stack(
+        clipBehavior: Clip.none,
+        children: [
+          draggable,
+          Positioned(top: 0, left: 0, child: widget.itemActionsBuilder!(index)),
+        ],
       );
     }
 
@@ -622,7 +650,7 @@ class SuperGridState extends State<SuperGrid> with TickerProviderStateMixin {
     required Widget childWhenDragging,
     bool immediate = false,
   }) {
-    if (immediate || system.isDesktop) {
+    if (immediate || (system.isDesktop && !widget.longPressToDrag)) {
       return Draggable(
         childWhenDragging: childWhenDragging,
         data: index,
@@ -749,6 +777,7 @@ class SuperGridState extends State<SuperGrid> with TickerProviderStateMixin {
                   crossAxisCount: crossCount,
                   crossAxisSpacing: widget.crossAxisSpacing,
                   mainAxisSpacing: widget.mainAxisSpacing,
+                  mainAxisExtent: widget.mainAxisExtent,
                   children: [
                     for (int i = 0; i < children.length; i++) _builderItem(i),
                   ],

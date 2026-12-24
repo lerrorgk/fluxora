@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fluxora/clash/core.dart';
 import 'package:fluxora/clash/interface.dart';
+import 'package:fluxora/common/backup_archive.dart';
 import 'package:fluxora/common/common.dart';
 import 'package:fluxora/controller.dart';
 import 'package:fluxora/enum/enum.dart';
@@ -39,6 +40,7 @@ class _Validator extends Fake implements ClashHandlerInterface {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() => SharedPreferences.setMockInitialValues({}));
   const oldYaml = "rules: ['MATCH,DIRECT']\n";
   const newYaml = "rules: ['MATCH,REJECT']\n";
   final lastSuccess = DateTime.utc(2025, 1, 1);
@@ -186,7 +188,7 @@ void main() {
             ZipEncoder().encode(archive),
             RecoveryOption.onlyProfiles,
           ),
-          throwsA(contains('Invalid filename')),
+          throwsA(isA<BackupValidationException>()),
         );
         expect(await file.readAsString(), oldYaml);
         expect(controller.ref.read(profilesProvider), [profile]);
@@ -211,7 +213,8 @@ void main() {
       Future<void> restore() async {
         final archive = Archive()
           ..add(ArchiveFile.string('.fluxora_marker', '{}'))
-          ..add(ArchiveFile.string('config.json', jsonEncode(raw)));
+          ..add(ArchiveFile.string('config.json', jsonEncode(raw)))
+          ..add(ArchiveFile.string('profiles/${profile.id}.yaml', oldYaml));
         await controller.recoveryData(
           ZipEncoder().encode(archive),
           RecoveryOption.all,
